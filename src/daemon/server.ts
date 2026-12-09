@@ -223,6 +223,16 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           waitOpts.timeoutMs = timeoutMs;
         }
 
+        // Clear "Thinking..." HUD indicator only once the Brain has drained unread events
+        // and is entering idle wait (so intermediate `./bot say` narrations keep "Thinking..." live).
+        const enteringIdle =
+          waitOpts.after === undefined
+            ? deps.inbox.pendingCount === 0
+            : deps.inbox.latestId <= waitOpts.after;
+        if (enteringIdle && !deps.supervisor.activeTask) {
+          void deps.supervisor.setThinking(null);
+        }
+
         const result = await deps.inbox.wait(waitOpts);
         const payload: WaitResponse = {
           cursor: result.cursor,
@@ -389,15 +399,6 @@ async function proxyToLiveApi(
       if (commandKind !== null && caller === "worker") {
         deps.supervisor.recordLastCommand(commandKind);
       }
-    }
-
-    // Clear "Thinking..." HUD indicator once the Brain replies locally or in chat.
-    if (
-      caller === "cli" &&
-      (commandKind === "ui-print" || commandKind === "chat") &&
-      !deps.supervisor.activeTask
-    ) {
-      void deps.supervisor.setThinking(null);
     }
   }
 
