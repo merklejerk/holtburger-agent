@@ -1,0 +1,431 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
+import {
+  type CombatPosture,
+  type DoorPolicy,
+  defineTask,
+  ensureCombatMode,
+  enterPortal,
+  formatEntityTag,
+  formatOutdoorCoords,
+  matchPortalEntity,
+  type NavIncident,
+  type NavigateOptions,
+  PausedInterruptedError,
+  parseNumberArg,
+  resolveCellFloorPosition,
+  resolveOutdoorCoords,
+  runSteer,
+  type SurvivalPosture,
+  type TaskContext,
+  type TaskResult,
+  type TraversalPolicy,
+  type TraverseOptions,
+  type TraverseResult,
+  type TraverseWatchPolicy,
+  toUint32,
+  traverse,
+} from "../sdk/index.js";
+
+function formatNavIncidents(incidents?: NavIncident[]): string {
+  if (!incidents || incidents.length === 0) return "";
+  const preview = incidents
+    .slice(0, 4)
+    .map((inc) => `${inc.kind}(${inc.detail})@${inc.cellId} ${(inc.elapsedMs / 1000).toFixed(1)}s`)
+    .join(", ");
+  const more = incidents.length > 4 ? ` +${incidents.length - 4} more` : "";
+  return ` [${incidents.length} nav issues: ${preview}${more}]`;
+}
+
+function parseCombatPosture(value: string | boolean | undefined): CombatPosture {
+  if (value === "defensive" || value === "clear" || value === "rush") {
+    return value;
+  }
+  return "rush";
+}
+
+function parseDoorPolicy(value: string | boolean | undefined): DoorPolicy {
+  if (value === "open-and-pick" || value === "open-only" || value === "avoid") {
+    return value;
+  }
+  return "open-and-pick";
+}
+
+function parseSurvivalPosture(
+  value: string | boolean | undefined,
+  combat: CombatPosture,
+): SurvivalPosture {
+  if (value === "sprint" || value === "balanced" || value === "safe") {
+    return value;
+  }
+  return combat === "clear" ? "safe" : combat === "defensive" ? "balanced" : "sprint";
+}
+
+function parseWatchPolicy(args: Record<string, string | boolean>): TraverseWatchPolicy | undefined {
+  const seekPortal = typeof args["seek-portal"] === "string" ? args["seek-portal"].trim() : "";
+  if (seekPortal) {
+    return {
+      kind: "seek-portal",
+      query: seekPortal,
+      enter: args["no-enter"] !== true,
+    };
+  }
+  const seekEntity = typeof args["seek-entity"] === "string" ? args["seek-entity"].trim() : "";
+  if (seekEntity) {
+    const rawOnSpot = typeof args["on-spot"] === "string" ? args["on-spot"].trim() : "divert";
+    const onSpot =
+      rawOnSpot === "stop" ||
+      rawOnSpot === "kill" ||
+      rawOnSpot === "interact" ||
+      rawOnSpot === "divert"
+        ? rawOnSpot
+        : "divert";
+    const category =
+      typeof args["seek-category"] === "string" ? args["seek-category"].trim() : undefined;
+    return {
+      kind: "seek-entity",
+      query: seekEntity,
+      ...(category ? { category } : {}),
+      onSpot,
+    };
+  }
+  return undefined;
+}
+
+function formatTraverseOutcome(
+  goalLabel: string,
+  res: TraverseResult,
+): {
+  summary: string;
+  data?: Record<string, unknown>;
+} {
+  const killsSuffix =
+    res.kills > 0 ? ` (${res.kills} hostile${res.kills === 1 ? "" : "s"} cleared)` : "";
+  const incSuffix = formatNavIncidents(res.incidents);
+  const data: Record<string, unknown> = {
+    ...(res.kills > 0 ? { kills: res.kills } : {}),
+    ...(res.incidents?.length ? { incidents: res.incidents } : {}),
+    ...(res.escalation ? { escalation: res.escalation } : {}),
+  };
+  const withData = Object.keys(data).length > 0 ? { data } : {};
+
+  if (!res.reached) {
+    const code = res.escalation?.code ?? res.reason;
+    const engineSuffix = res.escalation?.engineReason ? `:${res.escalation.engineReason}` : "";
+    return {
+      summary: `Stopped before ${goalLabel} (${code}${engineSuffix})${killsSuffix}${incSuffix}`,
+      ...withData,
+    };
+  }
+
+  const watchOutcomeLabel: Partial<Record<TraverseResult["reason"], string>> = {
+    "entered-portal": "Spotted and entered",
+    "killed-target": "Spotted and defeated",
+    "interacted-target": "Spotted and used",
+    "spotted-target": "Spotted",
+  };
+  const verb = watchOutcomeLabel[res.reason];
+  if (verb && res.spottedEntity) {
+    const targetLabel =
+      res.reason === "spotted-target"
+        ? formatEntityTag(res.spottedEntity.name, res.spottedEntity.guid)
+        : res.spottedEntity.name;
+    return {
+      summary: `${verb} ${targetLabel} in ${res.steps} legs.${killsSuffix}${incSuffix}`,
+      ...withData,
+    };
+  }
+  return {
+    summary: `Reached ${goalLabel} in ${res.steps} legs.${killsSuffix}${incSuffix}`,
+    ...withData,
+  };
+}
+
+async function runTraverseAndFinalize(
+  ctx: TaskContext,
+  destinations: readonly LiveApiSchemas["WorldPosition"][],
+  options: TraverseOptions,
+  successLabel = options.goalLabel,
+): Promise<TaskResult> {
+  const res = await traverse(ctx, destinations, options);
+  await ctx.hud.clearMarkers();
+  if (res.reached) {
+    ctx.hud.setProgress([`- [x] Reached **${options.goalLabel}**`]);
+  }
+  return formatTraverseOutcome(res.reached ? successLabel : options.goalLabel, res);
+}
+
+async function findNearbyPortal(
+  ctx: TaskContext,
+  query: string,
+): Promise<LiveApiSchemas["EntitySummary"] | null> {
+  const portals = await ctx.client.getEntities(
+    { category: "portal", maxDistance: 200, limit: 200, worldOnly: true },
+    ctx.signal,
+  );
+  return matchPortalEntity(portals, query);
+}
+
+async function tryEnterPortal(
+  ctx: TaskContext,
+  portal: LiveApiSchemas["EntitySummary"],
+  opts: NavigateOptions,
+): Promise<{ entered: true; where: string } | { entered: false; failure: TaskResult }> {
+  const res = await enterPortal(ctx, portal.guid, opts);
+  await ctx.hud.clearMarkers();
+  if (!res.entered) {
+    ctx.escalate(`Failed to enter ${portal.name} (${res.reason}).`);
+    return {
+      entered: false,
+      failure: { summary: `Failed to enter ${portal.name} (${res.reason})` },
+    };
+  }
+  const self = await ctx.client.getSelf(ctx.signal);
+  const where = self.outdoorCoords ? formatOutdoorCoords(self.outdoorCoords) : "destination";
+  return { entered: true, where };
+}
+
+export default defineTask({
+  name: "travel",
+  description:
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-and-pick|open-only|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+  async run(ctx, args) {
+    const toTown = typeof args.to === "string" ? args.to.trim() : "";
+    const coordsArg = typeof args.coords === "string" ? args.coords.trim() : "";
+    const portalArg = typeof args.portal === "string" ? args.portal.trim() : "";
+    const entityArg = typeof args.entity === "string" ? args.entity.trim() : "";
+    const rawCellsArg =
+      typeof args.cells === "string"
+        ? args.cells.trim()
+        : typeof args.cell === "string"
+          ? args.cell.trim()
+          : "";
+    const cellIds = rawCellsArg
+      ? rawCellsArg
+          .split(",")
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map((part) => toUint32(Number(part)))
+          .filter((id) => Number.isFinite(id) && id > 0)
+      : [];
+    const useFirstArg = typeof args["use-first"] === "string" ? args["use-first"].trim() : "";
+    const useFirstGuid = /^\d+$/.test(useFirstArg) ? toUint32(Number(useFirstArg)) : null;
+
+    const combat = parseCombatPosture(args.combat);
+    const doors = parseDoorPolicy(args.doors);
+    const survival = parseSurvivalPosture(args.survival, combat);
+    const watch = parseWatchPolicy(args);
+    const policy: TraversalPolicy = {
+      combat,
+      doors,
+      survival,
+      ...(watch ? { watch } : {}),
+      ...(args["no-hold"] === true ? { holdOnEscalate: false } : {}),
+    };
+
+    const explicitDistance =
+      typeof args.distance === "string" && Number.isFinite(Number(args.distance))
+        ? Math.max(0.8, Number(args.distance))
+        : null;
+    const arrivalDistance = explicitDistance ?? (coordsArg ? 12.0 : 2.0);
+    const maxSteps = Math.max(5, Math.round(parseNumberArg(args["max-steps"], 80)));
+    const maxDropHeight = Math.max(0, parseNumberArg(args["max-drop"], 1.5));
+    const gait = args.walk === true ? "walk" : "run";
+
+    if (!toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
+      ctx.escalate(
+        'Missing destination. Pass --to <town>, --coords "33.2N, 56.5E", --portal <name>, --entity <name|guid>, or --cells <cellId[,cellId2,...]>.',
+      );
+      return { summary: "Aborted: no travel destination provided" };
+    }
+
+    let usedFirst = false;
+
+    while (!ctx.signal.aborted) {
+      await ctx.checkpoint();
+
+      try {
+        // Optional atomic pre-travel interaction (e.g. pulling a timed lever immediately before sprinting).
+        if (useFirstGuid !== null && !usedFirst) {
+          ctx.hud.setProgress([`- [ ] Using entity **${useFirstGuid}** before travel...`]);
+          const self = await ctx.client.getSelf(ctx.signal);
+          await ensureCombatMode(ctx, self.combatMode, "peace", 3_000);
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const res = await ctx.client
+              .command(
+                { kind: "use-entity", guid: useFirstGuid, unrestricted: false },
+                { until: "settled", timeoutMs: 6_000 },
+                ctx.signal,
+              )
+              .catch(() => null);
+            if (res?.accepted && (res.outcome?.kind !== "busy" || res.outcome.succeeded)) {
+              break;
+            }
+            await ctx.sleep(400);
+          }
+          usedFirst = true;
+        }
+
+        // 0. Stream continuously across one or more ordered indoor EnvCell waypoints.
+        if (cellIds.length > 0) {
+          const topology = await ctx.client.getWorldCells(undefined, ctx.signal);
+          const destinations = [];
+          for (const id of cellIds) {
+            const cell = topology.cells.find((c) => toUint32(c.cellId) === id);
+            if (!cell) {
+              ctx.escalate(`Indoor cell ${id} not found in current landblock.`);
+              return { summary: `Cell ${id} not found` };
+            }
+            destinations.push(resolveCellFloorPosition(cell));
+          }
+          const label = `indoor cell ${cellIds[cellIds.length - 1]}`;
+          return runTraverseAndFinalize(ctx, destinations, {
+            goalLabel: label,
+            policy,
+            arrivalDistance,
+            gait,
+            maxSteps,
+            maxDropHeight,
+          });
+        }
+
+        // 1. Travel to printed outdoor AC coordinates (with optional --seek-portal / --seek-entity).
+        if (coordsArg) {
+          ctx.hud.setProgress([`- [ ] Resolving outdoor coords **${coordsArg}**...`]);
+          const resolved = await resolveOutdoorCoords(ctx, coordsArg);
+          return runTraverseAndFinalize(ctx, [resolved.position], {
+            goalLabel: formatOutdoorCoords(resolved.outdoorCoords),
+            policy,
+            arrivalDistance,
+            gait,
+            maxSteps,
+          });
+        }
+
+        // 2. Navigate to a specific nearby entity by name or GUID.
+        if (entityArg) {
+          const entities = await ctx.client.getEntities(
+            { maxDistance: 200, limit: 200, worldOnly: true },
+            ctx.signal,
+          );
+          const numericGuid = /^\d+$/.test(entityArg) ? toUint32(Number(entityArg)) : null;
+          const target =
+            numericGuid !== null
+              ? entities.find((e) => toUint32(e.guid) === numericGuid)
+              : entities
+                  .filter((e) => e.name.toLowerCase().includes(entityArg.toLowerCase()))
+                  .sort(
+                    (a, b) =>
+                      (a.distanceToSelf ?? Number.POSITIVE_INFINITY) -
+                      (b.distanceToSelf ?? Number.POSITIVE_INFINITY),
+                  )[0];
+
+          if (!target) {
+            ctx.escalate(`Could not find nearby entity matching "${entityArg}".`);
+            return { summary: `Entity "${entityArg}" not found` };
+          }
+
+          ctx.hud.setProgress([`- [ ] Navigating to **${target.name}**...`]);
+          await ctx.hud.markers([
+            {
+              id: "travel-target",
+              namespace: "travel",
+              ttlMs: 15_000,
+              color: [0.22, 0.74, 0.97, 0.95],
+              geometry: {
+                shape: "entity",
+                beacon: true,
+                throughWall: true,
+                guid: target.guid,
+                label: `Destination: ${target.name}`,
+              },
+            },
+          ]);
+
+          const entityArrival = explicitDistance ?? (target.isVendor ? 4.5 : 2.0);
+          const res = await traverse(ctx, [target.position], {
+            goalLabel: target.name,
+            policy,
+            arrivalDistance: Math.max(entityArrival, 2.5),
+            gait,
+            maxSteps,
+            maxDropHeight,
+          });
+          if (res.reached && res.reason === "arrived") {
+            await runSteer(
+              ctx,
+              { kind: "approach", target: target.guid, arrivalDistance: entityArrival, gait },
+              2_500,
+              10_000,
+            ).catch(() => {});
+          }
+          await ctx.hud.clearMarkers();
+          if (res.reached) {
+            ctx.hud.setProgress([`- [x] Reached **${target.name}**`]);
+          }
+          return formatTraverseOutcome(
+            res.reached ? formatEntityTag(target.name, target.guid) : target.name,
+            res,
+          );
+        }
+
+        const portalOpts: NavigateOptions = { gait, maxSteps, maxDropHeight, doorPolicy: doors };
+
+        // 3. Enter a specific nearby portal.
+        if (portalArg) {
+          const portal = await findNearbyPortal(ctx, portalArg);
+          if (!portal) {
+            ctx.escalate(`No nearby portal matching "${portalArg}".`);
+            return { summary: `Portal "${portalArg}" not found` };
+          }
+          ctx.hud.setProgress([`- [ ] Entering **${portal.name}**...`]);
+          const entered = await tryEnterPortal(ctx, portal, portalOpts);
+          if (!entered.entered) return entered.failure;
+          ctx.hud.setProgress([`- [x] Entered **${portal.name}** (${entered.where})`]);
+          return { summary: `Entered ${portal.name} → ${entered.where}` };
+        }
+
+        // 4. Town-to-town travel via direct portal or Town Network hop.
+        let destPortal = await findNearbyPortal(ctx, toTown);
+        if (!destPortal) {
+          const tnPortal = await findNearbyPortal(ctx, "town network");
+          if (!tnPortal) {
+            ctx.escalate(
+              `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
+            );
+            return { summary: `No route to "${toTown}" from here` };
+          }
+
+          ctx.hud.setProgress([
+            `- [ ] Hop 1: Enter **${tnPortal.name}**`,
+            `- [ ] Hop 2: Take **${toTown}** portal in Town Network`,
+          ]);
+          const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
+          if (!hop1.entered) return hop1.failure;
+
+          destPortal = await findNearbyPortal(ctx, toTown);
+          if (!destPortal) {
+            ctx.escalate(`Entered Town Network, but found no portal matching "${toTown}".`);
+            return { summary: `No portal matching "${toTown}" in Town Network` };
+          }
+        }
+
+        ctx.hud.setProgress([
+          `- [x] Located **${destPortal.name}**`,
+          `- [ ] Navigating to **${destPortal.name}**...`,
+        ]);
+        const hop2 = await tryEnterPortal(ctx, destPortal, portalOpts);
+        if (!hop2.entered) return hop2.failure;
+
+        ctx.hud.setProgress([`- [x] Arrived at **${toTown}** (${hop2.where})`]);
+        return { summary: `Arrived in ${toTown} (${hop2.where}) via ${destPortal.name}.` };
+      } catch (err) {
+        if (err instanceof PausedInterruptedError) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return { summary: "Travel cancelled." };
+  },
+});

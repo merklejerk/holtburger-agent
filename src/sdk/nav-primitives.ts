@@ -1,0 +1,716 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
+import { landblockBlock, toUint32, worldDistance } from "./spatial.js";
+import { getOwnedInventoryItems } from "./spell-helpers.js";
+import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
+
+export const IDENTITY_ROTATION: LiveApiSchemas["Quaternion"] = { w: 1, x: 0, y: 0, z: 0 };
+const LANDBLOCK_SIZE = 192;
+const LANDCELL_SIZE = 24;
+
+const STEER_EVENT_POLL_MS = 250;
+const STEER_TICK_INTERVAL_MS = 400;
+const IN_STRIDE_RESUME_WINDOW_MS = 1_500;
+const IN_STRIDE_RESUME_DELAY_MS = 200;
+const MAX_IN_STRIDE_RESUMES = 3;
+
+/** How navigation responds to closed or locked doors along a route. */
+export type DoorPolicy = "open-and-pick" | "open-only" | "avoid";
+
+/** Declarative PVS entity watch checked in stride during navigation to avoid overshooting targets. */
+export interface NavWatchSpec {
+  /** Case-insensitive entity name substring (or portal name query when `category === "portal"`). */
+  query: string;
+  /** Optional entity category filter (e.g. `"portal"`, `"monster"`, `"npc"`, `"chest"`). */
+  category?: string;
+  /** Maximum detection range in meters (default `90`). */
+  maxDistance?: number;
+}
+
+/** Directive returned by `runSteer` `onTick` to coordinate in-stride actions, hot-swaps, or early stops. */
+export type SteerTickDirective =
+  | { kind: "continue" }
+  | { kind: "in-stride-action" }
+  | { kind: "hot-swap"; goal: LiveApiSchemas["LocalSteeringGoal"]; maxDurationMs?: number }
+  | { kind: "stop" };
+
+export interface RunSteerOptions {
+  /** Subscribe to `entities_lifecycle` alongside `movement` so PVS spawns wake `onTick` immediately. */
+  watchEntities?: boolean;
+  /**
+   * Optional callback invoked periodically (~400ms) or immediately on entity lifecycle events
+   * while steering is active. May return a `SteerTickDirective` (for hot-swapping goals in flight
+   * or stopping early) or a boolean (`true` = in-stride action fired).
+   */
+  onTick?: (
+    self: LiveApiSchemas["SelfView"],
+    info: { sawEntityEvent: boolean },
+  ) => Promise<boolean | SteerTickDirective>;
+}
+
+export interface SteerResult {
+  outcome: LiveApiSchemas["LocalNavigationOutcome"] | "timed-out";
+  stuckDetail?: LiveApiSchemas["LocalNavigationStuckDetail"] | null;
+}
+
+// ---------------------------------------------------------------------------
+// Pure spatial, topology, and entity-matching helpers
+// ---------------------------------------------------------------------------
+
+/** Convert an outdoor `WorldPosition` plus an `(dx, dy)` meter offset into a canonical outdoor `WorldPosition`. */
+export function offsetOutdoorPosition(
+  origin: LiveApiSchemas["WorldPosition"],
+  dx: number,
+  dy: number,
+  z = origin.coords.z,
+): LiveApiSchemas["WorldPosition"] {
+  const block = landblockBlock(origin.landblockId);
+  const bx = (block >>> 24) & 0xff;
+  const by = (block >>> 16) & 0xff;
+
+  const gx = bx * LANDBLOCK_SIZE + origin.coords.x + dx;
+  const gy = by * LANDBLOCK_SIZE + origin.coords.y + dy;
+
+  const newBx = Math.max(0, Math.min(255, Math.floor(gx / LANDBLOCK_SIZE)));
+  const newBy = Math.max(0, Math.min(255, Math.floor(gy / LANDBLOCK_SIZE)));
+  const localX = gx - newBx * LANDBLOCK_SIZE;
+  const localY = gy - newBy * LANDBLOCK_SIZE;
+
+  const cellX = Math.max(0, Math.min(7, Math.floor(localX / LANDCELL_SIZE)));
+  const cellY = Math.max(0, Math.min(7, Math.floor(localY / LANDCELL_SIZE)));
+  const cellIndex = cellX * 8 + cellY + 1;
+
+  const landblockId = (((newBx & 0xff) << 24) | ((newBy & 0xff) << 16) | cellIndex) >>> 0;
+  return {
+    landblockId,
+    coords: { x: localX, y: localY, z },
+    rotation: IDENTITY_ROTATION,
+  };
+}
+
+/**
+ * Pick a guaranteed floor-grounded `WorldPosition` inside an indoor `CellTopologyView`.
+ * Prefers a walkable portal's `floorCenter` because `cell.origin` lies in mid-air on pit,
+ * shaft, and balcony cells.
+ */
+export function resolveCellFloorPosition(
+  cell: LiveApiSchemas["CellTopologyView"],
+  preferredNeighborId?: number,
+): LiveApiSchemas["WorldPosition"] {
+  const walkPortals = cell.portals.filter((p) => p.traversal === "walk");
+  const preferred =
+    preferredNeighborId !== undefined
+      ? walkPortals.find(
+          (p) =>
+            p.otherCellId !== null &&
+            p.otherCellId !== undefined &&
+            toUint32(p.otherCellId) === toUint32(preferredNeighborId),
+        )
+      : undefined;
+  const coords = preferred?.floorCenter ?? walkPortals[0]?.floorCenter ?? cell.origin;
+  return {
+    landblockId: toUint32(cell.cellId),
+    coords,
+    rotation: IDENTITY_ROTATION,
+  };
+}
+
+/**
+ * Find the uncompressed sequence of indoor EnvCell GUIDs from `startCellId` to `goalCellId`
+ * for corridor chunking and outdoor <-> indoor doorway matching.
+ */
+export function findIndoorCellCorridor(
+  cells: readonly LiveApiSchemas["CellTopologyView"][],
+  startCellId: number,
+  goalCellId: number,
+  maxDropHeight = 1.5,
+  avoidCellIds?: ReadonlySet<number>,
+): number[] | null {
+  const start = toUint32(startCellId);
+  const goal = toUint32(goalCellId);
+  if (start === goal) return [start];
+
+  const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
+  for (const c of cells) {
+    byId.set(toUint32(c.cellId), c);
+  }
+
+  const prev = new Map<number, number | null>([[start, null]]);
+  const queue: number[] = [start];
+  while (queue.length > 0) {
+    const cur = queue.shift() as number;
+    if (cur === goal) break;
+    const cell = byId.get(cur);
+    if (!cell) continue;
+    for (const p of cell.portals) {
+      if (p.isOutdoor || p.otherCellId === null || p.otherCellId === undefined) continue;
+      if (p.traversal === "none" || p.traversal === "ledge") continue;
+      if (p.traversal === "drop" && (p.dropHeight ?? Number.POSITIVE_INFINITY) > maxDropHeight) {
+        continue;
+      }
+      const next = toUint32(p.otherCellId);
+      if (avoidCellIds?.has(next)) continue;
+      if (!prev.has(next)) {
+        prev.set(next, cur);
+        queue.push(next);
+      }
+    }
+  }
+
+  if (!prev.has(goal)) return null;
+  const corridor: number[] = [];
+  for (let cur: number | null = goal; cur !== null; cur = prev.get(cur) ?? null) {
+    corridor.push(cur);
+  }
+  corridor.reverse();
+  return corridor.length <= 256 ? corridor : null;
+}
+
+/** Normalize a portal/town name for fuzzy matching (strips "Portal to", "Portal", punctuation). */
+export function normalizePlaceName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/^portal\s+to\s+/i, "")
+    .replace(/\s+portal$/i, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/**
+ * Pick the best-matching portal entity for a destination query (e.g. `"arwic"`, `"town network"`).
+ * Ranks exact normalized match > prefix match > substring match, breaking ties by closest distance.
+ */
+export function matchPortalEntity(
+  portals: readonly LiveApiSchemas["EntitySummary"][],
+  query: string,
+): LiveApiSchemas["EntitySummary"] | null {
+  const needle = normalizePlaceName(query);
+  if (!needle) return null;
+
+  const scored: Array<{ rank: number; dist: number; entity: LiveApiSchemas["EntitySummary"] }> = [];
+  for (const entity of portals) {
+    if (entity.category !== "portal") continue;
+    const norm = normalizePlaceName(entity.name);
+    let rank: number | null = null;
+    if (norm === needle) rank = 0;
+    else if (norm.startsWith(needle)) rank = 1;
+    else if (norm.includes(needle) || entity.name.toLowerCase().includes(needle)) rank = 2;
+    if (rank !== null) {
+      scored.push({ rank, dist: entity.distanceToSelf ?? Number.POSITIVE_INFINITY, entity });
+    }
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.dist - b.dist);
+  return scored[0]?.entity ?? null;
+}
+
+/** Resolve printed AC outdoor coordinates (e.g. `"33.2N, 56.5E"`) into a canonical `WorldPosition`. */
+export async function resolveOutdoorCoords(
+  ctx: TaskContext,
+  coords: string,
+): Promise<LiveApiSchemas["OutdoorCoordsPreview"]> {
+  const preview = await ctx.client.preview(
+    { kind: "outdoor-coords", coords, position: null },
+    ctx.signal,
+  );
+  if (preview.kind !== "outdoor-coords") {
+    throw new Error(`Unexpected preview response kind "${preview.kind}" for outdoor-coords`);
+  }
+  return preview;
+}
+
+/**
+ * Trim leading waypoints that are already behind or underfoot while running so an in-flight
+ * `hot-swap` never whips the character 180 degrees backward toward a waypoint passed during preview.
+ */
+export function trimLeadingWaypoints(
+  waypoints: readonly LiveApiSchemas["WorldPosition"][],
+  selfPos: LiveApiSchemas["WorldPosition"],
+  dropLips?: ReadonlySet<number>,
+): { waypoints: LiveApiSchemas["WorldPosition"][]; dropLips: Set<number> } {
+  let start = 0;
+  while (start < waypoints.length - 1) {
+    if (dropLips?.has(start)) break;
+    const cur = waypoints[start] as LiveApiSchemas["WorldPosition"];
+    const next = waypoints[start + 1] as LiveApiSchemas["WorldPosition"];
+    const dCur = worldDistance(selfPos, cur);
+    const dNext = worldDistance(selfPos, next);
+    if (dCur !== null && dCur <= 2.2) {
+      start++;
+      continue;
+    }
+    if (dCur !== null && dNext !== null && dNext + 0.5 < dCur && dCur <= 8.0) {
+      start++;
+      continue;
+    }
+    break;
+  }
+  const shiftedDrops = new Set<number>();
+  if (dropLips) {
+    for (const idx of dropLips) {
+      if (idx >= start) shiftedDrops.add(idx - start);
+    }
+  }
+  return {
+    waypoints: waypoints.slice(start),
+    dropLips: shiftedDrops,
+  };
+}
+
+/** Find the closest alive world entity matching a `NavWatchSpec`. */
+export function matchWatchedEntity(
+  entities: readonly LiveApiSchemas["EntitySummary"][],
+  watch: NavWatchSpec,
+  selfGuid: number,
+): LiveApiSchemas["EntitySummary"] | null {
+  const maxDist = watch.maxDistance ?? 90;
+  const inRange = entities.filter(
+    (e) =>
+      e.guid !== selfGuid &&
+      !e.isDead &&
+      e.container === null &&
+      e.wielder === null &&
+      (e.distanceToSelf === null || e.distanceToSelf === undefined || e.distanceToSelf <= maxDist),
+  );
+  if (watch.category === "portal") {
+    return matchPortalEntity(inRange, watch.query);
+  }
+  const needle = watch.query.toLowerCase().trim();
+  if (!needle) return null;
+  const wildcard = needle === "*";
+  const matches = inRange.filter((e) => {
+    if (watch.category && e.category !== watch.category) return false;
+    if (wildcard) {
+      return watch.category === "monster" ? e.isHostile : true;
+    }
+    return e.name.toLowerCase().includes(needle);
+  });
+  matches.sort(
+    (a, b) =>
+      (a.distanceToSelf ?? Number.POSITIVE_INFINITY) -
+      (b.distanceToSelf ?? Number.POSITIVE_INFINITY),
+  );
+  return matches[0] ?? null;
+}
+
+/** Check whether any entity currently in PVS satisfies `watch`. */
+export async function checkWatchInPvs(
+  ctx: TaskContext,
+  selfGuid: number,
+  watch: NavWatchSpec,
+): Promise<LiveApiSchemas["EntitySummary"] | null> {
+  const entities = await ctx.client
+    .getEntities(
+      {
+        ...(watch.category ? { category: watch.category } : {}),
+        maxDistance: watch.maxDistance ?? 90,
+        limit: 64,
+        worldOnly: true,
+      },
+      ctx.signal,
+    )
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+  return matchWatchedEntity(entities, watch, selfGuid);
+}
+
+// ---------------------------------------------------------------------------
+// Low-level steering, door, jump, and crowd-detection primitives
+// ---------------------------------------------------------------------------
+
+/** Build a `move-to` (1 waypoint) or `follow-path` (2+ waypoints) `LocalSteeringGoal`. */
+export function makePathGoal(
+  waypoints: readonly LiveApiSchemas["WorldPosition"][],
+  waypointRadius: number,
+  arrivalDistance: number,
+  gait: LiveApiSchemas["Gait"],
+): LiveApiSchemas["LocalSteeringGoal"] {
+  if (waypoints.length === 1) {
+    return {
+      kind: "move-to",
+      destination: waypoints[0] as LiveApiSchemas["WorldPosition"],
+      arrivalDistance,
+      finalHeading: null,
+      gait,
+    };
+  }
+  return {
+    kind: "follow-path",
+    waypoints: [...waypoints],
+    waypointRadius,
+    arrivalDistance,
+    finalHeading: null,
+    gait,
+  };
+}
+
+/**
+ * Execute a steering goal non-blockingly (`until: "accepted"`) and watch `navigation-finished`
+ * events over `/v1/events`. Supports walks longer than 30s without RPC timeouts, fast pause/stop
+ * response, in-flight `hot-swap` goal replacement (cleanly ignoring `superseded` on replaced IDs),
+ * and concurrent in-stride actions (auto-resuming `steer` if a concurrent cast emits
+ * `interrupted-by-server`).
+ */
+export async function runSteer(
+  ctx: TaskContext,
+  goal: LiveApiSchemas["LocalSteeringGoal"],
+  stuckTimeoutMs: number,
+  maxDurationMs = 25_000,
+  options?: RunSteerOptions,
+): Promise<SteerResult> {
+  const startMs = Date.now();
+  let currentGoal = goal;
+  let deadlineMs = startMs + maxDurationMs + 5_000;
+
+  const submitSteer = async (steerGoal: LiveApiSchemas["LocalSteeringGoal"], remainingMs: number) =>
+    ctx.client.command(
+      {
+        kind: "steer",
+        goal: steerGoal,
+        maxDurationMs: Math.max(1_000, remainingMs),
+        stuckTimeoutMs,
+      },
+      { until: "accepted" },
+      ctx.signal,
+    );
+
+  let initial = await submitSteer(currentGoal, maxDurationMs);
+  if (!initial.accepted || initial.correlationId === null || initial.correlationId === undefined) {
+    return { outcome: "stuck" };
+  }
+
+  let correlationId = initial.correlationId;
+  const supersededIds = new Set<number>();
+  let sinceSeq = initial.latestEventSeq;
+  let lastTickAt = 0;
+  let lastInStrideActionAt = 0;
+  let resumes = 0;
+  let consecutivePollErrors = 0;
+  const topics = options?.watchEntities ? "movement,entities_lifecycle" : "movement";
+
+  while (Date.now() < deadlineMs && !ctx.signal.aborted) {
+    await ctx.checkpoint();
+    const pollStart = Date.now();
+    const waitMs = Math.min(STEER_EVENT_POLL_MS, Math.max(50, deadlineMs - pollStart));
+    let page: LiveApiSchemas["EventsPage"] | null = null;
+    try {
+      page = await ctx.client.getEvents({ since: sinceSeq, topics, waitMs, limit: 50 }, ctx.signal);
+      consecutivePollErrors = 0;
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      if (++consecutivePollErrors >= 3) throw err;
+      await ctx.sleep(STEER_EVENT_POLL_MS);
+    }
+
+    let sawEntityEvent = false;
+    if (page) {
+      if (page.nextSeq > sinceSeq) {
+        sinceSeq = page.nextSeq;
+      }
+      for (const envelope of page.events) {
+        if (envelope.topic === "entities_lifecycle") {
+          sawEntityEvent = true;
+          continue;
+        }
+        if (envelope.event.kind !== "navigation-finished") continue;
+        const finishedId = envelope.event.finished.correlationId;
+        if (supersededIds.has(finishedId)) {
+          supersededIds.delete(finishedId);
+          continue;
+        }
+        if (finishedId === correlationId) {
+          const { outcome, stuckDetail } = envelope.event.finished;
+          const recentInStrideAction =
+            lastInStrideActionAt > 0 &&
+            Date.now() - lastInStrideActionAt <= IN_STRIDE_RESUME_WINDOW_MS;
+          if (
+            outcome === "interrupted-by-server" &&
+            recentInStrideAction &&
+            resumes < MAX_IN_STRIDE_RESUMES
+          ) {
+            resumes++;
+            await ctx.sleep(IN_STRIDE_RESUME_DELAY_MS);
+            const remaining = Math.max(1_000, deadlineMs - Date.now() - 5_000);
+            initial = await submitSteer(currentGoal, remaining);
+            if (
+              !initial.accepted ||
+              initial.correlationId === null ||
+              initial.correlationId === undefined
+            ) {
+              return { outcome: "interrupted-by-server" };
+            }
+            correlationId = initial.correlationId;
+            sinceSeq = Math.max(sinceSeq, initial.latestEventSeq);
+            break;
+          }
+          return { outcome, stuckDetail: stuckDetail ?? null };
+        }
+      }
+    }
+
+    const now = Date.now();
+    if (options?.onTick && (sawEntityEvent || now - lastTickAt >= STEER_TICK_INTERVAL_MS)) {
+      lastTickAt = now;
+      const self = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      if (self) {
+        const raw = await options.onTick(self, { sawEntityEvent });
+        const directive: SteerTickDirective =
+          typeof raw === "boolean"
+            ? raw
+              ? { kind: "in-stride-action" }
+              : { kind: "continue" }
+            : raw;
+
+        if (directive.kind === "in-stride-action") {
+          lastInStrideActionAt = Date.now();
+        } else if (directive.kind === "stop") {
+          await ctx.client
+            .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
+            .catch(() => {});
+          return { outcome: "cancelled" };
+        } else if (directive.kind === "hot-swap") {
+          const nextMaxMs = directive.maxDurationMs ?? maxDurationMs;
+          const swapped = await submitSteer(directive.goal, nextMaxMs);
+          if (
+            swapped.accepted &&
+            swapped.correlationId !== null &&
+            swapped.correlationId !== undefined
+          ) {
+            supersededIds.add(correlationId);
+            correlationId = swapped.correlationId;
+            currentGoal = directive.goal;
+            deadlineMs = Date.now() + nextMaxMs + 5_000;
+            sinceSeq = Math.max(sinceSeq, swapped.latestEventSeq);
+          }
+        }
+      }
+    }
+
+    // Never hot-spin if `/v1/events` returned immediately with non-matching events.
+    const elapsed = Date.now() - pollStart;
+    if (elapsed < 50) {
+      await ctx.sleep(50 - elapsed);
+    }
+  }
+
+  return { outcome: "timed-out" };
+}
+
+function isLockedDoorOutcome(res: LiveApiSchemas["CommandResponse"] | null): boolean {
+  return (
+    res?.outcome?.kind === "busy" &&
+    res.outcome.succeeded === false &&
+    /locked/i.test(res.outcome.error ?? "")
+  );
+}
+
+function isDoorOpenSucceeded(res: LiveApiSchemas["CommandResponse"] | null): boolean {
+  if (!res?.accepted) return false;
+  return res.outcome?.kind === "busy" ? res.outcome.succeeded : true;
+}
+
+async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<boolean> {
+  const [inventory, self] = await Promise.all([
+    ctx.client.getInventory(ctx.signal).catch(() => null),
+    ctx.client.getSelf(ctx.signal).catch(() => null),
+  ]);
+  if (!inventory) return false;
+  const pick = getOwnedInventoryItems(inventory).find((item) => /lockpick/i.test(item.name));
+  if (!pick) return false;
+
+  await ensureCombatMode(ctx, self?.combatMode, "peace").catch(() => {});
+
+  const deadline = Date.now() + 20_000;
+  let picked = false;
+  for (let attempt = 0; attempt < 12 && Date.now() < deadline; attempt++) {
+    await ctx.checkpoint();
+    const pickRes = await ctx.client
+      .command(
+        { kind: "use-item", source: pick.guid, target: doorGuid },
+        { until: "settled", timeoutMs: 6_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    const msgs = pickRes?.outcome?.kind === "item-use" ? pickRes.outcome.messages : [];
+    if (msgs.some((m) => /unlocked|successfully picked|not locked/i.test(m))) {
+      picked = true;
+      break;
+    }
+    if (
+      !pickRes?.accepted ||
+      msgs.some((m) =>
+        /cannot be picked|too difficult|unpickable|no uses|out of|destroyed|cannot use/i.test(m),
+      )
+    ) {
+      break;
+    }
+    const chanceMatch = msgs.join(" ").match(/(\d+)\s*%/);
+    if (chanceMatch && Number(chanceMatch[1]) < 10) break;
+  }
+  if (!picked) return false;
+
+  const openRes = await ctx.client
+    .command(
+      { kind: "use-entity", guid: doorGuid, unrestricted: false },
+      { until: "settled", timeoutMs: 4_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return !isLockedDoorOutcome(openRes);
+}
+
+/** Open a door, optionally lockpicking it if `doorPolicy === "open-and-pick"`. */
+export async function openOrPickDoor(
+  ctx: TaskContext,
+  doorGuid: number,
+  doorPolicy: DoorPolicy = "open-and-pick",
+): Promise<boolean> {
+  if (doorPolicy === "avoid") return false;
+  const res = await ctx.client
+    .command(
+      { kind: "use-entity", guid: doorGuid, unrestricted: false },
+      { until: "settled", timeoutMs: 4_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  if (isDoorOpenSucceeded(res)) return true;
+  if (isLockedDoorOutcome(res) && doorPolicy === "open-and-pick") {
+    return tryPickLockedDoor(ctx, doorGuid);
+  }
+  return false;
+}
+
+/** Attempt to open any closed doors within `maxDistance` under `doorPolicy`. */
+export async function openNearbyClosedDoors(
+  ctx: TaskContext,
+  maxDistance = 4.5,
+  doorPolicy: DoorPolicy = "open-and-pick",
+): Promise<{ status: "opened" | "locked" | "none"; lockedDoorGuid?: number }> {
+  const doors = await ctx.client
+    .getEntities({ category: "door", maxDistance, includeFacts: true, worldOnly: true }, ctx.signal)
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+
+  let openedAny = false;
+  let lockedDoorGuid: number | undefined;
+  for (const door of doors) {
+    if (door.facts?.isOpen !== false) continue;
+    if (doorPolicy === "avoid" || door.facts.useCapability === "unsupported") {
+      lockedDoorGuid ??= door.guid;
+      continue;
+    }
+    const opened =
+      door.facts.isLocked === true
+        ? doorPolicy === "open-and-pick"
+          ? await tryPickLockedDoor(ctx, door.guid)
+          : false
+        : await openOrPickDoor(ctx, door.guid, doorPolicy);
+    if (opened) openedAny = true;
+    else lockedDoorGuid ??= door.guid;
+  }
+  if (openedAny) return { status: "opened" };
+  if (lockedDoorGuid !== undefined) return { status: "locked", lockedDoorGuid };
+  return { status: "none" };
+}
+
+/** Execute an intentional `dropWaypointIndices` lip jump and verify Z descent. */
+export async function jumpOffDropLip(
+  ctx: TaskContext,
+  landing: LiveApiSchemas["WorldPosition"],
+): Promise<boolean> {
+  const clearedDrop = (res: LiveApiSchemas["CommandResponse"] | null): boolean =>
+    res?.outcome?.kind === "jump" &&
+    res.outcome.outcome === "landed" &&
+    (res.outcome.matchedTarget ||
+      (res.outcome.position !== null &&
+        res.outcome.position !== undefined &&
+        res.outcome.position.coords.z <= landing.coords.z + 1.2));
+
+  const autoJump = await ctx.client
+    .command(
+      { kind: "jump-to", target: landing, normal: null, power: null },
+      { until: "settled", timeoutMs: 8_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  if (clearedDrop(autoJump)) return true;
+
+  const fallbackJump = await ctx.client
+    .command(
+      { kind: "jump-to", target: landing, normal: null, power: 0.35 },
+      { until: "settled", timeoutMs: 8_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return clearedDrop(fallbackJump);
+}
+
+/** Hop downhill off a steep outdoor terrain triangle (`normal.xy`) using raycast + pre-flighted `jump-to`. */
+export async function escapeSteepSlopeDownhill(
+  ctx: TaskContext,
+  pos: LiveApiSchemas["WorldPosition"],
+  normal: LiveApiSchemas["Vector3"],
+): Promise<boolean> {
+  const horizLen = Math.hypot(normal.x, normal.y);
+  if (horizLen < 0.05) return false;
+  const ux = normal.x / horizLen;
+  const uy = normal.y / horizLen;
+  const probes = [6.0, 10.0].map((dist) =>
+    offsetOutdoorPosition(pos, ux * dist, uy * dist, pos.coords.z),
+  );
+  const raycast = await ctx.client
+    .preview(
+      {
+        kind: "raycast",
+        includeDynamicDoors: false,
+        rays: probes.map((p) => ({
+          from: { ...p, coords: { ...p.coords, z: p.coords.z + 30 } },
+          to: { ...p, coords: { ...p.coords, z: p.coords.z - 60 } },
+        })),
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  const results = raycast?.kind === "raycast" ? raycast.results : [];
+
+  for (let i = 0; i < probes.length; i++) {
+    const hit = results[i];
+    if (!hit?.hit || !hit.point || (hit.normal?.z ?? 0) < 0.664) continue;
+    const base = probes[i] as LiveApiSchemas["WorldPosition"];
+    const candidate: LiveApiSchemas["WorldPosition"] = {
+      ...base,
+      coords: { x: base.coords.x, y: base.coords.y, z: hit.point.z },
+    };
+    const preview = await ctx.client
+      .preview(
+        {
+          kind: "jump-to",
+          target: candidate,
+          normal: null,
+          power: null,
+          includeTrajectory: false,
+        },
+        ctx.signal,
+      )
+      .catch(() => null);
+    if (preview?.kind !== "jump-to" || !preview.reachable) continue;
+    const res = await ctx.client
+      .command(
+        { kind: "jump-to", target: candidate, normal: null, power: null },
+        { until: "settled", timeoutMs: 8_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    if (res?.outcome?.kind === "jump" && res.outcome.outcome === "landed") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Return living hostiles physically crowding the player (`<= 2.5m`), closest first. */
+export async function findCrowdBlockers(ctx: TaskContext): Promise<number[]> {
+  const nearby = await ctx.client
+    .getEntities({ category: "monster", maxDistance: 2.8, worldOnly: true }, ctx.signal)
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+  return nearby
+    .filter((e) => e.isHostile && !e.isDead && (e.distanceToSelf ?? 99) <= 2.5)
+    .sort((a, b) => (a.distanceToSelf ?? 99) - (b.distanceToSelf ?? 99))
+    .map((e) => e.guid);
+}

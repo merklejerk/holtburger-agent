@@ -1,0 +1,175 @@
+import { pathToFileURL } from "node:url";
+import type { DaemonStatus, LiveApiSchemas, SupervisorToWorkerMsg } from "../protocol/types.js";
+import { LiveApiClient } from "./client.js";
+import {
+  PausedInterruptedError,
+  sendWorkerIpc,
+  sendWorkerIpcAsync,
+  TaskAbortedError,
+  type TaskArgs,
+  type TaskContext,
+  type TaskDefinition,
+  WorkerLifecycleController,
+} from "./task-runtime.js";
+
+function isTaskDefinition(value: unknown): value is TaskDefinition {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "name" in value &&
+    typeof (value as { name: unknown }).name === "string" &&
+    "run" in value &&
+    typeof (value as { run: unknown }).run === "function"
+  );
+}
+
+async function runWorker(): Promise<void> {
+  const [, , taskFilePath, rawArgsJson] = process.argv;
+  const proxyUrl = process.env.HOLTBURGER_AGENT_PROXY_URL;
+  const fallbackTaskName = process.env.HOLTBURGER_AGENT_TASK_NAME ?? "task";
+  const taskId = process.env.HOLTBURGER_AGENT_TASK_ID;
+
+  if (!taskFilePath) {
+    throw new Error("worker-entry requires <taskFilePath> argument");
+  }
+  if (!proxyUrl) {
+    throw new Error("worker-entry requires HOLTBURGER_AGENT_PROXY_URL environment variable");
+  }
+
+  const args: TaskArgs = rawArgsJson ? (JSON.parse(rawArgsJson) as TaskArgs) : {};
+  const lifecycle = new WorkerLifecycleController();
+
+  process.on("message", (raw: unknown) => {
+    if (typeof raw !== "object" || raw === null || !("type" in raw)) {
+      return;
+    }
+    const msg = raw as SupervisorToWorkerMsg;
+    switch (msg.type) {
+      case "pause":
+        lifecycle.markPaused(msg.reasons);
+        break;
+      case "resume":
+        lifecycle.markResumed();
+        break;
+      case "abort":
+        lifecycle.markAborted(msg.reason);
+        break;
+    }
+  });
+
+  process.on("SIGINT", () => lifecycle.markAborted("SIGINT"));
+  process.on("SIGTERM", () => lifecycle.markAborted("SIGTERM"));
+
+  /** Query daemon pause state so a late 423 arriving after IPC `resume` never deadlocks the worker. */
+  const isDaemonStillPaused = async (): Promise<boolean> => {
+    try {
+      const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/daemon/status`, {
+        signal: lifecycle.signal,
+      });
+      if (!res.ok) return true;
+      const status = (await res.json()) as Partial<DaemonStatus>;
+      return Array.isArray(status.pauseReasons) ? status.pauseReasons.length > 0 : true;
+    } catch {
+      return !lifecycle.signal.aborted;
+    }
+  };
+
+  const client = new LiveApiClient({
+    baseUrl: proxyUrl,
+    caller: "worker",
+    ...(taskId ? { taskId } : {}),
+    onPaused: async (err) => {
+      const genBefore = lifecycle.resumeGeneration;
+      if ((await isDaemonStillPaused()) && lifecycle.resumeGeneration === genBefore) {
+        lifecycle.markPaused(err.reasons);
+        await lifecycle.waitUntilResumed();
+      }
+      throw new PausedInterruptedError(err.reasons);
+    },
+  });
+
+  const mod = (await import(pathToFileURL(taskFilePath).href)) as { default?: unknown };
+  if (!isTaskDefinition(mod.default)) {
+    throw new Error(
+      `Task module "${taskFilePath}" must export default defineTask({ name, description, run })`,
+    );
+  }
+
+  const task = mod.default;
+  const taskName = task.name || fallbackTaskName;
+
+  const ctx: TaskContext = {
+    name: taskName,
+    client,
+    signal: lifecycle.signal,
+    isPaused: () => lifecycle.isPaused(),
+    checkpoint: () => lifecycle.checkpoint(),
+    sleep: (ms) => lifecycle.sleep(ms),
+    hud: {
+      setProgress(lines: string[]) {
+        sendWorkerIpc({ type: "progress", lines });
+      },
+      async toast(message, level = "info", cue) {
+        await client.hudToast(message, level, cue).catch(() => {});
+      },
+      async markers(specs: LiveApiSchemas["HudMarkerSpec"][]) {
+        const namespaced = specs.map((s) => ({
+          ...s,
+          namespace: s.namespace ?? taskName,
+        }));
+        await client.hudUpsertMarkers(namespaced).catch(() => {});
+      },
+      async clearMarkers() {
+        await client.hudClearMarkers(taskName).catch(() => {});
+      },
+    },
+    escalate(reason, details) {
+      sendWorkerIpc({
+        type: "escalate",
+        reason,
+        ...(details !== undefined ? { details } : {}),
+      });
+    },
+    async sayLocal(message, style = "system") {
+      await client.uiPrint(message, style).catch(() => {});
+    },
+    async sayFellowship(message) {
+      await client
+        .chat({ kind: "channel", channel: "fellowship", message }, lifecycle.signal)
+        .catch(() => {});
+    },
+  };
+
+  sendWorkerIpc({ type: "ready", task: taskName });
+
+  try {
+    const result = await task.run(ctx, args);
+    await ctx.hud.clearMarkers();
+    await sendWorkerIpcAsync({
+      type: "complete",
+      summary: result.summary,
+      ...(result.data !== undefined ? { data: result.data } : {}),
+    });
+    process.exit(0);
+  } catch (err) {
+    await ctx.hud.clearMarkers();
+    if (err instanceof TaskAbortedError || lifecycle.signal.aborted) {
+      process.exit(0);
+    }
+    if (err instanceof Error) {
+      process.stderr.write(`${err.stack ?? err.message}\n`);
+    } else {
+      process.stderr.write(`${String(err)}\n`);
+    }
+    process.exit(1);
+  }
+}
+
+runWorker().catch((err) => {
+  if (err instanceof Error) {
+    process.stderr.write(`${err.stack ?? err.message}\n`);
+  } else {
+    process.stderr.write(`${String(err)}\n`);
+  }
+  process.exit(1);
+});

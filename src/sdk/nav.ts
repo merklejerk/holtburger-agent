@@ -1,0 +1,1504 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
+import {
+  checkWatchInPvs,
+  type DoorPolicy,
+  escapeSteepSlopeDownhill,
+  findCrowdBlockers,
+  findIndoorCellCorridor,
+  IDENTITY_ROTATION,
+  jumpOffDropLip,
+  makePathGoal,
+  type NavWatchSpec,
+  offsetOutdoorPosition,
+  openNearbyClosedDoors,
+  openOrPickDoor,
+  resolveCellFloorPosition,
+  runSteer,
+  type SteerResult,
+  type SteerTickDirective,
+  trimLeadingWaypoints,
+} from "./nav-primitives.js";
+import {
+  loadSurvivalResources,
+  runSurvivalReflex,
+  SPRINT_SURVIVAL_CONFIG,
+  type SurvivalConfig,
+} from "./reflex.js";
+import {
+  distance3d,
+  isIndoorLandblock,
+  landblockBlock,
+  toUint32,
+  worldDistance,
+} from "./spatial.js";
+import type { TaskContext } from "./task-runtime.js";
+
+export {
+  type DoorPolicy,
+  matchPortalEntity,
+  type NavWatchSpec,
+  resolveCellFloorPosition,
+  resolveOutdoorCoords,
+  runSteer,
+} from "./nav-primitives.js";
+
+const INDOOR_CORRIDOR_CHUNK = 40;
+/** Native h3d `follow-path` supports 1..=128 waypoints; send full drop-bounded segments to avoid mid-run halts. */
+const MAX_FOLLOW_PATH_WAYPOINTS = 128;
+const OUTDOOR_MIN_SLOPE_Z = 0.72;
+const OUTDOOR_PORTAL_AVOID_RADIUS = 5.0;
+const HORIZON_PREPLAN_REMAINING_WPS = 4;
+const HORIZON_PREPLAN_DISTANCE_M = 22;
+const WATCH_SCAN_INTERVAL_MS = 1_200;
+const PROACTIVE_DOOR_CHECK_INTERVAL_MS = 1_800;
+
+/** Options for `navigateToPosition`, `navigateToEntity`, and `enterPortal`. */
+export interface NavigateOptions {
+  /** Final arrival distance in meters (default `2.0`). */
+  arrivalDistance?: number;
+  /** Movement gait (default `"run"`). */
+  gait?: LiveApiSchemas["Gait"];
+  /** Maximum planning/steering legs before giving up (default `60`). */
+  maxSteps?: number;
+  /** Stuck timeout per steering leg in milliseconds (default `2_500`). */
+  stuckTimeoutMs?: number;
+  /** Maximum downward drop height allowed indoors (default `1.5`m, matching retail EdgeProtection). */
+  maxDropHeight?: number;
+  /** How to handle closed or locked doors encountered along the route (default `"open-and-pick"`). */
+  doorPolicy?: DoorPolicy;
+  /** Optional portal GUID to exclude from outdoor portal avoidance (also marks teleport as arrival). */
+  excludePortalGuid?: number;
+  /** Survival reflex thresholds during navigation (defaults to `SPRINT_SURVIVAL_CONFIG`). */
+  survivalConfig?: SurvivalConfig;
+  /**
+   * Optional ordered follow-on destinations chained seamlessly via lookahead `hot-swap`
+   * (zero halt between waypoints when moving across multi-cell indoor routes).
+   */
+  nextDestinations?: readonly LiveApiSchemas["WorldPosition"][];
+  /**
+   * Optional PVS entity watch evaluated in stride; returns early with `reason: "spotted-target"`
+   * the instant a matching world entity enters detection range.
+   */
+  watch?: NavWatchSpec;
+}
+
+/** Diagnostic record of a steering struggle so callers and the Brain can diagnose issues fast. */
+export interface NavIncident {
+  cellId: number;
+  targetCellId: number;
+  kind: "stuck" | "timed-out";
+  detail: string;
+  elapsedMs: number;
+}
+
+/** Terminal result returned by `navigateToPosition` and `navigateToEntity`. */
+export interface NavigateResult {
+  reached: boolean;
+  reason:
+    | "arrived"
+    | "spotted-target"
+    | "teleported"
+    | "no-path"
+    | "locked-door"
+    | "blocked-by-hostiles"
+    | "stuck"
+    | "max-steps"
+    | "missing-target";
+  steps: number;
+  /** Number of leading destinations completed (primary + chained `nextDestinations`) before returning. */
+  completedDestinations: number;
+  finalDistance: number | null;
+  /** Matched world entity when `reason === "spotted-target"`. */
+  spottedEntity?: LiveApiSchemas["EntitySummary"];
+  /** Structured h3d `IndoorPathFailureReason` when `reason === "no-path"` indoors. */
+  engineFailureReason?: LiveApiSchemas["IndoorPathFailureReason"];
+  /** Living hostile GUIDs crowding the player when `reason === "blocked-by-hostiles"`. */
+  blockingGuids?: number[];
+  /** Closed/locked door GUID when `reason === "locked-door"`. */
+  blockingDoorGuid?: number;
+  /** Non-fatal or terminal steering incidents recorded during navigation. */
+  incidents?: NavIncident[];
+}
+
+type PathLeg = {
+  kind: "path";
+  waypoints: LiveApiSchemas["WorldPosition"][];
+  dropLips: ReadonlySet<number>;
+  isFinal: boolean;
+};
+
+type PlannedLeg =
+  | PathLeg
+  | { kind: "door"; doorGuid: number; approach: LiveApiSchemas["WorldPosition"][] }
+  | {
+      kind: "unreachable";
+      reason: "no-path" | "locked-door";
+      doorGuid?: number;
+      engineFailureReason?: LiveApiSchemas["IndoorPathFailureReason"];
+    };
+
+interface SegmentWindow {
+  seg: LiveApiSchemas["WorldPosition"][];
+  segEnd: number;
+  endsAtDrop: boolean;
+  segArrival: number;
+  burstTimeoutMs: number;
+}
+
+interface NavRunConfig {
+  readonly topology: LiveApiSchemas["WorldCellsView"] | null;
+  readonly survivalConfig: SurvivalConfig;
+  readonly survivalResources: Awaited<ReturnType<typeof loadSurvivalResources>>;
+  readonly watch: NavWatchSpec | undefined;
+  readonly doorPolicy: DoorPolicy;
+  readonly maxDropHeight: number;
+  readonly excludePortalGuid: number | undefined;
+  readonly arrivalDistance: number;
+  readonly gait: LiveApiSchemas["Gait"];
+  readonly maxSteps: number;
+  readonly stuckTimeoutMs: number;
+  readonly teleportedIsSuccess: boolean;
+}
+
+interface NavRouteState {
+  indoor: boolean;
+  destination: LiveApiSchemas["WorldPosition"];
+  remainingDestinations: LiveApiSchemas["WorldPosition"][];
+  completedDestinations: number;
+  avoidCells: Set<number>;
+  seenClosedDoorGuids: Set<number>;
+}
+
+interface NavRuntimeState {
+  steps: number;
+  incidents: NavIncident[];
+  consecutiveStucks: number;
+  entityPushRetries: number;
+  offMeshRecoveryUsed: boolean;
+  lastWatchCheckAt: number;
+  lastDoorCheckAt: number;
+}
+
+interface NavRunState {
+  readonly cfg: NavRunConfig;
+  readonly route: NavRouteState;
+  readonly runtime: NavRuntimeState;
+}
+
+interface ActiveLegCursor {
+  leg: PathLeg;
+  idx: number;
+  window: SegmentWindow;
+  preplannedThisSeg: boolean;
+  segStartPos: LiveApiSchemas["WorldPosition"];
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Outdoor <-> Indoor doorway threshold bridge
+// ---------------------------------------------------------------------------
+
+/** Build an outdoor `WorldPosition` anchored in `landblockId`'s block offset by `(dx, dy)` at altitude `z`. */
+function makeOutdoorBlockPos(
+  landblockId: number,
+  dx: number,
+  dy: number,
+  z: number,
+): LiveApiSchemas["WorldPosition"] {
+  return offsetOutdoorPosition(
+    {
+      landblockId: landblockBlock(landblockId) | 1,
+      coords: { x: 0, y: 0, z },
+      rotation: IDENTITY_ROTATION,
+    },
+    dx,
+    dy,
+    z,
+  );
+}
+
+/** Find the best walkable outdoor-facing doorway portal in `topology` scored by `score(cell, portal)`. */
+function findBestDoorwayPortal(
+  topology: LiveApiSchemas["WorldCellsView"],
+  score: (
+    cell: LiveApiSchemas["CellTopologyView"],
+    portal: LiveApiSchemas["CellPortalView"],
+  ) => number | null,
+): { cell: LiveApiSchemas["CellTopologyView"]; portal: LiveApiSchemas["CellPortalView"] } | null {
+  let best: {
+    cell: LiveApiSchemas["CellTopologyView"];
+    portal: LiveApiSchemas["CellPortalView"];
+    cost: number;
+  } | null = null;
+  for (const cell of topology.cells) {
+    for (const portal of cell.portals) {
+      if (!portal.isOutdoor || portal.traversal !== "walk") continue;
+      const cost = score(cell, portal);
+      if (cost !== null && (!best || cost < best.cost)) {
+        best = { cell, portal, cost };
+      }
+    }
+  }
+  return best ? { cell: best.cell, portal: best.portal } : null;
+}
+
+async function bridgeThresholdIfNeeded(
+  ctx: TaskContext,
+  startPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  options: NavigateOptions,
+  gait: LiveApiSchemas["Gait"],
+  stuckTimeoutMs: number,
+  maxDropHeight: number,
+): Promise<NavigateResult | null> {
+  const { nextDestinations: _omitted, ...bridgeOptions } = options;
+  const startIndoor = isIndoorLandblock(startPos.landblockId);
+  const goalIndoor = isIndoorLandblock(destination.landblockId);
+  if (startIndoor === goalIndoor) return null;
+
+  // Query topology for the indoor side so we find resident cave/building mouths across landblock borders.
+  const indoorBlockId = goalIndoor ? destination.landblockId : startPos.landblockId;
+  const topology = await ctx.client
+    .getWorldCells({ landblock: indoorBlockId }, ctx.signal)
+    .catch(() => null);
+
+  if (!startIndoor && goalIndoor && (!topology || topology.cells.length === 0)) {
+    const blockTarget = makeOutdoorBlockPos(
+      destination.landblockId,
+      destination.coords.x,
+      destination.coords.y,
+      destination.coords.z,
+    );
+    const approach = await navigateToPosition(ctx, blockTarget, {
+      ...bridgeOptions,
+      arrivalDistance: 12,
+    });
+    const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+    if (
+      afterSelf?.position &&
+      landblockBlock(afterSelf.position.landblockId) === landblockBlock(destination.landblockId)
+    ) {
+      return navigateToPosition(ctx, destination, options);
+    }
+    return approach;
+  }
+
+  if (!topology) return null;
+
+  if (!startIndoor && goalIndoor) {
+    const entrance = findBestDoorwayPortal(topology, (cell, portal) => {
+      if (
+        !findIndoorCellCorridor(topology.cells, cell.cellId, destination.landblockId, maxDropHeight)
+      ) {
+        return null;
+      }
+      const portalWorldPos: LiveApiSchemas["WorldPosition"] = {
+        landblockId: landblockBlock(destination.landblockId) | 1,
+        coords: portal.floorCenter,
+        rotation: IDENTITY_ROTATION,
+      };
+      return worldDistance(startPos, portalWorldPos) ?? Number.POSITIVE_INFINITY;
+    });
+    if (!entrance) return null;
+
+    const normal = entrance.portal.inwardNormal ?? null;
+    const exteriorPos = makeOutdoorBlockPos(
+      destination.landblockId,
+      entrance.portal.floorCenter.x + (normal ? -normal.x * 4.0 : 0),
+      entrance.portal.floorCenter.y + (normal ? -normal.y * 4.0 : 0),
+      entrance.portal.floorCenter.z,
+    );
+    const approach = await navigateToPosition(ctx, exteriorPos, {
+      ...bridgeOptions,
+      arrivalDistance: 1.5,
+    });
+    if (!approach.reached) return approach;
+
+    await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? "open-and-pick");
+    const insideCoords = normal
+      ? {
+          x: entrance.portal.floorCenter.x + normal.x * 2.5,
+          y: entrance.portal.floorCenter.y + normal.y * 2.5,
+          z: entrance.portal.floorCenter.z,
+        }
+      : resolveCellFloorPosition(entrance.cell).coords;
+    await runSteer(
+      ctx,
+      {
+        kind: "move-to",
+        destination: {
+          landblockId: entrance.cell.cellId,
+          coords: insideCoords,
+          rotation: IDENTITY_ROTATION,
+        },
+        arrivalDistance: 1.0,
+        finalHeading: null,
+        gait,
+      },
+      stuckTimeoutMs,
+      10_000,
+    );
+    const afterSelf = await ctx.client.getSelf(ctx.signal);
+    return afterSelf.position && isIndoorLandblock(afterSelf.position.landblockId)
+      ? navigateToPosition(ctx, destination, options)
+      : {
+          reached: false,
+          reason: "stuck",
+          steps: approach.steps + 1,
+          completedDestinations: 0,
+          finalDistance: null,
+        };
+  }
+
+  // Indoor -> Outdoor: navigate indoors to nearest walkable exit portal, then step outside.
+  const exit = findBestDoorwayPortal(topology, (cell) => {
+    const corridor = findIndoorCellCorridor(
+      topology.cells,
+      startPos.landblockId,
+      cell.cellId,
+      maxDropHeight,
+    );
+    return corridor ? corridor.length : null;
+  });
+  if (!exit) return null;
+
+  if (toUint32(exit.cell.cellId) !== toUint32(startPos.landblockId)) {
+    const toExit = await navigateToPosition(
+      ctx,
+      {
+        landblockId: exit.cell.cellId,
+        coords: exit.portal.floorCenter,
+        rotation: IDENTITY_ROTATION,
+      },
+      { ...bridgeOptions, arrivalDistance: 1.2 },
+    );
+    if (!toExit.reached) return toExit;
+  }
+
+  await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? "open-and-pick");
+  const normal = exit.portal.inwardNormal ?? null;
+  let outDx = normal ? -normal.x * 4.0 : 0;
+  let outDy = normal ? -normal.y * 4.0 : 0;
+  if (!normal) {
+    const ox = exit.portal.floorCenter.x - exit.cell.origin.x;
+    const oy = exit.portal.floorCenter.y - exit.cell.origin.y;
+    const len = Math.hypot(ox, oy);
+    if (len > 0.05) {
+      outDx = (ox / len) * 4.0;
+      outDy = (oy / len) * 4.0;
+    }
+  }
+  const outsidePos = makeOutdoorBlockPos(
+    startPos.landblockId,
+    exit.portal.floorCenter.x + outDx,
+    exit.portal.floorCenter.y + outDy,
+    exit.portal.floorCenter.z,
+  );
+  await runSteer(
+    ctx,
+    { kind: "move-to", destination: outsidePos, arrivalDistance: 0.8, finalHeading: null, gait },
+    stuckTimeoutMs,
+    8_000,
+  );
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Unified leg planner (`indoor-path` | `outdoor-path` -> `PlannedLeg`)
+// ---------------------------------------------------------------------------
+
+async function planLeg(
+  ctx: TaskContext,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  params: {
+    indoor: boolean;
+    topology: LiveApiSchemas["WorldCellsView"] | null;
+    avoidCells: ReadonlySet<number>;
+    maxDropHeight: number;
+    excludePortalGuid: number | undefined;
+  },
+): Promise<PlannedLeg> {
+  if (params.indoor) {
+    const fullCorridor = params.topology
+      ? findIndoorCellCorridor(
+          params.topology.cells,
+          selfPos.landblockId,
+          destination.landblockId,
+          params.maxDropHeight,
+          params.avoidCells.size > 0 ? params.avoidCells : undefined,
+        )
+      : null;
+
+    const isChunked = Boolean(fullCorridor && fullCorridor.length > INDOOR_CORRIDOR_CHUNK);
+    const chunkCorridor =
+      isChunked && fullCorridor ? fullCorridor.slice(0, INDOOR_CORRIDOR_CHUNK) : null;
+
+    let planDest = destination;
+    if (chunkCorridor && params.topology) {
+      const targetId = chunkCorridor[chunkCorridor.length - 1];
+      const prevId = chunkCorridor[chunkCorridor.length - 2];
+      const targetCell = params.topology.cells.find((c) => toUint32(c.cellId) === targetId);
+      if (targetCell) {
+        planDest = resolveCellFloorPosition(targetCell, prevId);
+      }
+    }
+
+    // Leave corridorCellIds unset by default so h3d's two-pass door-aware indoor-path
+    // can route around closed doors instead of being pinned to static BFS cells.
+    const avoidCellIds = params.avoidCells.size > 0 ? Array.from(params.avoidCells) : null;
+    let preview = await ctx.client.preview(
+      {
+        kind: "indoor-path",
+        from: null,
+        to: planDest,
+        corridorCellIds: null,
+        avoidCellIds,
+        maxDropHeight: params.maxDropHeight,
+        spacing: null,
+        clearanceRadius: null,
+        includeDynamicDoors: true,
+      },
+      ctx.signal,
+    );
+    if (
+      preview.kind === "indoor-path" &&
+      !preview.reachable &&
+      preview.blockedByDoor == null &&
+      chunkCorridor
+    ) {
+      preview = await ctx.client.preview(
+        {
+          kind: "indoor-path",
+          from: null,
+          to: planDest,
+          corridorCellIds: chunkCorridor,
+          avoidCellIds,
+          maxDropHeight: params.maxDropHeight,
+          spacing: null,
+          clearanceRadius: null,
+          includeDynamicDoors: true,
+        },
+        ctx.signal,
+      );
+    }
+    if (preview.kind !== "indoor-path") {
+      return { kind: "unreachable", reason: "no-path" };
+    }
+    if (!preview.reachable) {
+      if (preview.blockedByDoor !== null && preview.blockedByDoor !== undefined) {
+        return { kind: "door", doorGuid: preview.blockedByDoor, approach: preview.waypoints };
+      }
+      return {
+        kind: "unreachable",
+        reason: "no-path",
+        ...(preview.failureReason ? { engineFailureReason: preview.failureReason } : {}),
+      };
+    }
+    return {
+      kind: "path",
+      waypoints: preview.waypoints,
+      dropLips: new Set(preview.dropWaypointIndices ?? []),
+      isFinal: !isChunked,
+    };
+  }
+
+  // Outdoor: pass non-target nearby portals as engine-native `avoidPositions`.
+  const nearbyPortals = await ctx.client
+    .getEntities({ category: "portal", maxDistance: 200, limit: 64, worldOnly: true }, ctx.signal)
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+  const avoidPositions: LiveApiSchemas["OutdoorAvoidZoneSpec"][] = [];
+  for (const portal of nearbyPortals) {
+    if (!portal.position || isIndoorLandblock(portal.position.landblockId)) continue;
+    if (
+      params.excludePortalGuid !== undefined &&
+      toUint32(portal.guid) === toUint32(params.excludePortalGuid)
+    ) {
+      continue;
+    }
+    const dToGoal = worldDistance(portal.position, destination);
+    if (dToGoal !== null && dToGoal <= 5.0) continue;
+    avoidPositions.push({ position: portal.position, radius: OUTDOOR_PORTAL_AVOID_RADIUS });
+    if (avoidPositions.length >= 64) break;
+  }
+
+  const queryOutdoorPath = (minSlopeNormalZ: number | null) =>
+    ctx.client.preview(
+      {
+        kind: "outdoor-path",
+        from: null,
+        to: destination,
+        avoidPositions: avoidPositions.length > 0 ? avoidPositions : null,
+        clearanceRadius: null,
+        spacing: null,
+        minSlopeNormalZ,
+        includeDynamicDoors: true,
+      },
+      ctx.signal,
+    );
+
+  let preview = await queryOutdoorPath(OUTDOOR_MIN_SLOPE_Z);
+  if (
+    preview.kind === "outdoor-path" &&
+    !preview.reachable &&
+    (preview.blockedByDoor === null || preview.blockedByDoor === undefined)
+  ) {
+    preview = await queryOutdoorPath(null);
+  }
+  if (preview.kind !== "outdoor-path") {
+    return { kind: "unreachable", reason: "no-path" };
+  }
+  if (!preview.reachable) {
+    if (preview.blockedByDoor !== null && preview.blockedByDoor !== undefined) {
+      return { kind: "door", doorGuid: preview.blockedByDoor, approach: preview.waypoints };
+    }
+    return { kind: "unreachable", reason: "no-path" };
+  }
+  return {
+    kind: "path",
+    waypoints: preview.waypoints,
+    dropLips: new Set<number>(),
+    isFinal: preview.reachedGoal,
+  };
+}
+
+function tryAvoidLeverDoorCell(
+  doorEntity: LiveApiSchemas["EntitySummary"],
+  selfCellId: number,
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+  avoidCells: Set<number>,
+): boolean {
+  const doorCell = doorEntity.position ? toUint32(doorEntity.position.landblockId) : null;
+  if (doorCell !== null && doorCell !== selfCellId && !avoidCells.has(doorCell)) {
+    avoidCells.add(doorCell);
+    return true;
+  }
+  if (!doorEntity.position || !topology) return false;
+  const curTopo = topology.cells.find((c) => toUint32(c.cellId) === selfCellId);
+  let nearestOther: number | null = null;
+  let nearestDist = Number.POSITIVE_INFINITY;
+  for (const p of curTopo?.portals ?? []) {
+    if (p.otherCellId === null || p.otherCellId === undefined) continue;
+    const d = distance3d(doorEntity.position.coords, p.floorCenter);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearestOther = toUint32(p.otherCellId);
+    }
+  }
+  if (nearestOther !== null && !avoidCells.has(nearestOther)) {
+    avoidCells.add(nearestOther);
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Unified streaming navigation executor
+// ---------------------------------------------------------------------------
+
+function finalizeResult(
+  state: NavRunState,
+  res: Omit<NavigateResult, "steps" | "completedDestinations" | "incidents">,
+): NavigateResult {
+  return {
+    ...res,
+    steps: state.runtime.steps,
+    completedDestinations: state.route.completedDestinations,
+    ...(state.runtime.incidents.length > 0 ? { incidents: state.runtime.incidents } : {}),
+  };
+}
+
+function spottedResult(
+  state: NavRunState,
+  entity: LiveApiSchemas["EntitySummary"],
+): NavigateResult {
+  return finalizeResult(state, {
+    reached: true,
+    reason: "spotted-target",
+    spottedEntity: entity,
+    finalDistance: entity.distanceToSelf ?? null,
+  });
+}
+
+function teleportedResult(state: NavRunState): NavigateResult {
+  return finalizeResult(state, {
+    reached: state.cfg.teleportedIsSuccess,
+    reason: "teleported",
+    finalDistance: 0,
+  });
+}
+
+function advanceDestinationQueue(state: NavRunState): boolean {
+  if (state.route.remainingDestinations.length === 0) return false;
+  state.route.completedDestinations++;
+  state.route.destination =
+    state.route.remainingDestinations.shift() as LiveApiSchemas["WorldPosition"];
+  state.route.indoor = isIndoorLandblock(state.route.destination.landblockId);
+  return true;
+}
+
+async function handleDoorLeg(
+  ctx: TaskContext,
+  leg: Extract<PlannedLeg, { kind: "door" }>,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  distNow: number,
+  state: NavRunState,
+): Promise<NavigateResult | "replan"> {
+  const doorEntity = (
+    await ctx.client
+      .getEntities(
+        { category: "door", maxDistance: 60, limit: 40, includeFacts: true, worldOnly: true },
+        ctx.signal,
+      )
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][])
+  ).find((d) => toUint32(d.guid) === toUint32(leg.doorGuid));
+
+  const cannotOpenUnderPolicy =
+    state.cfg.doorPolicy === "avoid" ||
+    doorEntity?.facts?.useCapability === "unsupported" ||
+    (state.cfg.doorPolicy === "open-only" && doorEntity?.facts?.isLocked === true);
+
+  if (cannotOpenUnderPolicy) {
+    if (
+      doorEntity &&
+      state.route.indoor &&
+      tryAvoidLeverDoorCell(
+        doorEntity,
+        toUint32(selfPos.landblockId),
+        state.cfg.topology,
+        state.route.avoidCells,
+      )
+    ) {
+      return "replan";
+    }
+    return finalizeResult(state, {
+      reached: false,
+      reason: "locked-door",
+      finalDistance: distNow,
+      blockingDoorGuid: leg.doorGuid,
+    });
+  }
+
+  if (leg.approach.length > 0) {
+    state.runtime.steps++;
+    const approach = await runSteer(
+      ctx,
+      makePathGoal(leg.approach, state.route.indoor ? 0.75 : 1.5, 1.0, state.cfg.gait),
+      state.cfg.stuckTimeoutMs,
+      25_000,
+    );
+    if (approach.outcome === "teleported") {
+      return teleportedResult(state);
+    }
+  }
+
+  if (await openOrPickDoor(ctx, leg.doorGuid, state.cfg.doorPolicy)) {
+    state.runtime.consecutiveStucks = 0;
+    return "replan";
+  }
+  return finalizeResult(state, {
+    reached: false,
+    reason: "locked-door",
+    finalDistance: distNow,
+    blockingDoorGuid: leg.doorGuid,
+  });
+}
+
+function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState): SegmentWindow {
+  let segEnd = startIdx;
+  const maxEnd = Math.min(leg.waypoints.length - 1, startIdx + MAX_FOLLOW_PATH_WAYPOINTS - 1);
+  while (segEnd < maxEnd && !leg.dropLips.has(segEnd)) {
+    segEnd++;
+  }
+  const seg = leg.waypoints.slice(startIdx, segEnd + 1);
+  const isLastSeg = segEnd === leg.waypoints.length - 1;
+  const endsAtDrop = leg.dropLips.has(segEnd);
+  const isOverallFinal = isLastSeg && leg.isFinal && state.route.remainingDestinations.length === 0;
+  const segArrival = isOverallFinal
+    ? state.cfg.arrivalDistance
+    : endsAtDrop
+      ? 0.6
+      : state.route.indoor
+        ? 0.8
+        : 2.5;
+
+  let segDist = 0;
+  for (let i = 1; i < seg.length; i++) {
+    const a = seg[i - 1];
+    const b = seg[i];
+    if (a && b) segDist += worldDistance(a, b) ?? 0;
+  }
+  const burstTimeoutMs = Math.max(
+    20_000,
+    Math.min(180_000, Math.ceil((segDist / 2.5) * 1000) + 15_000),
+  );
+  return { seg, segEnd, endsAtDrop, segArrival, burstTimeoutMs };
+}
+
+/** Trim a freshly planned leg against `selfPos`, replace `cursor`, and build a `hot-swap` directive. */
+function applyHotSwapLeg(
+  nextLeg: PathLeg,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  cursor: ActiveLegCursor,
+  state: NavRunState,
+  countStep: boolean,
+): SteerTickDirective | null {
+  if (nextLeg.waypoints.length === 0) return null;
+  const trimmed = trimLeadingWaypoints(nextLeg.waypoints, selfPos, nextLeg.dropLips);
+  if (trimmed.waypoints.length === 0) return null;
+  cursor.leg = { ...nextLeg, waypoints: trimmed.waypoints, dropLips: trimmed.dropLips };
+  cursor.idx = 0;
+  cursor.window = computeSegmentWindow(cursor.leg, 0, state);
+  cursor.preplannedThisSeg = false;
+  cursor.segStartPos = selfPos;
+  if (countStep) state.runtime.steps++;
+  return {
+    kind: "hot-swap",
+    goal: makePathGoal(
+      cursor.window.seg,
+      state.route.indoor ? 0.75 : 1.5,
+      cursor.window.segArrival,
+      state.cfg.gait,
+    ),
+    maxDurationMs: cursor.window.burstTimeoutMs,
+  };
+}
+
+/** Proactively replan an indoor detour when a newly replicated closed door enters PVS ahead. */
+async function tryProactiveDoorDetour(
+  ctx: TaskContext,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  cursor: ActiveLegCursor,
+  state: NavRunState,
+): Promise<SteerTickDirective | null> {
+  const doors = await ctx.client
+    .getEntities(
+      { category: "door", maxDistance: 22, limit: 20, includeFacts: true, worldOnly: true },
+      ctx.signal,
+    )
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+  const newClosed = doors.filter(
+    (d) => d.facts?.isOpen === false && !state.route.seenClosedDoorGuids.has(toUint32(d.guid)),
+  );
+  if (newClosed.length === 0) return null;
+  for (const d of newClosed) state.route.seenClosedDoorGuids.add(toUint32(d.guid));
+
+  const replan = await planLeg(ctx, selfPos, state.route.destination, {
+    indoor: true,
+    topology: state.cfg.topology,
+    avoidCells: state.route.avoidCells,
+    maxDropHeight: state.cfg.maxDropHeight,
+    excludePortalGuid: state.cfg.excludePortalGuid,
+  });
+  return replan.kind === "path" ? applyHotSwapLeg(replan, selfPos, cursor, state, false) : null;
+}
+
+/** Pre-plan the next segment, receding horizon, or chained destination in flight to avoid stops. */
+async function tryHorizonPreplan(
+  ctx: TaskContext,
+  midSelf: LiveApiSchemas["SelfView"],
+  cursor: ActiveLegCursor,
+  state: NavRunState,
+): Promise<SteerTickDirective | null> {
+  const hasMoreInLeg = cursor.window.segEnd < cursor.leg.waypoints.length - 1;
+  const needsHorizonNext = !hasMoreInLeg && !cursor.leg.isFinal;
+  const needsNextDest =
+    !hasMoreInLeg && cursor.leg.isFinal && state.route.remainingDestinations.length > 0;
+
+  if (
+    cursor.window.endsAtDrop ||
+    cursor.preplannedThisSeg ||
+    (!hasMoreInLeg && !needsHorizonNext && !needsNextDest) ||
+    !midSelf.position ||
+    !midSelf.navigation ||
+    state.runtime.steps >= state.cfg.maxSteps
+  ) {
+    return null;
+  }
+
+  const wpCount = midSelf.navigation.waypointCount ?? 1;
+  const wpIdx = midSelf.navigation.waypointIndex ?? 0;
+  const remainingWps = Math.max(0, wpCount - 1 - wpIdx);
+  const remDist = midSelf.navigation.remainingDistance ?? Number.POSITIVE_INFINITY;
+  const nearEnd =
+    remainingWps <= HORIZON_PREPLAN_REMAINING_WPS ||
+    (remainingWps <= HORIZON_PREPLAN_REMAINING_WPS + 2 && remDist <= HORIZON_PREPLAN_DISTANCE_M);
+  if (!nearEnd) return null;
+
+  cursor.preplannedThisSeg = true;
+  if (hasMoreInLeg) {
+    const nextStart = cursor.window.segEnd + 1;
+    cursor.idx = nextStart;
+    cursor.window = computeSegmentWindow(cursor.leg, nextStart, state);
+    cursor.preplannedThisSeg = false;
+    cursor.segStartPos = midSelf.position;
+    state.runtime.steps++;
+    return {
+      kind: "hot-swap",
+      goal: makePathGoal(
+        cursor.window.seg,
+        state.route.indoor ? 0.75 : 1.5,
+        cursor.window.segArrival,
+        state.cfg.gait,
+      ),
+      maxDurationMs: cursor.window.burstTimeoutMs,
+    };
+  }
+
+  const nextDest = needsNextDest
+    ? (state.route.remainingDestinations[0] as LiveApiSchemas["WorldPosition"])
+    : state.route.destination;
+  const nextIndoor = isIndoorLandblock(nextDest.landblockId);
+  if (nextIndoor !== state.route.indoor) return null;
+
+  const nextLeg = await planLeg(ctx, midSelf.position, nextDest, {
+    indoor: nextIndoor,
+    topology: state.cfg.topology,
+    avoidCells: state.route.avoidCells,
+    maxDropHeight: state.cfg.maxDropHeight,
+    excludePortalGuid: state.cfg.excludePortalGuid,
+  });
+  if (nextLeg.kind !== "path") return null;
+
+  if (needsNextDest) {
+    advanceDestinationQueue(state);
+  }
+  return applyHotSwapLeg(nextLeg, midSelf.position, cursor, state, true);
+}
+
+/** Classify and attempt local recovery for a non-arrived steering outcome (`stuck` / `timed-out`). */
+async function handleSteerFailure(
+  ctx: TaskContext,
+  steer: SteerResult,
+  cursor: ActiveLegCursor,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  legStartMs: number,
+  state: NavRunState,
+): Promise<NavigateResult | "replan"> {
+  const afterPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
+  const afterDist = afterPos ? worldDistance(afterPos, state.route.destination) : null;
+  const moved = afterPos ? (worldDistance(cursor.segStartPos, afterPos) ?? 0) : 0;
+
+  state.runtime.incidents.push({
+    cellId: toUint32(afterPos?.landblockId ?? selfPos.landblockId),
+    targetCellId: toUint32(
+      cursor.leg.waypoints[cursor.window.segEnd]?.landblockId ??
+        state.route.destination.landblockId,
+    ),
+    kind: steer.outcome === "timed-out" ? "timed-out" : "stuck",
+    detail:
+      steer.outcome === "timed-out"
+        ? `burst(${cursor.window.seg.length})`
+        : (steer.stuckDetail?.reason ?? "unknown"),
+    elapsedMs: Date.now() - legStartMs,
+  });
+
+  if (steer.outcome === "timed-out") {
+    const crowd = await findCrowdBlockers(ctx);
+    if (crowd.length > 0) {
+      return finalizeResult(state, {
+        reached: false,
+        reason: "blocked-by-hostiles",
+        finalDistance: afterDist,
+        blockingGuids: crowd,
+      });
+    }
+    if (moved >= 5.0) {
+      state.runtime.consecutiveStucks = 0;
+      return "replan";
+    }
+    if (++state.runtime.consecutiveStucks >= 2) {
+      return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
+    }
+    return "replan";
+  }
+
+  if (steer.stuckDetail?.reason === "closed-door" && steer.stuckDetail.blockingEntity) {
+    if (await openOrPickDoor(ctx, steer.stuckDetail.blockingEntity, state.cfg.doorPolicy)) {
+      state.runtime.consecutiveStucks = 0;
+      return "replan";
+    }
+    return finalizeResult(state, {
+      reached: false,
+      reason: "locked-door",
+      finalDistance: afterDist,
+      blockingDoorGuid: steer.stuckDetail.blockingEntity,
+    });
+  }
+
+  const nearbyDoors = await openNearbyClosedDoors(ctx, 4.5, state.cfg.doorPolicy);
+  if (nearbyDoors.status === "opened") {
+    state.runtime.consecutiveStucks = 0;
+    state.runtime.entityPushRetries = 0;
+    return "replan";
+  }
+  if (nearbyDoors.status === "locked") {
+    return finalizeResult(state, {
+      reached: false,
+      reason: "locked-door",
+      finalDistance: afterDist,
+      ...(nearbyDoors.lockedDoorGuid !== undefined
+        ? { blockingDoorGuid: nearbyDoors.lockedDoorGuid }
+        : {}),
+    });
+  }
+
+  if (
+    steer.stuckDetail?.reason === "edge-drop" &&
+    cursor.window.endsAtDrop &&
+    cursor.window.segEnd + 1 < cursor.leg.waypoints.length &&
+    (await jumpOffDropLip(
+      ctx,
+      cursor.leg.waypoints[cursor.window.segEnd + 1] as LiveApiSchemas["WorldPosition"],
+    ))
+  ) {
+    state.runtime.consecutiveStucks = 0;
+    return "replan";
+  }
+
+  const stuckReason = steer.stuckDetail?.reason;
+  const isTerrainStuck = stuckReason === "steep-slope" || stuckReason === "edge-drop";
+  const isEntityStuck = stuckReason === "entity" && Boolean(steer.stuckDetail?.blockingEntity);
+  const crowd = isTerrainStuck ? [] : await findCrowdBlockers(ctx);
+  if (isEntityStuck || crowd.length > 0) {
+    if (isEntityStuck && state.runtime.entityPushRetries === 0) {
+      state.runtime.entityPushRetries++;
+      return "replan";
+    }
+    const blockingGuids =
+      crowd.length > 0
+        ? crowd
+        : steer.stuckDetail?.blockingEntity
+          ? [steer.stuckDetail.blockingEntity]
+          : [];
+    return finalizeResult(state, {
+      reached: false,
+      reason: "blocked-by-hostiles",
+      finalDistance: afterDist,
+      blockingGuids,
+    });
+  }
+
+  if (moved >= 10.0) {
+    state.runtime.consecutiveStucks = 0;
+  }
+  if (
+    !state.route.indoor &&
+    stuckReason === "steep-slope" &&
+    afterPos &&
+    steer.stuckDetail?.normal &&
+    state.runtime.consecutiveStucks === 0
+  ) {
+    await escapeSteepSlopeDownhill(ctx, afterPos, steer.stuckDetail.normal);
+  }
+  if (++state.runtime.consecutiveStucks >= 2) {
+    return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
+  }
+  return "replan";
+}
+
+async function executePathLeg(
+  ctx: TaskContext,
+  initialLeg: PathLeg,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  state: NavRunState,
+): Promise<NavigateResult | "replan" | "completed"> {
+  const cursor: ActiveLegCursor = {
+    leg: initialLeg,
+    idx: 0,
+    window: computeSegmentWindow(initialLeg, 0, state),
+    preplannedThisSeg: false,
+    segStartPos: selfPos,
+  };
+
+  while (cursor.idx < cursor.leg.waypoints.length && state.runtime.steps < state.cfg.maxSteps) {
+    await ctx.checkpoint();
+    cursor.window = computeSegmentWindow(cursor.leg, cursor.idx, state);
+    cursor.preplannedThisSeg = false;
+    let spottedEntity: LiveApiSchemas["EntitySummary"] | null = null;
+
+    state.runtime.steps++;
+    const legStartMs = Date.now();
+    const steer = await runSteer(
+      ctx,
+      makePathGoal(
+        cursor.window.seg,
+        state.route.indoor ? 0.75 : 1.5,
+        cursor.window.segArrival,
+        state.cfg.gait,
+      ),
+      state.cfg.stuckTimeoutMs,
+      cursor.window.burstTimeoutMs,
+      {
+        watchEntities: Boolean(state.cfg.watch) || state.route.indoor,
+        onTick: async (midSelf, { sawEntityEvent }): Promise<SteerTickDirective> => {
+          const survival = await runSurvivalReflex(
+            ctx,
+            midSelf,
+            state.cfg.survivalResources,
+            state.cfg.survivalConfig,
+            { nonBlocking: true },
+          );
+          if (survival.acted) return { kind: "in-stride-action" };
+
+          const now = Date.now();
+          if (
+            state.cfg.watch &&
+            (sawEntityEvent || now - state.runtime.lastWatchCheckAt >= WATCH_SCAN_INTERVAL_MS)
+          ) {
+            state.runtime.lastWatchCheckAt = now;
+            const match = await checkWatchInPvs(ctx, midSelf.guid, state.cfg.watch);
+            if (match) {
+              spottedEntity = match;
+              return { kind: "stop" };
+            }
+          }
+
+          if (
+            state.route.indoor &&
+            sawEntityEvent &&
+            midSelf.position &&
+            now - state.runtime.lastDoorCheckAt >= PROACTIVE_DOOR_CHECK_INTERVAL_MS
+          ) {
+            state.runtime.lastDoorCheckAt = now;
+            const detour = await tryProactiveDoorDetour(ctx, midSelf.position, cursor, state);
+            if (detour) return detour;
+          }
+
+          const horizon = await tryHorizonPreplan(ctx, midSelf, cursor, state);
+          return horizon ?? { kind: "continue" };
+        },
+      },
+    );
+
+    if (spottedEntity) {
+      return spottedResult(state, spottedEntity);
+    }
+
+    if (steer.outcome === "teleported") {
+      return teleportedResult(state);
+    }
+
+    if (steer.outcome === "arrived") {
+      state.runtime.consecutiveStucks = 0;
+      state.runtime.entityPushRetries = 0;
+      cursor.segStartPos = cursor.window.seg[cursor.window.seg.length - 1] ?? cursor.segStartPos;
+      if (cursor.window.endsAtDrop && cursor.window.segEnd + 1 < cursor.leg.waypoints.length) {
+        if (
+          !(await jumpOffDropLip(
+            ctx,
+            cursor.leg.waypoints[cursor.window.segEnd + 1] as LiveApiSchemas["WorldPosition"],
+          ))
+        ) {
+          return finalizeResult(state, {
+            reached: false,
+            reason: "stuck",
+            finalDistance: worldDistance(selfPos, state.route.destination),
+          });
+        }
+        cursor.idx = cursor.window.segEnd + 2;
+      } else {
+        cursor.idx = cursor.window.segEnd + 1;
+      }
+      if (cursor.idx < cursor.leg.waypoints.length) {
+        const midSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+        if (midSelf?.position) cursor.segStartPos = midSelf.position;
+        if (
+          midSelf &&
+          (
+            await runSurvivalReflex(
+              ctx,
+              midSelf,
+              state.cfg.survivalResources,
+              state.cfg.survivalConfig,
+            )
+          ).acted
+        ) {
+          return "replan";
+        }
+      }
+      continue;
+    }
+
+    return handleSteerFailure(ctx, steer, cursor, selfPos, legStartMs, state);
+  }
+
+  return "completed";
+}
+
+/**
+ * Navigate to any `WorldPosition` (indoor, outdoor, or across a building/cave doorway)
+ * using `h3d`'s native `indoor-path` / `outdoor-path` + continuous streaming `follow-path`
+ * steering with lookahead horizon `hot-swap` and optional PVS entity watching.
+ */
+export async function navigateToPosition(
+  ctx: TaskContext,
+  destination: LiveApiSchemas["WorldPosition"],
+  options: NavigateOptions = {},
+): Promise<NavigateResult> {
+  const arrivalDistance = options.arrivalDistance ?? 2.0;
+  const gait = options.gait ?? "run";
+  const maxSteps = options.maxSteps ?? 60;
+  const stuckTimeoutMs = options.stuckTimeoutMs ?? 2_500;
+  const maxDropHeight = options.maxDropHeight ?? 1.5;
+
+  const [initialSelf, survivalResources] = await Promise.all([
+    ctx.client.getSelf(ctx.signal),
+    loadSurvivalResources(ctx),
+  ]);
+  if (!initialSelf.position) {
+    return {
+      reached: false,
+      reason: "no-path",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: null,
+    };
+  }
+
+  if (options.watch) {
+    const spotted = await checkWatchInPvs(ctx, initialSelf.guid, options.watch);
+    if (spotted) {
+      return {
+        reached: true,
+        reason: "spotted-target",
+        spottedEntity: spotted,
+        steps: 0,
+        completedDestinations: 0,
+        finalDistance: spotted.distanceToSelf ?? null,
+      };
+    }
+  }
+
+  const bridged = await bridgeThresholdIfNeeded(
+    ctx,
+    initialSelf.position,
+    destination,
+    options,
+    gait,
+    stuckTimeoutMs,
+    maxDropHeight,
+  );
+  if (bridged) return bridged;
+
+  const indoor = isIndoorLandblock(destination.landblockId);
+  const state: NavRunState = {
+    cfg: {
+      topology: indoor
+        ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
+        : null,
+      survivalConfig: options.survivalConfig ?? SPRINT_SURVIVAL_CONFIG,
+      survivalResources,
+      watch: options.watch,
+      doorPolicy: options.doorPolicy ?? "open-and-pick",
+      maxDropHeight,
+      excludePortalGuid: options.excludePortalGuid,
+      arrivalDistance,
+      gait,
+      maxSteps,
+      stuckTimeoutMs,
+      teleportedIsSuccess: options.excludePortalGuid !== undefined,
+    },
+    route: {
+      indoor,
+      destination,
+      remainingDestinations: [...(options.nextDestinations ?? [])],
+      completedDestinations: 0,
+      avoidCells: new Set<number>(),
+      seenClosedDoorGuids: new Set<number>(),
+    },
+    runtime: {
+      steps: 0,
+      incidents: [],
+      consecutiveStucks: 0,
+      entityPushRetries: 0,
+      offMeshRecoveryUsed: false,
+      lastWatchCheckAt: Date.now(),
+      lastDoorCheckAt: 0,
+    },
+  };
+
+  while (state.runtime.steps < state.cfg.maxSteps && !ctx.signal.aborted) {
+    await ctx.checkpoint();
+    const self = await ctx.client.getSelf(ctx.signal);
+    if (!self.position) {
+      return finalizeResult(state, { reached: false, reason: "no-path", finalDistance: null });
+    }
+    if (
+      (await runSurvivalReflex(ctx, self, state.cfg.survivalResources, state.cfg.survivalConfig))
+        .acted
+    ) {
+      continue;
+    }
+
+    if (state.cfg.watch) {
+      const spotted = await checkWatchInPvs(ctx, self.guid, state.cfg.watch);
+      if (spotted) {
+        return spottedResult(state, spotted);
+      }
+    }
+
+    const distNow = worldDistance(self.position, state.route.destination);
+    if (distNow === null) {
+      return teleportedResult(state);
+    }
+    const sameIndoorCell =
+      !state.route.indoor ||
+      toUint32(self.position.landblockId) === toUint32(state.route.destination.landblockId);
+    if (distNow <= state.cfg.arrivalDistance && sameIndoorCell) {
+      if (advanceDestinationQueue(state)) continue;
+      state.route.completedDestinations++;
+      return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
+    }
+
+    const leg = await planLeg(ctx, self.position, state.route.destination, {
+      indoor: state.route.indoor,
+      topology: state.cfg.topology,
+      avoidCells: state.route.avoidCells,
+      maxDropHeight: state.cfg.maxDropHeight,
+      excludePortalGuid: state.cfg.excludePortalGuid,
+    });
+
+    if (leg.kind === "unreachable") {
+      // One-shot indoor recovery when standing on a ledge/edge-drop lip (`start-off-mesh`):
+      // nudge toward the current cell's walkable portal floorCenter and retry planning once.
+      if (
+        state.route.indoor &&
+        leg.engineFailureReason === "start-off-mesh" &&
+        !state.runtime.offMeshRecoveryUsed &&
+        state.cfg.topology
+      ) {
+        const curCell = state.cfg.topology.cells.find(
+          (c) => toUint32(c.cellId) === toUint32(self.position?.landblockId ?? 0),
+        );
+        if (curCell) {
+          state.runtime.offMeshRecoveryUsed = true;
+          await runSteer(
+            ctx,
+            {
+              kind: "move-to",
+              destination: resolveCellFloorPosition(curCell),
+              arrivalDistance: 1.0,
+              finalHeading: null,
+              gait: state.cfg.gait,
+            },
+            state.cfg.stuckTimeoutMs,
+            6_000,
+          );
+          continue;
+        }
+      }
+      return finalizeResult(state, {
+        reached: false,
+        reason: leg.reason,
+        finalDistance: distNow,
+        ...(leg.doorGuid !== undefined ? { blockingDoorGuid: leg.doorGuid } : {}),
+        ...(leg.engineFailureReason !== undefined
+          ? { engineFailureReason: leg.engineFailureReason }
+          : {}),
+      });
+    }
+    if (leg.kind === "door") {
+      const doorOutcome = await handleDoorLeg(ctx, leg, self.position, distNow, state);
+      if (doorOutcome !== "replan") return doorOutcome;
+      continue;
+    }
+    if (leg.waypoints.length === 0) {
+      if (advanceDestinationQueue(state)) continue;
+      state.route.completedDestinations++;
+      return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
+    }
+
+    const pathOutcome = await executePathLeg(ctx, leg, self.position, state);
+    if (pathOutcome === "replan") continue;
+    if (pathOutcome !== "completed") return pathOutcome;
+    if (leg.isFinal && state.route.remainingDestinations.length === 0) {
+      state.route.completedDestinations++;
+      const endSelf = await ctx.client.getSelf(ctx.signal);
+      const finalDist = endSelf.position
+        ? worldDistance(endSelf.position, state.route.destination)
+        : null;
+      return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: finalDist });
+    }
+  }
+
+  const endSelf = await ctx.client.getSelf(ctx.signal);
+  const finalDist = endSelf.position
+    ? worldDistance(endSelf.position, state.route.destination)
+    : null;
+  return finalizeResult(state, { reached: false, reason: "max-steps", finalDistance: finalDist });
+}
+
+// ---------------------------------------------------------------------------
+// Public entity & portal helpers
+// ---------------------------------------------------------------------------
+
+/** Navigate to a world entity via `navigateToPosition`, then settle with `approach`. */
+export async function navigateToEntity(
+  ctx: TaskContext,
+  targetGuid: number,
+  options: NavigateOptions = {},
+): Promise<NavigateResult> {
+  const entities = await ctx.client.getEntities(
+    { maxDistance: 200, limit: 200, worldOnly: true },
+    ctx.signal,
+  );
+  const target = entities.find((e) => toUint32(e.guid) === toUint32(targetGuid));
+  if (!target?.position) {
+    return {
+      reached: false,
+      reason: "missing-target",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: null,
+    };
+  }
+
+  const arrivalDistance = options.arrivalDistance ?? (target.isVendor ? 4.5 : 2.0);
+  const gait = options.gait ?? "run";
+  const stuckTimeoutMs = options.stuckTimeoutMs ?? 2_500;
+
+  const initialSelf = await ctx.client.getSelf(ctx.signal);
+  const directDist =
+    initialSelf.position &&
+    !isIndoorLandblock(initialSelf.position.landblockId) &&
+    !isIndoorLandblock(target.position.landblockId)
+      ? worldDistance(initialSelf.position, target.position)
+      : null;
+
+  if (directDist !== null && directDist <= 18) {
+    const directSteer = await runSteer(
+      ctx,
+      { kind: "approach", target: target.guid, arrivalDistance, gait },
+      stuckTimeoutMs,
+      10_000,
+    );
+    if (directSteer.outcome === "teleported") {
+      return {
+        reached: true,
+        reason: "teleported",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 0,
+      };
+    }
+    if (directSteer.outcome === "arrived") {
+      const endSelf = await ctx.client.getSelf(ctx.signal);
+      return {
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: endSelf.position ? worldDistance(endSelf.position, target.position) : null,
+      };
+    }
+  }
+
+  const navResult = await navigateToPosition(ctx, target.position, {
+    ...options,
+    arrivalDistance: Math.max(arrivalDistance, 2.5),
+  });
+  if (navResult.reason === "teleported" || !navResult.reached) {
+    return navResult;
+  }
+
+  const steer = await runSteer(
+    ctx,
+    { kind: "approach", target: target.guid, arrivalDistance, gait },
+    stuckTimeoutMs,
+    12_000,
+  );
+  if (steer.outcome === "teleported") {
+    return {
+      reached: true,
+      reason: "teleported",
+      steps: navResult.steps + 1,
+      completedDestinations: 1,
+      finalDistance: 0,
+    };
+  }
+
+  const endSelf = await ctx.client.getSelf(ctx.signal);
+  const finalDist = endSelf.position ? worldDistance(endSelf.position, target.position) : null;
+  const reached =
+    steer.outcome === "arrived" || (finalDist !== null && finalDist <= arrivalDistance + 1.0);
+  return {
+    reached,
+    reason: steer.outcome === "stuck" ? "stuck" : "arrived",
+    steps: navResult.steps + 1,
+    completedDestinations: reached ? 1 : 0,
+    finalDistance: finalDist,
+    ...(navResult.incidents ? { incidents: navResult.incidents } : {}),
+  };
+}
+
+/** Wait until the player exits portal-space and settles back to `in-world`. */
+async function waitForPortalTransition(
+  ctx: TaskContext,
+  previousLandblockBlock: number,
+  timeoutMs = 18_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  let sawTransition = false;
+
+  while (Date.now() < deadline && !ctx.signal.aborted) {
+    await ctx.checkpoint();
+    const [info, self] = await Promise.all([
+      ctx.client.getInfo(ctx.signal),
+      ctx.client.getSelf(ctx.signal).catch(() => null),
+    ]);
+
+    if (info.lifecycle === "portal-space") {
+      sawTransition = true;
+    } else if (info.lifecycle === "in-world" && self?.position) {
+      if (sawTransition || landblockBlock(self.position.landblockId) !== previousLandblockBlock) {
+        return true;
+      }
+    }
+    await ctx.sleep(350);
+  }
+  return false;
+}
+
+/** Navigate to a portal entity, use it if walking near it didn't auto-portal, and wait for `in-world`. */
+export async function enterPortal(
+  ctx: TaskContext,
+  portalGuid: number,
+  options: NavigateOptions = {},
+): Promise<{ entered: boolean; reason: string }> {
+  const beforeSelf = await ctx.client.getSelf(ctx.signal);
+  if (!beforeSelf.position) {
+    return { entered: false, reason: "Player position unavailable" };
+  }
+  const beforeBlock = landblockBlock(beforeSelf.position.landblockId);
+
+  const nav = await navigateToEntity(ctx, portalGuid, {
+    ...options,
+    arrivalDistance: 1.2,
+    excludePortalGuid: portalGuid,
+  });
+
+  if (nav.reason === "teleported") {
+    const settled = await waitForPortalTransition(ctx, beforeBlock);
+    return { entered: settled, reason: settled ? "teleported" : "portal-timeout" };
+  }
+  if (!nav.reached) {
+    return { entered: false, reason: nav.reason };
+  }
+
+  const midSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+  if (midSelf?.position && landblockBlock(midSelf.position.landblockId) !== beforeBlock) {
+    const settled = await waitForPortalTransition(ctx, beforeBlock);
+    return { entered: settled, reason: settled ? "auto-portaled" : "portal-timeout" };
+  }
+
+  await ctx.client
+    .command(
+      { kind: "use-entity", guid: portalGuid, unrestricted: false },
+      { until: "accepted" },
+      ctx.signal,
+    )
+    .catch(() => {});
+
+  const settled = await waitForPortalTransition(ctx, beforeBlock);
+  return { entered: settled, reason: settled ? "used-portal" : "portal-timeout" };
+}

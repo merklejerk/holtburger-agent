@@ -1,0 +1,538 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type {
+  DaemonRecord,
+  DaemonStatus,
+  LiveApiSchemas,
+  WaitResponse,
+} from "../protocol/types.js";
+import { LiveApiClient } from "../sdk/client.js";
+import { parseNumberArg } from "../sdk/task-runtime.js";
+
+function getRootDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, "..", "..");
+}
+
+function getRecordPath(rootDir: string): string {
+  return path.join(rootDir, ".bot", "daemon.json");
+}
+
+function readDaemonRecord(rootDir: string): DaemonRecord | null {
+  try {
+    const raw = fs.readFileSync(getRecordPath(rootDir), "utf8");
+    const parsed = JSON.parse(raw) as Partial<DaemonRecord>;
+    if (
+      typeof parsed.pid === "number" &&
+      typeof parsed.ipcPort === "number" &&
+      typeof parsed.apiUrl === "string" &&
+      typeof parsed.startedAt === "number"
+    ) {
+      return parsed as DaemonRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function probeDaemon(ipcPort: number): Promise<{ ok: boolean; connected: boolean } | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${ipcPort}/daemon/health`, {
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    return (await res.json()) as { ok: boolean; connected: boolean };
+  } catch {
+    return null;
+  }
+}
+
+async function requireLiveDaemon(
+  rootDir: string,
+): Promise<{ record: DaemonRecord; baseUrl: string }> {
+  const record = readDaemonRecord(rootDir);
+  if (!record) {
+    throw new Error(
+      "No attached daemon found (.bot/daemon.json missing). Run `./bot attach` first.",
+    );
+  }
+  const health = await probeDaemon(record.ipcPort);
+  if (!health) {
+    try {
+      fs.unlinkSync(getRecordPath(rootDir));
+    } catch {
+      // Ignore cleanup race.
+    }
+    throw new Error("Daemon is no longer running (stale record cleaned up). Run `./bot attach`.");
+  }
+  return { record, baseUrl: `http://127.0.0.1:${record.ipcPort}` };
+}
+
+const BOOLEAN_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
+  attach: new Set(["multiplayer", "mp"]),
+  snapshot: new Set(["full"]),
+  say: new Set(["local", "fellowship"]),
+  cmd: new Set(["settled"]),
+};
+
+/** Parse CLI positional arguments and `--flag` / `--flag=value` options cleanly. */
+export function parseFlags(
+  argv: readonly string[],
+  booleanFlags?: ReadonlySet<string>,
+): {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+} {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === undefined) continue;
+
+    if (token === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+
+    if (token.startsWith("--") && token.length > 2) {
+      const stripped = token.slice(2);
+      const eqIdx = stripped.indexOf("=");
+      if (eqIdx >= 0) {
+        flags[stripped.slice(0, eqIdx)] = stripped.slice(eqIdx + 1);
+      } else if (booleanFlags?.has(stripped)) {
+        flags[stripped] = true;
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          flags[stripped] = next;
+          i++;
+        } else {
+          flags[stripped] = true;
+        }
+      }
+    } else {
+      positional.push(token);
+    }
+  }
+
+  return { positional, flags };
+}
+
+function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function daemonJson<T>(
+  baseUrl: string,
+  method: "GET" | "POST",
+  route: string,
+  body?: unknown,
+): Promise<T> {
+  const init: RequestInit = {
+    method,
+    headers: body !== undefined ? { "content-type": "application/json" } : {},
+  };
+  if (body !== undefined) {
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(`${baseUrl}${route}`, init);
+  const text = await res.text();
+  const parsed: unknown = text.length > 0 ? JSON.parse(text) : null;
+  if (!res.ok) {
+    const msg =
+      typeof parsed === "object" && parsed !== null && "error" in parsed
+        ? String((parsed as { error: unknown }).error)
+        : text || res.statusText;
+    throw new Error(`Daemon HTTP ${res.status} on ${method} ${route}: ${msg}`);
+  }
+  return parsed as T;
+}
+
+function resolveAttachUrl(rootDir: string, flags: Record<string, string | boolean>): string {
+  if (typeof flags.url === "string" && flags.url.trim().length > 0) {
+    return flags.url.trim().replace(/\/+$/, "");
+  }
+  if (typeof flags.port === "string" && /^\d+$/.test(flags.port.trim())) {
+    return `http://127.0.0.1:${flags.port.trim()}`;
+  }
+  if (process.env.HOLTBURGER_URL && process.env.HOLTBURGER_URL.trim().length > 0) {
+    return process.env.HOLTBURGER_URL.trim().replace(/\/+$/, "");
+  }
+  const existing = readDaemonRecord(rootDir);
+  if (existing) {
+    return existing.apiUrl.replace(/\/+$/, "");
+  }
+  throw new Error(
+    "Missing Holtburger Live API endpoint. Pass --url http://127.0.0.1:<port>, --port <port>, or set HOLTBURGER_URL (Holtburger binds a dynamic port per client instance).",
+  );
+}
+
+async function cmdAttach(rootDir: string, flags: Record<string, string | boolean>): Promise<void> {
+  const apiUrl = resolveAttachUrl(rootDir, flags);
+  const multiplayer = flags.multiplayer === true || flags.mp === true;
+
+  // Verify Holtburger Live API is reachable before spawning daemon.
+  const directClient = new LiveApiClient({ baseUrl: apiUrl });
+  await directClient.getInfo(AbortSignal.timeout(4_000));
+
+  const existing = readDaemonRecord(rootDir);
+  if (existing) {
+    const health = await probeDaemon(existing.ipcPort);
+    if (health && existing.apiUrl === apiUrl) {
+      const baseUrl = `http://127.0.0.1:${existing.ipcPort}`;
+      if (multiplayer) {
+        await daemonJson(baseUrl, "POST", "/daemon/multiplayer", { enabled: true });
+      }
+      const status = await daemonJson<DaemonStatus>(baseUrl, "GET", "/daemon/status");
+      printJson({ alreadyAttached: true, ...status });
+      return;
+    }
+    if (health && existing.apiUrl !== apiUrl) {
+      await daemonJson(`http://127.0.0.1:${existing.ipcPort}`, "POST", "/daemon/shutdown").catch(
+        () => {},
+      );
+    }
+    try {
+      fs.unlinkSync(getRecordPath(rootDir));
+    } catch {
+      // Stale file already gone.
+    }
+  }
+
+  const daemonEntry = path.join(rootDir, "src", "daemon", "index.ts");
+  const logDir = path.join(rootDir, ".bot");
+  fs.mkdirSync(logDir, { recursive: true });
+  const logFd = fs.openSync(path.join(logDir, "daemon.log"), "a");
+
+  const child = spawn(process.execPath, ["--import", "tsx", daemonEntry], {
+    cwd: rootDir,
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    env: {
+      ...process.env,
+      HOLTBURGER_URL: apiUrl,
+      HOLTBURGER_AGENT_MULTIPLAYER: multiplayer ? "true" : "false",
+    },
+  });
+  child.unref();
+  fs.closeSync(logFd);
+
+  // Poll until daemon writes record and reports WS connected.
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const rec = readDaemonRecord(rootDir);
+    if (rec) {
+      const health = await probeDaemon(rec.ipcPort);
+      if (health?.connected) {
+        const status = await daemonJson<DaemonStatus>(
+          `http://127.0.0.1:${rec.ipcPort}`,
+          "GET",
+          "/daemon/status",
+        );
+        printJson({ alreadyAttached: false, ...status });
+        return;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  throw new Error(
+    `Timed out waiting for daemon to attach to ${apiUrl}. Check .bot/daemon.log for details.`,
+  );
+}
+
+async function cmdDetach(rootDir: string): Promise<void> {
+  const record = readDaemonRecord(rootDir);
+  if (!record) {
+    printJson({ detached: true, wasRunning: false });
+    return;
+  }
+  const health = await probeDaemon(record.ipcPort);
+  if (health) {
+    await daemonJson(`http://127.0.0.1:${record.ipcPort}`, "POST", "/daemon/shutdown").catch(
+      () => {},
+    );
+  }
+  try {
+    fs.unlinkSync(getRecordPath(rootDir));
+  } catch {
+    // Already removed by daemon shutdown.
+  }
+  printJson({ detached: true, wasRunning: health !== null });
+}
+
+async function cmdTasks(rootDir: string): Promise<void> {
+  const tasksDir = path.join(rootDir, "src", "tasks");
+  if (!fs.existsSync(tasksDir)) {
+    printJson({ tasks: [] });
+    return;
+  }
+  const files = fs
+    .readdirSync(tasksDir)
+    .filter((f) => f.endsWith(".ts"))
+    .sort();
+  const tasks: Array<{ name: string; file: string; description: string }> = [];
+
+  for (const file of files) {
+    const fullPath = path.join(tasksDir, file);
+    const fallbackName = path.basename(file, ".ts");
+    try {
+      const mod = (await import(pathToFileURL(fullPath).href)) as {
+        default?: { name?: string; description?: string };
+      };
+      tasks.push({
+        name: mod.default?.name ?? fallbackName,
+        file: `src/tasks/${file}`,
+        description: mod.default?.description ?? "(no description)",
+      });
+    } catch (err) {
+      tasks.push({
+        name: fallbackName,
+        file: `src/tasks/${file}`,
+        description: `Error loading task: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  printJson({ tasks });
+}
+
+function printHelp(): void {
+  process.stdout.write(
+    [
+      "holtburger-agent CLI (./bot <command> | npm run bot -- <command>)",
+      "",
+      "Session & Listening:",
+      "  attach (--url <url> | --port <port>) [--multiplayer]    Attach daemon to Holtburger (or set HOLTBURGER_URL)",
+      "  detach                                                  Stop daemon and clear HUD",
+      "  status                                                  Show daemon, mode, and active task",
+      "  wait [--timeout <sec>] [--after <cursor>]               Block until next inbox event (0 = indefinite)",
+      "  snapshot [--full]                                       Compact live game state summary",
+      "",
+      "Task Execution & Co-op Control:",
+      "  tasks                                                   List available tasks in src/tasks/",
+      "  run <task-or-path> [--arg value ...]                    Run (or replace) a hot-reloaded TS task",
+      "  stop                                                    Stop active task and halt movement/combat",
+      "  pause                                                   Pause automation and wait",
+      "  resume                                                  Resume after user pause/takeover",
+      "  multiplayer <on|off>                                    Toggle fellowship 'bot, ...' listener",
+      "",
+      "Communication & HUD:",
+      "  say <message> [--local | --fellowship | --tell <name>]  Reply to player (default --local) or fellowship",
+      "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
+      "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
+      "  hud clear-markers [namespace]                           Clear 3D HUD markers",
+      "  cmd <json> [--settled | --wait settled] [--timeout <ms>] Send raw ApiCommand JSON via gated proxy",
+      "",
+    ].join("\n"),
+  );
+}
+
+async function callDaemonAndPrint(
+  rootDir: string,
+  method: "GET" | "POST",
+  endpoint: string,
+  body?: unknown,
+): Promise<void> {
+  const { baseUrl } = await requireLiveDaemon(rootDir);
+  printJson(await daemonJson(baseUrl, method, endpoint, body));
+}
+
+async function main(): Promise<void> {
+  const rootDir = getRootDir();
+  const [subcommand, ...rest] = process.argv.slice(2);
+
+  if (!subcommand || subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
+    printHelp();
+    return;
+  }
+
+  const { positional, flags } = parseFlags(rest, BOOLEAN_FLAGS_BY_CMD[subcommand]);
+
+  switch (subcommand) {
+    case "attach":
+      await cmdAttach(rootDir, flags);
+      return;
+
+    case "detach":
+      await cmdDetach(rootDir);
+      return;
+
+    case "tasks":
+      await cmdTasks(rootDir);
+      return;
+
+    case "status":
+      await callDaemonAndPrint(rootDir, "GET", "/daemon/status");
+      return;
+
+    case "wait": {
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const after = typeof flags.after === "string" ? flags.after : null;
+      const timeoutSec = parseNumberArg(flags.timeout, 0);
+      const deadline = timeoutSec > 0 ? Date.now() + Math.round(timeoutSec * 1_000) : null;
+
+      // Chunk long-polls to 60s so neither Node's undici headersTimeout nor http.Server.requestTimeout
+      // (both 300s by default) aborts an indefinite `./bot wait`.
+      const WAIT_CHUNK_MS = 60_000;
+      for (;;) {
+        const remaining = deadline !== null ? deadline - Date.now() : WAIT_CHUNK_MS;
+        const chunkMs =
+          deadline !== null ? Math.max(1, Math.min(WAIT_CHUNK_MS, remaining)) : WAIT_CHUNK_MS;
+        const qs = new URLSearchParams();
+        if (after !== null) {
+          qs.set("after", after);
+        }
+        qs.set("timeoutMs", String(chunkMs));
+        const result = await daemonJson<WaitResponse>(
+          baseUrl,
+          "GET",
+          `/daemon/wait?${qs.toString()}`,
+        );
+        if (!result.timedOut || (deadline !== null && Date.now() >= deadline)) {
+          printJson(result);
+          return;
+        }
+      }
+    }
+
+    case "snapshot":
+      await callDaemonAndPrint(
+        rootDir,
+        "GET",
+        `/daemon/snapshot${flags.full === true ? "?full=true" : ""}`,
+      );
+      return;
+
+    case "run": {
+      const task = positional[0];
+      if (!task) {
+        throw new Error("Usage: ./bot run <task-or-path> [--arg value ...]");
+      }
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/run", { task, args: flags });
+      return;
+    }
+
+    case "stop":
+    case "pause":
+    case "resume":
+      await callDaemonAndPrint(rootDir, "POST", `/daemon/${subcommand}`);
+      return;
+
+    case "multiplayer":
+    case "mp": {
+      const val = positional[0]?.toLowerCase();
+      if (val !== "on" && val !== "off") {
+        throw new Error("Usage: ./bot multiplayer <on|off>");
+      }
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/multiplayer", { enabled: val === "on" });
+      return;
+    }
+
+    case "say": {
+      const message = positional.join(" ").trim();
+      if (!message) {
+        throw new Error("Usage: ./bot say <message> [--local | --fellowship | --tell <name>]");
+      }
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      if (flags.fellowship === true) {
+        const res = await client.chat({ kind: "channel", channel: "fellowship", message });
+        printJson({ ok: res.accepted, channel: "fellowship", message });
+        return;
+      }
+      if (typeof flags.tell === "string") {
+        const res = await client.chat({
+          kind: "tell",
+          target: { kind: "player", name: flags.tell },
+          message,
+        });
+        printJson({ ok: res.accepted, tell: flags.tell, message });
+        return;
+      }
+      const style = (
+        typeof flags.style === "string" ? flags.style : "info"
+      ) as LiveApiSchemas["UiPrintStyle"];
+      const res = await client.uiPrint(message, style);
+      printJson({ ok: res.accepted, channel: "local", message });
+      return;
+    }
+
+    case "hud": {
+      const action = positional[0];
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+
+      if (action === "status") {
+        const content = positional.slice(1).join(" ").trim();
+        const title = typeof flags.title === "string" ? flags.title : undefined;
+        const res = await client.hudSetStatus(content.length > 0 ? content : null, title);
+        printJson({ ok: res.accepted });
+        return;
+      }
+      if (action === "toast") {
+        const message = positional.slice(1).join(" ").trim();
+        const level = (
+          typeof flags.level === "string" ? flags.level : "info"
+        ) as LiveApiSchemas["HudToastLevel"];
+        const cue =
+          typeof flags.cue === "string" ? (flags.cue as LiveApiSchemas["HudAudioCue"]) : undefined;
+        const res = await client.hudToast(message, level, cue);
+        printJson({ ok: res.accepted });
+        return;
+      }
+      if (action === "clear-markers") {
+        const ns = positional[1] ?? null;
+        const res = await client.hudClearMarkers(ns);
+        printJson({ ok: res.accepted, namespace: ns });
+        return;
+      }
+      throw new Error("Usage: ./bot hud <status|toast|clear-markers> ...");
+    }
+
+    case "cmd": {
+      const rawJson = positional.join(" ").trim();
+      if (!rawJson) {
+        throw new Error(
+          'Usage: ./bot cmd \'{"kind":"ui-print","message":"hi","style":"info"}\' [--settled | --wait settled] [--timeout <ms>]',
+        );
+      }
+      const command = JSON.parse(rawJson) as LiveApiSchemas["ApiCommand"];
+      const waitFlag = typeof flags.wait === "string" ? flags.wait.toLowerCase() : null;
+      if (waitFlag !== null && waitFlag !== "accepted" && waitFlag !== "settled") {
+        throw new Error(`Invalid --wait value "${flags.wait}". Expected "accepted" or "settled".`);
+      }
+      const waitUntil: LiveApiSchemas["WaitUntil"] =
+        flags.settled === true || waitFlag === "settled" ? "settled" : "accepted";
+      const parsedTimeout = parseNumberArg(flags.timeout, 0);
+      const timeoutMs = parsedTimeout > 0 ? Math.round(parsedTimeout) : undefined;
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const waitPolicy: Partial<LiveApiSchemas["WaitPolicy"]> =
+        timeoutMs !== undefined ? { until: waitUntil, timeoutMs } : { until: waitUntil };
+      const res = await client.command(command, waitPolicy);
+      printJson(res);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command "${subcommand}". Run \`./bot --help\` for usage.`);
+  }
+}
+
+const isEntrypoint =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`Error: ${message}\n`);
+    process.exit(1);
+  });
+}

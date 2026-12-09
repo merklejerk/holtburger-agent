@@ -1,0 +1,445 @@
+import http from "node:http";
+import type {
+  BotPausedPayload,
+  DaemonStatus,
+  LiveApiSchemas,
+  RunTaskRequest,
+  WaitResponse,
+} from "../protocol/types.js";
+import type { LiveApiClient } from "../sdk/client.js";
+import type { InboxQueue } from "./inbox.js";
+import type { LiveApiBridge } from "./live-api-bridge.js";
+import type { TaskSupervisor } from "./supervisor.js";
+
+/** Non-gameplay commands allowed even while the bot or h3d is paused. */
+const ALWAYS_ALLOWED_COMMAND_KINDS = new Set<string>([
+  "ui-print",
+  "hud-toast",
+  "hud-set-status",
+  "hud-upsert-markers",
+  "hud-clear-markers",
+  "hud-set-waypoint",
+  "hud-play-cue",
+]);
+
+interface DaemonServerDeps {
+  apiUrl: string;
+  startedAt: number;
+  client: LiveApiClient;
+  bridge: Pick<LiveApiBridge, "connected" | "info" | "latestEventSeq" | "getSelfSummary">;
+  inbox: InboxQueue;
+  supervisor: TaskSupervisor;
+  onShutdown: () => Promise<void>;
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const json = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(json),
+  });
+  res.end(json);
+}
+
+async function readBody(req: http.IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody<T>(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<T | null> {
+  const raw = await readBody(req);
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    sendJson(res, 400, { error: "Invalid JSON body" });
+    return null;
+  }
+}
+
+function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
+  return {
+    connected: deps.bridge.connected,
+    pid: process.pid,
+    ipcPort,
+    apiUrl: deps.apiUrl,
+    startedAt: deps.startedAt,
+    mode: deps.supervisor.mode,
+    pauseReasons: deps.supervisor.getPauseReasons(),
+    multiplayer: deps.supervisor.multiplayer,
+    lifecycle: deps.bridge.info?.lifecycle ?? "unknown",
+    characterName: deps.bridge.info?.characterName ?? null,
+    latestEventSeq: deps.bridge.latestEventSeq,
+    activeTask: deps.supervisor.activeTask,
+    inboxCursor: deps.inbox.cursor,
+    pendingInboxCount: deps.inbox.pendingCount,
+    selfSummary: deps.bridge.getSelfSummary(),
+  };
+}
+
+async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
+  const [info, self, combat, selection, social, entities, enchantments] = await Promise.all([
+    deps.client.getInfo(),
+    deps.client.getSelf().catch(() => null),
+    deps.client.getCombat().catch(() => null),
+    deps.client.getSelection().catch(() => null),
+    deps.client.getSocial().catch(() => null),
+    deps.client
+      .getEntities({
+        maxDistance: full ? 100 : 40,
+        limit: full ? 60 : 25,
+        includeFacts: true,
+        worldOnly: true,
+      })
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+    deps.client.getEnchantments().catch(() => null),
+  ]);
+
+  const selfGuid = self?.guid ?? null;
+  const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
+  const compactEntities = worldEntities.map((e) => ({
+    guid: e.guid,
+    name: e.name,
+    category: e.category,
+    distance:
+      e.distanceToSelf !== null && e.distanceToSelf !== undefined
+        ? Number(e.distanceToSelf.toFixed(1))
+        : null,
+    isHostile: e.isHostile,
+    isDead: e.isDead,
+    isVendor: e.isVendor,
+    healthFraction: e.healthFraction ?? null,
+    ...(full
+      ? { facts: e.facts ?? null }
+      : {
+          isCorpse: e.facts?.isCorpse ?? false,
+          isOpen: e.facts?.isOpen ?? null,
+          isLocked: e.facts?.isLocked ?? null,
+        }),
+  }));
+
+  const snapshot: Record<string, unknown> = {
+    lifecycle: info.lifecycle,
+    automationPaused: info.automationPaused,
+    mode: deps.supervisor.mode,
+    pauseReasons: deps.supervisor.getPauseReasons(),
+    multiplayer: deps.supervisor.multiplayer,
+    activeTask: deps.supervisor.activeTask,
+    self: self
+      ? {
+          guid: self.guid,
+          name: self.name ?? info.characterName ?? null,
+          health: `${self.health}/${self.healthMax}`,
+          stamina: `${self.stamina}/${self.staminaMax}`,
+          mana: `${self.mana}/${self.manaMax}`,
+          combatMode: self.combatMode,
+          busy: self.busy ?? null,
+          burden:
+            self.burden !== null && self.burden !== undefined
+              ? Number(self.burden.toFixed(2))
+              : null,
+          pyreals: self.pyreals ?? null,
+          outdoorCoords: self.outdoorCoords ?? null,
+          landblockId: self.position ? `0x${(self.position.landblockId >>> 0).toString(16)}` : null,
+          confirmation: self.confirmation ?? null,
+        }
+      : null,
+    combat,
+    selection,
+    fellowship: social?.fellowship ?? null,
+    activeEnchantmentCount: enchantments?.instances.length ?? 0,
+    nearbyEntities: compactEntities,
+  };
+
+  if (full) {
+    const [inventory, equipment] = await Promise.all([
+      deps.client.getInventory().catch(() => null),
+      deps.client.getEquipment().catch(() => null),
+    ]);
+    snapshot.inventory = inventory;
+    snapshot.equipment = equipment;
+    snapshot.enchantments = enchantments;
+  }
+
+  return snapshot;
+}
+
+/**
+ * Creates the local HTTP IPC server for the bridge daemon:
+ * - `/daemon/*` routes control the daemon, inbox wait loop, and task supervisor.
+ * - `/v1/*` routes proxy to `h3d` while enforcing pause/takeover command gating.
+ */
+export function createDaemonServer(deps: DaemonServerDeps): {
+  server: http.Server;
+  listen: (port?: number) => Promise<number>;
+} {
+  let boundPort = 0;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = req.method ?? "GET";
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+
+      // --- Daemon control API ---
+      if (pathname === "/daemon/health" && method === "GET") {
+        sendJson(res, 200, {
+          ok: true,
+          connected: deps.bridge.connected,
+          pid: process.pid,
+          apiUrl: deps.apiUrl,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/status" && method === "GET") {
+        sendJson(res, 200, buildStatus(deps, boundPort));
+        return;
+      }
+
+      if (pathname === "/daemon/wait" && method === "GET") {
+        const afterParam = parsedUrl.searchParams.get("after");
+        const timeoutParam = parsedUrl.searchParams.get("timeoutMs");
+        const after = afterParam !== null ? Number(afterParam) : undefined;
+        const timeoutMs = timeoutParam !== null ? Number(timeoutParam) : undefined;
+
+        const ac = new AbortController();
+        res.once("close", () => {
+          if (!res.writableEnded) ac.abort();
+        });
+
+        const waitOpts: { after?: number; timeoutMs?: number; signal: AbortSignal } = {
+          signal: ac.signal,
+        };
+        if (after !== undefined && Number.isFinite(after)) {
+          waitOpts.after = after;
+        }
+        if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+          waitOpts.timeoutMs = timeoutMs;
+        }
+
+        const result = await deps.inbox.wait(waitOpts);
+        const payload: WaitResponse = {
+          cursor: result.cursor,
+          timedOut: result.timedOut,
+          mode: deps.supervisor.mode,
+          pauseReasons: deps.supervisor.getPauseReasons(),
+          activeTask: deps.supervisor.activeTask,
+          multiplayer: deps.supervisor.multiplayer,
+          events: result.events,
+          selfSummary: deps.bridge.getSelfSummary(),
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+
+      if (pathname === "/daemon/snapshot" && method === "GET") {
+        const full = parsedUrl.searchParams.get("full") === "true";
+        const snapshot = await buildSnapshot(deps, full);
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (pathname === "/daemon/run" && method === "POST") {
+        const body = await readJsonBody<RunTaskRequest>(req, res);
+        if (!body) return;
+        if (!body.task || typeof body.task !== "string") {
+          sendJson(res, 400, { error: "Missing required 'task' field" });
+          return;
+        }
+        const activeTask = await deps.supervisor.runTask(body.task, body.args ?? {});
+        sendJson(res, 200, { ok: true, mode: deps.supervisor.mode, activeTask });
+        return;
+      }
+
+      if (pathname === "/daemon/stop" && method === "POST") {
+        const stopped = await deps.supervisor.stopTask("cli-stop");
+        sendJson(res, 200, { ok: true, stopped, mode: deps.supervisor.mode });
+        return;
+      }
+
+      if (pathname === "/daemon/pause" && method === "POST") {
+        await deps.supervisor.addPauseReason("user-command");
+        sendJson(res, 200, {
+          ok: true,
+          mode: deps.supervisor.mode,
+          pauseReasons: deps.supervisor.getPauseReasons(),
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/resume" && method === "POST") {
+        const result = await deps.supervisor.resumeByUser();
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          mode: deps.supervisor.mode,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/multiplayer" && method === "POST") {
+        const body = await readJsonBody<{ enabled?: unknown }>(req, res);
+        if (!body) return;
+        if (typeof body.enabled !== "boolean") {
+          sendJson(res, 400, { error: "Expected boolean 'enabled'" });
+          return;
+        }
+        await deps.supervisor.setMultiplayer(body.enabled);
+        sendJson(res, 200, { ok: true, multiplayer: deps.supervisor.multiplayer });
+        return;
+      }
+
+      if (pathname === "/daemon/shutdown" && method === "POST") {
+        sendJson(res, 200, { ok: true });
+        void deps.onShutdown();
+        return;
+      }
+
+      // --- Gated /v1/* proxy to h3d ---
+      if (pathname.startsWith("/v1/")) {
+        await proxyToLiveApi(req, res, parsedUrl, deps);
+        return;
+      }
+
+      sendJson(res, 404, { error: `Unknown route: ${method} ${pathname}` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: message });
+    }
+  });
+
+  return {
+    server,
+    listen(port = 0): Promise<number> {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", () => {
+          const addr = server.address();
+          if (!addr || typeof addr === "string") {
+            reject(new Error("Failed to determine bound daemon port"));
+            return;
+          }
+          boundPort = addr.port;
+          resolve(boundPort);
+        });
+      });
+    },
+  };
+}
+
+async function proxyToLiveApi(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  parsedUrl: URL,
+  deps: DaemonServerDeps,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const caller = req.headers["x-holtburger-agent-caller"];
+  const rawBody = method === "GET" || method === "HEAD" ? undefined : await readBody(req);
+
+  if (method === "POST" && parsedUrl.pathname === "/v1/command" && rawBody !== undefined) {
+    let commandKind: string | null = null;
+    try {
+      const parsed = JSON.parse(rawBody) as { command?: { kind?: unknown } };
+      if (typeof parsed.command?.kind === "string") {
+        commandKind = parsed.command.kind;
+      }
+    } catch {
+      sendJson(res, 400, { code: "invalid_request", message: "Invalid JSON body" });
+      return;
+    }
+
+    const isAlwaysAllowed =
+      commandKind !== null &&
+      (ALWAYS_ALLOWED_COMMAND_KINDS.has(commandKind) ||
+        (commandKind === "chat" && caller !== "worker"));
+
+    if (!isAlwaysAllowed) {
+      if (deps.supervisor.isPaused()) {
+        const pausedBody: BotPausedPayload = {
+          code: "bot_paused",
+          message: `Blocked gameplay command "${commandKind ?? "unknown"}" while paused (${deps.supervisor.getPauseReasons().join(", ")})`,
+          reasons: deps.supervisor.getPauseReasons(),
+        };
+        sendJson(res, 423, pausedBody);
+        return;
+      }
+
+      if (caller === "worker") {
+        const active = deps.supervisor.activeTask;
+        const headerTaskId = req.headers["x-holtburger-agent-task-id"];
+        const workerTaskId = typeof headerTaskId === "string" ? headerTaskId : null;
+        if (!active || (workerTaskId !== null && workerTaskId !== active.id)) {
+          sendJson(res, 409, {
+            code: "stale_worker_task",
+            message: !active
+              ? "Worker attempted a gameplay command with no active task"
+              : `Worker task "${workerTaskId}" is no longer the active task ("${active.id}")`,
+          });
+          return;
+        }
+      }
+
+      if (commandKind !== null && caller === "worker") {
+        deps.supervisor.recordLastCommand(commandKind);
+      }
+    }
+
+    // Clear "Thinking..." HUD indicator once the Brain replies locally or in chat.
+    if (
+      caller === "cli" &&
+      (commandKind === "ui-print" || commandKind === "chat") &&
+      !deps.supervisor.activeTask
+    ) {
+      void deps.supervisor.setThinking(null);
+    }
+  }
+
+  const upstreamUrl = `${deps.apiUrl.replace(/\/+$/, "")}${parsedUrl.pathname}${parsedUrl.search}`;
+  const upstreamHeaders: Record<string, string> = {};
+  if (rawBody !== undefined) {
+    upstreamHeaders["content-type"] = "application/json";
+  }
+
+  const upstreamAbort = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      upstreamAbort.abort();
+    }
+  };
+  res.once("close", onClientClose);
+
+  let upstreamRes: Response;
+  try {
+    upstreamRes = await fetch(upstreamUrl, {
+      method,
+      headers: upstreamHeaders,
+      signal: upstreamAbort.signal,
+      ...(rawBody !== undefined ? { body: rawBody } : {}),
+    });
+  } catch (err) {
+    res.off("close", onClientClose);
+    if (upstreamAbort.signal.aborted || res.destroyed) {
+      return;
+    }
+    throw err;
+  }
+
+  const buf = Buffer.from(await upstreamRes.arrayBuffer());
+  res.off("close", onClientClose);
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  const contentType = upstreamRes.headers.get("content-type") ?? "application/octet-stream";
+  res.writeHead(upstreamRes.status, {
+    "content-type": contentType,
+    "content-length": buf.byteLength,
+  });
+  res.end(buf);
+}

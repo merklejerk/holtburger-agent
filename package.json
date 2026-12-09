@@ -1,0 +1,33 @@
+{
+  "name": "holtburger-agent",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Live-hackable TypeScript harness connecting any coding agent (agy, codex, claude, pi, etc.) to Holtburger's Live API (h3d & TUI).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "bot": "./bot"
+  },
+  "scripts": {
+    "bot": "node --import tsx src/cli/index.ts",
+    "gen:api": "openapi-typescript schema/openapi.json -o src/generated/live-api.d.ts",
+    "sync:schema": "node -e 'const fs=require(\"fs\"); const url=(process.env.HOLTBURGER_URL||(fs.existsSync(\".bot/daemon.json\")?JSON.parse(fs.readFileSync(\".bot/daemon.json\",\"utf8\")).apiUrl:\"\")).replace(/\\/+$/,\"\"); if(!url){console.error(\"Set HOLTBURGER_URL or attach a daemon first (Holtburger binds a dynamic port per instance).\"); process.exit(1);} fetch(url+\"/v1/openapi.json\").then(r=>{if(!r.ok)throw new Error(\"HTTP \"+r.status); return r.text();}).then(t=>fs.writeFileSync(\"schema/openapi.json\",t));' && npm run gen:api",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^26.6.11",
+    "openapi-typescript": "^7.13.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

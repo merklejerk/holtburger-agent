@@ -1,0 +1,141 @@
+import type { ActiveTaskSummary, BotMode, LiveApiSchemas, PauseReason } from "../protocol/types.js";
+import type { LiveApiClient } from "../sdk/client.js";
+
+interface HudSnapshot {
+  mode: BotMode;
+  pauseReasons: PauseReason[];
+  multiplayer: boolean;
+  activeTask: ActiveTaskSummary | null;
+  thinkingMessage?: string | null;
+}
+
+/**
+ * Formats the persistent `hud-set-status` markdown panel so the player always sees truthful bot state.
+ */
+function formatHudStatus(state: HudSnapshot): { title: string; content: string } {
+  const title = state.multiplayer ? "holtburger-agent [MP]" : "holtburger-agent";
+  const lines: string[] = [];
+
+  if (state.mode === "paused") {
+    const reasons = state.pauseReasons.join(", ") || "paused";
+    lines.push(`**PAUSED** (${reasons})`);
+    if (state.activeTask) {
+      lines.push(`Task suspended: **${state.activeTask.name}**`);
+    }
+    const needsResumeCmd =
+      state.pauseReasons.includes("user-takeover") || state.pauseReasons.includes("user-command");
+    const needsClientUnpause = state.pauseReasons.includes("client-paused");
+    if (needsResumeCmd && needsClientUnpause) {
+      lines.push("Unpause automation in client and run `/bot resume` (or `/bot stop`)");
+    } else if (needsResumeCmd) {
+      lines.push("Use `/bot resume` or `/bot stop`");
+    } else {
+      lines.push("Unpause automation in client to resume");
+    }
+  } else if (state.mode === "running" && state.activeTask) {
+    lines.push(`**Running:** ${state.activeTask.name}`);
+    if (state.activeTask.progressLines.length > 0) {
+      lines.push(...state.activeTask.progressLines.slice(0, 6));
+    }
+    lines.push("*`/bot pause` | `/bot stop`*");
+  } else if (state.thinkingMessage) {
+    lines.push(`**Thinking...**`);
+    lines.push(`> ${state.thinkingMessage.slice(0, 80)}`);
+  } else {
+    lines.push("**Standby** — Ready");
+    lines.push(
+      state.multiplayer
+        ? "Listening: `/bot ...` + fellowship `bot, ...`"
+        : "Listening: `/bot <request>`",
+    );
+  }
+
+  return { title, content: lines.join("\n") };
+}
+
+/**
+ * Best-effort HUD & local-chat feedback wrapper. Never throws on missing `h3d.hud` capability.
+ */
+export class HudController {
+  private readonly client: LiveApiClient;
+  private hasHudCapability = true;
+
+  constructor(client: LiveApiClient) {
+    this.client = client;
+  }
+
+  setCapabilities(capabilities: string[]): void {
+    this.hasHudCapability = capabilities.includes("h3d.hud");
+  }
+
+  async syncStatus(state: HudSnapshot): Promise<void> {
+    if (!this.hasHudCapability) {
+      return;
+    }
+    const { title, content } = formatHudStatus(state);
+    try {
+      await this.client.hudSetStatus(content, title);
+    } catch {
+      // HUD feedback is best-effort; never disrupt daemon control loop.
+    }
+  }
+
+  async clearStatus(): Promise<void> {
+    if (!this.hasHudCapability) {
+      return;
+    }
+    try {
+      await this.client.hudSetStatus(null, null);
+    } catch {
+      // Best-effort teardown.
+    }
+  }
+
+  async toast(
+    message: string,
+    level: LiveApiSchemas["HudToastLevel"] = "info",
+    cue?: LiveApiSchemas["HudAudioCue"],
+  ): Promise<void> {
+    if (!this.hasHudCapability) {
+      return;
+    }
+    try {
+      await this.client.hudToast(message, level, cue);
+    } catch {
+      // Best-effort.
+    }
+  }
+
+  async playCue(cue: LiveApiSchemas["HudAudioCue"]): Promise<void> {
+    if (!this.hasHudCapability) {
+      return;
+    }
+    try {
+      await this.client.hudPlayCue(cue);
+    } catch {
+      // Best-effort.
+    }
+  }
+
+  async clearMarkers(namespace: string | null = null): Promise<void> {
+    if (!this.hasHudCapability) {
+      return;
+    }
+    try {
+      await this.client.hudClearMarkers(namespace);
+    } catch {
+      // Best-effort.
+    }
+  }
+
+  async printLocal(
+    message: string,
+    style: LiveApiSchemas["UiPrintStyle"] = "system",
+  ): Promise<void> {
+    try {
+      await this.client.uiPrint(message, style);
+    } catch {
+      // Best-effort.
+    }
+  }
+}

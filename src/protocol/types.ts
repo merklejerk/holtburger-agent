@@ -1,0 +1,184 @@
+import type { components } from "../generated/live-api.js";
+
+/** Re-export convenient generated OpenAPI schema types under a single namespace. */
+export type LiveApiSchemas = components["schemas"];
+
+/** Explicit pause reasons tracked independently so client native pause and user takeover never clobber each other. */
+export type PauseReason = "client-paused" | "user-takeover" | "user-command";
+
+/** High-level operating mode of the bridge daemon. */
+export type BotMode = "standby" | "running" | "paused";
+
+/** Local control commands intercepted immediately by the daemon without waiting for an LLM turn. */
+export type LocalControlCommand = "stop" | "pause" | "resume" | "mp-on" | "mp-off";
+
+/** Ordered events delivered to the coding agent via `./bot wait`. */
+export type InboxEvent =
+  | {
+      id: number;
+      ts: number;
+      kind: "user-message";
+      source: { kind: "owner"; channel: "local" };
+      text: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "fellowship-message";
+      source: {
+        kind: "fellowship";
+        channel: "fellowship";
+        speaker: string;
+        untrustedRemotePlayer: true;
+      };
+      text: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "control-command";
+      source: { kind: "owner"; channel: "local" };
+      command: LocalControlCommand;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "paused";
+      source: { kind: "system" };
+      reasons: PauseReason[];
+      task: string | null;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "resumed";
+      source: { kind: "system" };
+      task: string | null;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "task-finished";
+      source: { kind: "system" };
+      task: string;
+      summary: string;
+      data?: Record<string, unknown>;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "task-failed";
+      source: { kind: "system" };
+      task: string;
+      error: string;
+      stack?: string;
+      lastCommand?: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "task-escalated";
+      source: { kind: "system" };
+      task: string;
+      reason: string;
+      details?: Record<string, unknown>;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "lifecycle-changed";
+      source: { kind: "system" };
+      lifecycle: string;
+    };
+
+/** Compact summary of the currently supervised task worker. */
+export interface ActiveTaskSummary {
+  id: string;
+  name: string;
+  filePath: string;
+  startedAt: number;
+  progressLines: string[];
+  lastCommand: string | null;
+}
+
+/** Token-efficient summary of local player vitals and location included on wait/status responses. */
+export interface CompactSelfSummary {
+  guid: number;
+  name: string | null;
+  lifecycle: string;
+  health: number;
+  healthMax: number;
+  stamina: number;
+  staminaMax: number;
+  mana: number;
+  manaMax: number;
+  combatMode: string;
+  outdoorCoords: LiveApiSchemas["OutdoorCoordsView"] | null;
+  landblockId: number | null;
+  burden: number | null;
+}
+
+/** Response returned by `GET /daemon/status` and `./bot status`. */
+export interface DaemonStatus {
+  connected: boolean;
+  pid: number;
+  ipcPort: number;
+  apiUrl: string;
+  startedAt: number;
+  mode: BotMode;
+  pauseReasons: PauseReason[];
+  multiplayer: boolean;
+  lifecycle: string;
+  characterName: string | null;
+  latestEventSeq: number;
+  activeTask: ActiveTaskSummary | null;
+  inboxCursor: number;
+  pendingInboxCount: number;
+  selfSummary: CompactSelfSummary | null;
+}
+
+/** Response returned by `GET /daemon/wait` and `./bot wait`. */
+export interface WaitResponse {
+  cursor: number;
+  timedOut: boolean;
+  mode: BotMode;
+  pauseReasons: PauseReason[];
+  activeTask: ActiveTaskSummary | null;
+  multiplayer: boolean;
+  events: InboxEvent[];
+  selfSummary: CompactSelfSummary | null;
+}
+
+/** Metadata persisted in `.bot/daemon.json` so CLI invocations can locate the running daemon. */
+export interface DaemonRecord {
+  pid: number;
+  ipcPort: number;
+  apiUrl: string;
+  startedAt: number;
+}
+
+/** IPC messages sent from the daemon supervisor to a running task worker child process. */
+export type SupervisorToWorkerMsg =
+  | { type: "pause"; reasons: PauseReason[] }
+  | { type: "resume" }
+  | { type: "abort"; reason: string };
+
+/** IPC messages sent from a running task worker child process back to the daemon supervisor. */
+export type WorkerToSupervisorMsg =
+  | { type: "ready"; task: string }
+  | { type: "progress"; lines: string[] }
+  | { type: "escalate"; reason: string; details?: Record<string, unknown> }
+  | { type: "complete"; summary: string; data?: Record<string, unknown> };
+
+/** Error body returned by the daemon proxy when gameplay commands are blocked due to pause. */
+export interface BotPausedPayload {
+  code: "bot_paused";
+  message: string;
+  reasons: PauseReason[];
+}
+
+/** Request body for `POST /daemon/run`. */
+export interface RunTaskRequest {
+  task: string;
+  args: Record<string, string | boolean>;
+}

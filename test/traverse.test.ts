@@ -1,0 +1,154 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { makeEntity, makeSelfView, makeTaskContext, makeWorldPos } from "./helpers.js";
+
+const mockNavigateToPosition = vi.fn();
+const mockNavigateToEntity = vi.fn();
+const mockEnterPortal = vi.fn();
+const mockEngageCombat = vi.fn();
+
+vi.mock("../src/sdk/nav.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/sdk/nav.js")>();
+  return {
+    ...actual,
+    navigateToPosition: (...args: unknown[]) => mockNavigateToPosition(...args),
+    navigateToEntity: (...args: unknown[]) => mockNavigateToEntity(...args),
+    enterPortal: (...args: unknown[]) => mockEnterPortal(...args),
+  };
+});
+
+vi.mock("../src/sdk/combat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/sdk/combat.js")>();
+  return {
+    ...actual,
+    engageCombat: (...args: unknown[]) => mockEngageCombat(...args),
+  };
+});
+
+import { escalateWithPayload, survivalConfigForPosture, traverse } from "../src/sdk/traverse.js";
+
+describe("traverse policy coordinator", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("resumes monotonically from remaining destinations after clearing a mid-route blocker", async () => {
+    const cellA = makeWorldPos(0x01f50101, 10);
+    const cellB = makeWorldPos(0x01f50102, 20);
+    const cellC = makeWorldPos(0x01f50103, 30);
+
+    // Leg 1 completes cellA, then gets blocked by hostile 555 en route to cellB.
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: false,
+        reason: "blocked-by-hostiles",
+        steps: 2,
+        completedDestinations: 1,
+        finalDistance: 12,
+        blockingGuids: [555],
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 2,
+        completedDestinations: 2,
+        finalDistance: 0.5,
+      });
+
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 1,
+      style: "magic",
+      reason: "single-done",
+      lastTargetGuid: 555,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [cellA, cellB, cellC], {
+      goalLabel: "Throne Room",
+      policy: { combat: "rush", doors: "open-only", survival: "sprint", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(true);
+    expect(res.kills).toBe(1);
+    expect(res.steps).toBe(4);
+    expect(mockEngageCombat).toHaveBeenCalledTimes(1);
+    // Second navigateToPosition must resume at cellB (with nextDestinations: [cellC]), not backtrack to cellA.
+    expect(mockNavigateToPosition).toHaveBeenNthCalledWith(
+      2,
+      ctx,
+      cellB,
+      expect.objectContaining({ nextDestinations: [cellC] }),
+    );
+  });
+
+  it("emits target-not-found (not stuck) when a spotted kill target fails to die", async () => {
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "spotted-target",
+      steps: 1,
+      completedDestinations: 0,
+      finalDistance: 12,
+      spottedEntity: makeEntity({
+        guid: 777,
+        name: "Tenkarrdun Hellfire",
+        distanceToSelf: 12,
+        position: makeWorldPos(0x80800001, 12),
+      }),
+    });
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 0,
+      style: "magic",
+      reason: "cleared",
+      lastTargetGuid: null,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x80800001, 50)], {
+      goalLabel: "90.3N, 46.3E",
+      policy: {
+        combat: "defensive",
+        holdOnEscalate: false,
+        watch: { kind: "seek-entity", query: "Hellfire", onSpot: "kill" },
+      },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.escalation?.code).toBe("target-not-found");
+    expect(ctx.escalate).toHaveBeenCalledTimes(1);
+  });
+
+  it("escalateWithPayload emits typed payload and holds safely until aborted", async () => {
+    const controller = new AbortController();
+    const ctx = makeTaskContext({
+      signal: controller.signal,
+      client: {
+        getSpells: async () => [],
+        getInventory: async () => ({ containers: [], mainPack: [], openWorldContainer: null }),
+        getEquipment: async () => ({ items: [] }),
+        getSelfSheet: async () => null,
+        getSelf: async () => {
+          controller.abort();
+          return makeSelfView();
+        },
+      },
+    });
+
+    const payload = {
+      code: "path-unreachable" as const,
+      state: "holding" as const,
+      engineReason: "goal-off-mesh",
+      position: { cellId: 32833888, outdoorCoords: null },
+      remainingGoal: "indoor cell 32833828",
+    };
+
+    await escalateWithPayload(
+      ctx,
+      "Failed to reach cell 32833828",
+      payload,
+      survivalConfigForPosture("sprint"),
+      5_000,
+    );
+
+    expect(ctx.escalate).toHaveBeenCalledWith("Failed to reach cell 32833828", payload);
+    expect(ctx.hud.setProgress).toHaveBeenCalled();
+  });
+});
