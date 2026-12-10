@@ -1,6 +1,7 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   checkWatchInPvs,
+  DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   escapeSteepSlopeDownhill,
   findCrowdBlockers,
@@ -34,6 +35,7 @@ import {
 import type { TaskContext } from "./task-runtime.js";
 
 export {
+  DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   matchPortalEntity,
   type NavWatchSpec,
@@ -64,7 +66,7 @@ export interface NavigateOptions {
   stuckTimeoutMs?: number;
   /** Maximum downward drop height allowed indoors (default `1.5`m, matching retail EdgeProtection). */
   maxDropHeight?: number;
-  /** How to handle closed or locked doors encountered along the route (default `"open-and-pick"`). */
+  /** How to handle closed or locked doors encountered along the route (default `"open-only"`). */
   doorPolicy?: DoorPolicy;
   /** Optional portal GUID to exclude from outdoor portal avoidance (also marks teleport as arrival). */
   excludePortalGuid?: number;
@@ -313,7 +315,7 @@ async function bridgeThresholdIfNeeded(
     });
     if (!approach.reached) return approach;
 
-    await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? "open-and-pick");
+    await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY);
     const insideCoords = normal
       ? {
           x: entrance.portal.floorCenter.x + normal.x * 2.5,
@@ -374,7 +376,7 @@ async function bridgeThresholdIfNeeded(
     if (!toExit.reached) return toExit;
   }
 
-  await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? "open-and-pick");
+  await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY);
   const normal = exit.portal.inwardNormal ?? null;
   let outDx = normal ? -normal.x * 4.0 : 0;
   let outDy = normal ? -normal.y * 4.0 : 0;
@@ -1189,7 +1191,7 @@ export async function navigateToPosition(
       survivalConfig: options.survivalConfig ?? SPRINT_SURVIVAL_CONFIG,
       survivalResources,
       watch: options.watch,
-      doorPolicy: options.doorPolicy ?? "open-and-pick",
+      doorPolicy: options.doorPolicy ?? DEFAULT_DOOR_POLICY,
       maxDropHeight,
       excludePortalGuid: options.excludePortalGuid,
       arrivalDistance,

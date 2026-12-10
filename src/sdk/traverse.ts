@@ -1,6 +1,7 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import { engageCombat, hasSameFloorHostile } from "./combat.js";
 import {
+  DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   enterPortal,
   type NavIncident,
@@ -61,7 +62,7 @@ export interface TraversalPolicy {
 
 export const DEFAULT_TRAVERSAL_POLICY: TraversalPolicy = {
   combat: "rush",
-  doors: "open-and-pick",
+  doors: DEFAULT_DOOR_POLICY,
   survival: "sprint",
 };
 

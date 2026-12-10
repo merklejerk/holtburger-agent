@@ -46,7 +46,7 @@ describe("whitelisted loadout manager", () => {
 
   it("classifies weapons, Slayers, ammo, and shields from EntityDetail", () => {
     const slayerDetail = {
-      summary: makeEntity({ guid: 1001, name: "Olthoi Slayer Sword", category: "melee-weapon" }),
+      ...makeEntity({ guid: 1001, name: "Olthoi Slayer Sword", category: "melee-weapon" }),
       spellBook: [],
       weaponProfile: {
         damage: 40,
@@ -86,7 +86,7 @@ describe("whitelisted loadout manager", () => {
     });
 
     const ammoDetail = {
-      summary: makeEntity({
+      ...makeEntity({
         guid: 2001,
         name: "Greater Deadly Frost Arrow",
         category: "ammunition",
@@ -197,7 +197,7 @@ describe("whitelisted loadout manager", () => {
 
   it("classifies whitelisted Prismatic ammo and inherits elemental launcher damage types", () => {
     const prismaticDetail = {
-      summary: makeEntity({
+      ...makeEntity({
         guid: 2002,
         name: "Greater Prismatic Quarrel",
         category: "ammunition",
@@ -413,7 +413,7 @@ describe("whitelisted loadout manager", () => {
         return { accepted: true, settled: true };
       }),
       appraiseEntityProperties: vi.fn(async () => ({
-        summary: makeEntity({ guid: 800, name: "Frost Crossbow", category: "missile-weapon" }),
+        ...makeEntity({ guid: 800, name: "Frost Crossbow", category: "missile-weapon" }),
         spellBook: [],
         weaponProfile: {
           damage: 0,
@@ -509,7 +509,7 @@ describe("whitelisted loadout manager", () => {
       })),
       getEquipment: vi.fn(async () => ({ items: [] })),
       appraiseEntityProperties: vi.fn(async () => ({
-        summary: makeEntity({ guid: 700, name: "Frost Sword", category: "melee-weapon" }),
+        ...makeEntity({ guid: 700, name: "Frost Sword", category: "melee-weapon" }),
         spellBook: [],
         weaponProfile: {
           damage: 30,

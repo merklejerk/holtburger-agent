@@ -54,6 +54,7 @@ const COVER_HP_THRESHOLD = 0.6;
 const HOLLOW_COVER_HP_THRESHOLD = 0.75;
 const HOLLOW_HEAL_THRESHOLD = 0.85;
 const COMBAT_TICK_MS = 260;
+const OBSTRUCTED_COOLDOWN_MS = 8_000;
 
 /**
  * Return true if any alive hostile monster is vertically on the same floor (`|dz| <= 3.5m`),
@@ -74,19 +75,21 @@ export function hasSameFloorHostile(
   });
 }
 
-/** Select the highest-priority alive hostile from nearby entities. */
-export function pickHostileTarget(
+interface HostileSelectionOptions {
+  selfGuid: number;
+  preferredGuid?: number | null;
+  preferredName?: string | null;
+  maxDistance: number;
+  obstructedCooldowns?: Map<number, number>;
+  defensiveOnly?: boolean;
+  recentAttackers?: ReadonlySet<number>;
+}
+
+/** Return alive hostile candidates filtered and ordered from highest to lowest priority. */
+function rankHostileCandidates(
   entities: LiveApiSchemas["EntitySummary"][],
-  options: {
-    selfGuid: number;
-    preferredGuid?: number | null;
-    preferredName?: string | null;
-    maxDistance: number;
-    obstructedCooldowns?: Map<number, number>;
-    defensiveOnly?: boolean;
-    recentAttackers?: ReadonlySet<number>;
-  },
-): LiveApiSchemas["EntitySummary"] | null {
+  options: HostileSelectionOptions,
+): LiveApiSchemas["EntitySummary"][] {
   const now = Date.now();
   const isAttacker = (e: LiveApiSchemas["EntitySummary"]): boolean =>
     e.isTargetingSelf || Boolean(options.recentAttackers?.has(e.guid));
@@ -115,23 +118,8 @@ export function pickHostileTarget(
     return true;
   });
 
-  if (candidates.length === 0) {
-    return null;
-  }
-
-  if (options.preferredGuid !== undefined && options.preferredGuid !== null) {
-    const exact = candidates.find((c) => c.guid === options.preferredGuid);
-    if (exact) {
-      return exact;
-    }
-  }
-
-  if (options.preferredName) {
-    const needle = options.preferredName.toLowerCase();
-    const byName = candidates.find((c) => c.name.toLowerCase().includes(needle));
-    if (byName) {
-      return byName;
-    }
+  if (candidates.length <= 1) {
+    return candidates;
   }
 
   candidates.sort((a, b) => {
@@ -153,7 +141,32 @@ export function pickHostileTarget(
     }
     return (a.distanceToSelf ?? 999) - (b.distanceToSelf ?? 999);
   });
-  return candidates[0] ?? null;
+
+  // Promote preferred target (by GUID or name) to index 0 while preserving fallback order.
+  if (options.preferredGuid !== undefined && options.preferredGuid !== null) {
+    const idx = candidates.findIndex((c) => c.guid === options.preferredGuid);
+    if (idx > 0) {
+      const [exact] = candidates.splice(idx, 1);
+      if (exact) candidates.unshift(exact);
+    }
+  } else if (options.preferredName) {
+    const needle = options.preferredName.toLowerCase();
+    const idx = candidates.findIndex((c) => c.name.toLowerCase().includes(needle));
+    if (idx > 0) {
+      const [byName] = candidates.splice(idx, 1);
+      if (byName) candidates.unshift(byName);
+    }
+  }
+
+  return candidates;
+}
+
+/** Select the highest-priority alive hostile from nearby entities. */
+export function pickHostileTarget(
+  entities: LiveApiSchemas["EntitySummary"][],
+  options: HostileSelectionOptions,
+): LiveApiSchemas["EntitySummary"] | null {
+  return rankHostileCandidates(entities, options)[0] ?? null;
 }
 
 /**
@@ -927,7 +940,7 @@ async function checkTargetKilled(
     const detail = await ctx.client
       .getEntityDetail(prevGuid, undefined, ctx.signal)
       .catch(() => null);
-    if (detail && !detail.summary.isDead) {
+    if (detail && !detail.isDead) {
       state.currentTargetGuid = null;
       state.pullRetreating = false;
       return null;
@@ -944,7 +957,11 @@ async function checkTargetKilled(
   return null;
 }
 
-/** Pick the highest-priority target and verify ranged/magic chest-height LoS with 3-tick streak tolerance. */
+/**
+ * Pick the highest-priority target and verify ranged/magic chest-height LoS.
+ * Newly acquired targets require clear LoS immediately (zero-tick tolerance) so we never cast into
+ * floors/walls at mobs on other dungeon levels; already-engaged targets get 3-tick streak tolerance.
+ */
 async function selectCombatTarget(
   ctx: TaskContext,
   self: LiveApiSchemas["SelfView"],
@@ -965,7 +982,7 @@ async function selectCombatTarget(
       ? entities.filter((e) => e.guid === cfg.explicitGuid)
       : entities;
 
-  let target = pickHostileTarget(candidateEntities, {
+  const ranked = rankHostileCandidates(candidateEntities, {
     selfGuid: self.guid,
     preferredGuid,
     preferredName: cfg.explicitName,
@@ -975,34 +992,53 @@ async function selectCombatTarget(
     recentAttackers,
   });
 
-  if (target && (cfg.style === "magic" || cfg.style === "missile")) {
-    const hostiles = candidateEntities
-      .filter(
-        (e) =>
-          e.guid !== self.guid &&
-          e.container === null &&
-          e.wielder === null &&
-          e.isHostile &&
-          !e.isDead &&
-          (!cfg.defensiveOnly || e.isTargetingSelf || recentAttackers.has(e.guid)),
-      )
-      .slice(0, 12);
-    const losMap = await checkTargetsLineOfSight(ctx, hostiles);
-    if (losMap.get(target.guid) === false) {
-      const streak = (state.losMissStreaks.get(target.guid) ?? 0) + 1;
-      state.losMissStreaks.set(target.guid, streak);
-      if (!cfg.explicitName && cfg.explicitGuid === null && streak >= 3) {
-        state.losMissStreaks.delete(target.guid);
-        state.obstructedCooldowns.set(target.guid, Date.now() + 2_500);
-        target =
-          hostiles.find((h) => h.guid !== target?.guid && losMap.get(h.guid) === true) ?? null;
-      }
-    } else {
-      state.losMissStreaks.delete(target.guid);
-    }
+  const primary = ranked[0] ?? null;
+  if (!primary) {
+    return null;
   }
 
-  return target;
+  if (
+    (cfg.style === "magic" || cfg.style === "missile") &&
+    !cfg.explicitName &&
+    cfg.explicitGuid === null
+  ) {
+    const batch = ranked.slice(0, 16);
+    const losMap = await checkTargetsLineOfSight(ctx, batch);
+    if (losMap.get(primary.guid) !== false) {
+      state.losMissStreaks.delete(primary.guid);
+      return primary;
+    }
+
+    const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
+    if (isAlreadyEngaged) {
+      const streak = (state.losMissStreaks.get(primary.guid) ?? 0) + 1;
+      state.losMissStreaks.set(primary.guid, streak);
+      if (streak < 3) {
+        return primary;
+      }
+    }
+
+    const cooldownUntil = Date.now() + OBSTRUCTED_COOLDOWN_MS;
+    state.losMissStreaks.delete(primary.guid);
+    state.obstructedCooldowns.set(primary.guid, cooldownUntil);
+    if (isAlreadyEngaged) {
+      state.currentTargetGuid = null;
+    }
+
+    for (const candidate of batch) {
+      if (candidate.guid === primary.guid) continue;
+      if (losMap.get(candidate.guid) === true) {
+        state.losMissStreaks.delete(candidate.guid);
+        return candidate;
+      }
+      if (losMap.get(candidate.guid) === false) {
+        state.obstructedCooldowns.set(candidate.guid, cooldownUntil);
+      }
+    }
+    return null;
+  }
+
+  return primary;
 }
 
 /** Run concurrent move-while-casting positioning (cover, pull retreat, circle-strafe, or curved orbit). */
@@ -1230,8 +1266,9 @@ async function stepMagicAttack(
 ): Promise<void> {
   const chosenSpell = resolveMagicSpell(target, targetIntel, cfg, state);
   if (!chosenSpell) {
-    // Target is immune to every castable spell we know; rotate away briefly instead of casting into immunity.
-    state.obstructedCooldowns.set(target.guid, Date.now() + 2_500);
+    // Target is immune to every castable spell we know; rotate away instead of casting into immunity.
+    state.obstructedCooldowns.set(target.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+    state.currentTargetGuid = null;
     return;
   }
 
@@ -1285,7 +1322,8 @@ async function stepMagicAttack(
     state.losMissStreaks.set(target.guid, streak);
     if (streak >= 3) {
       state.losMissStreaks.delete(target.guid);
-      state.obstructedCooldowns.set(target.guid, Date.now() + 2_500);
+      state.obstructedCooldowns.set(target.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+      state.currentTargetGuid = null;
     }
     return;
   }

@@ -51,6 +51,7 @@ describe("spell-helpers", () => {
           guid: 100,
           name: "Main Pack",
           itemCapacity: 102,
+          pendingItemCount: 0,
           items: [
             makeInventoryItem({
               guid: 1,
@@ -67,6 +68,7 @@ describe("spell-helpers", () => {
           guid: 999,
           name: "Corpse",
           itemCapacity: 50,
+          pendingItemCount: 0,
           items: [
             makeInventoryItem({
               guid: 2,

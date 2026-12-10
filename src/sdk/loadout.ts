@@ -153,12 +153,12 @@ export function classifyEntityForLoadout(
   equippedSlots: readonly string[] = [],
   preferred = false,
 ): InspectedLoadoutItem | null {
-  const guid = detail.summary.guid >>> 0;
-  const name = detail.summary.name;
+  const guid = detail.guid >>> 0;
+  const name = detail.name;
   const ints = detail.properties?.ints ?? {};
   const validLoc = typeof ints.ValidLocations === "number" ? ints.ValidLocations >>> 0 : 0;
   const slotSet = new Set(equippedSlots.map((s) => s.toLowerCase()));
-  const catLower = detail.summary.category.toLowerCase();
+  const catLower = detail.category.toLowerCase();
 
   const ammoType =
     typeof ints.AmmoType === "number" && Number.isInteger(ints.AmmoType) && ints.AmmoType > 0
@@ -173,7 +173,7 @@ export function classifyEntityForLoadout(
     slotSet.has("missile-ammo") ||
     /ammo|ammunition/.test(catLower);
   if (isAmmo) {
-    const wcid = detail.summary.wcid;
+    const wcid = detail.wcid;
     if (wcid === undefined || wcid === null) {
       return null;
     }

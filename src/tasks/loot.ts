@@ -67,13 +67,16 @@ export default defineTask({
 
         const curSelf = await ctx.client.getSelf(ctx.signal);
         await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
-        await ctx.client.command(
-          { kind: "use-entity", guid: corpse.guid, unrestricted: false },
-          { until: "settled", timeoutMs: 5_000 },
-          ctx.signal,
-        );
+        let inv = await ctx.client.getInventory(ctx.signal);
+        if (inv.openWorldContainer !== corpse.guid) {
+          await ctx.client.command(
+            { kind: "use-entity", guid: corpse.guid, unrestricted: false },
+            { until: "settled", timeoutMs: 5_000 },
+            ctx.signal,
+          );
+          inv = await ctx.client.getInventory(ctx.signal);
+        }
 
-        const inv = await ctx.client.getInventory(ctx.signal);
         if (inv.openWorldContainer !== corpse.guid) {
           continue;
         }

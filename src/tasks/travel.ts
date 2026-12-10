@@ -1,6 +1,7 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   type CombatPosture,
+  DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   defineTask,
   ensureCombatMode,
@@ -47,7 +48,7 @@ function parseDoorPolicy(value: string | boolean | undefined): DoorPolicy {
   if (value === "open-and-pick" || value === "open-only" || value === "avoid") {
     return value;
   }
-  return "open-and-pick";
+  return DEFAULT_DOOR_POLICY;
 }
 
 function parseSurvivalPosture(
@@ -187,7 +188,7 @@ async function tryEnterPortal(
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-and-pick|open-only|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
     const coordsArg = typeof args.coords === "string" ? args.coords.trim() : "";

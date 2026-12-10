@@ -612,7 +612,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Detailed entity view returned by `GET /v1/entities/{guid}`. */
+                /**
+                 * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
+                 *
+                 *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
+                 *      at the top level alongside appraisal profiles, cached `inspection`, and optional raw
+                 *      `properties`.
+                 */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -2927,6 +2933,12 @@ export interface components {
             name?: string | null;
             /** Format: uint32 */
             packCapacity?: number | null;
+            /**
+             * Format: uint
+             * @description Number of server-announced items inside this container whose `CreateObject` descriptions
+             *      have not materialized yet (`0` once all container contents are populated).
+             */
+            pendingItemCount: number;
         };
         /** @description Selected contact and destination kept together. */
         ContractContact: {
@@ -3106,15 +3118,68 @@ export interface components {
          * @enum {string}
          */
         EnduranceTier: "none" | "poor" | "mediocre" | "hardy" | "resilient" | "indomitable";
-        /** @description Detailed entity view returned by `GET /v1/entities/{guid}`. */
+        /**
+         * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
+         *
+         *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
+         *      at the top level alongside appraisal profiles, cached `inspection`, and optional raw
+         *      `properties`.
+         */
         EntityDetail: {
             properties?: components["schemas"]["EntityPropertiesView"] | null;
             armorProfile?: unknown;
+            /**
+             * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
+             *      or without a registered spatial body.
+             */
+            bodyPosition?: components["schemas"]["WorldPosition"] | null;
+            category: string;
+            container?: components["schemas"]["Guid"] | null;
             creatureProfile?: unknown;
+            /** Format: float */
+            distanceToSelf?: number | null;
+            /** @description Derived client gameplay facts, populated on `GET /v1/entities` when `includeFacts=true`. */
             facts?: components["schemas"]["EntityFactsView"] | null;
+            guid: components["schemas"]["Guid"];
+            /**
+             * Format: float
+             * @description Target health fraction in `[0.0, 1.0]`; `null` on remote creatures until selected/targeted
+             *      (retail AC only reports creature health on demand).
+             */
+            healthFraction?: number | null;
+            /**
+             * @description Full server appraisal inspection view, populated once this entity has received a
+             *      successful server appraisal (`request-appraisal`); `null` before appraisal.
+             */
+            inspection?: components["schemas"]["ObjectInspectionView"] | null;
+            isDead: boolean;
+            isHostile: boolean;
+            /**
+             * @description True when server-authored item properties mark this entity as a rare drop (purple rare
+             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
+             */
+            isRare: boolean;
+            /**
+             * @description True when this living entity's active motion (`stickyTarget` or `MoveToObject` /
+             *      `TurnToObject` directive) is currently targeting the local player.
+             */
+            isTargetingSelf: boolean;
+            isVendor: boolean;
+            name: string;
+            /** @description Last server-authoritative entity position (`Entity::position`). */
+            position: components["schemas"]["WorldPosition"];
+            /**
+             * Format: float
+             * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
+             */
+            scale?: number | null;
             spellBook: number[];
-            summary: components["schemas"]["EntitySummary"];
+            /** Format: uint32 */
+            stackCount?: number | null;
+            /** Format: uint32 */
+            wcid?: number | null;
             weaponProfile?: components["schemas"]["WeaponProfileView"] | null;
+            wielder?: components["schemas"]["Guid"] | null;
         };
         EntityDetailQuery: {
             /**
@@ -4591,6 +4656,11 @@ export interface components {
             /** Format: double */
             serverTime?: number | null;
             spellCastTarget?: components["schemas"]["Guid"] | null;
+            /**
+             * @description Whether the server requires carried spell components for casting (`false` when
+             *      `PropertyBool::SpellComponentsRequired = false` is replicated for componentless casting).
+             */
+            spellComponentsRequired: boolean;
             /** Format: uint32 */
             stamina: number;
             /** Format: uint32 */

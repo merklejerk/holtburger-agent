@@ -42,7 +42,8 @@ The player is watching the game window, not your coding harness terminal—and T
    ./bot attach --port <port>                    # or --url http://127.0.0.1:<port> / HOLTBURGER_URL=...
    ./bot attach --port <port> --multiplayer      # also listen for fellowship "bot, ..." messages
    ```
-2. **Wait for next event (zero-token idle)**:
+2. **Always stay armed on `./bot wait` while attached (zero-token idle)**:
+   - **Never end a turn while attached without an active `./bot wait` listener** — even when asking the user a question in your coding harness or waiting on a long command — because the player frequently sends critical guidance, corrections, or stops via in-game `/bot <text>` chat.
    - On harnesses that support async background task wakeup notifications (e.g. `agy`, `claude`): run `./bot wait` in the background (no timeout) and stop calling tools. The harness wakes you automatically when an event arrives.
    - On harnesses with strict shell timeouts (e.g. `codex`, `pi`): run `./bot wait --timeout 120` and re-arm if `timedOut: true`.
 3. **React to events in `wait.events`**:
@@ -117,7 +118,7 @@ export default defineTask({
 - Call `await ctx.checkpoint()` or `await ctx.sleep(ms)` each loop tick so `/bot pause` and `/bot stop` take effect immediately.
 - Use `src/sdk/spatial.ts` (`toUint32`, `formatEntityTag`, `formatOutdoorCoords`) for unsigned `u32` `landblockId` math and clickable in-game `[Label](0xHEX)` entity links.
 - Use `src/sdk/traverse.ts` (`traverse`, `TraversalPolicy`, `EscalationPayload`) + `src/sdk/nav.ts` (`navigateToPosition`, `navigateToEntity`, `enterPortal`) or `./bot run travel` for streaming, policy-driven movement:
-  - `./bot run travel --to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2,...> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-and-pick|open-only|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact]`
+  - `./bot run travel --to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2,...> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact]`
   - `nav.ts` streams full drop-bounded segments (up to 128 waypoints), pre-plans receding-horizon outdoor legs and chained `--cells` in flight via `steer` `hot-swap` (`superseded`), watches `entities_lifecycle` + `worldOnly: true` for PVS targets and newly replicated closed doors, and surfaces `IndoorPathPreview.failureReason`.
   - `traverse.ts` handles policy-scoped blockers inline via `src/sdk/combat.ts` (`engageCombat`) and emits typed `EscalationPayload`s with a reflex-protected safe-hold indoors so the bot never drops naked into `standby`.
 - **Macro Route-Finding Tips (for Brain planning):**

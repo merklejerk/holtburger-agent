@@ -444,12 +444,12 @@ async function cmdWeakness(
     printJson({ found: false, guid: id, intel: null });
     return;
   }
-  const intel = await resolveCreatureIntel(live.client, detail.summary, { state });
+  const intel = await resolveCreatureIntel(live.client, detail, { state });
   printJson({
     found: intel !== null,
-    guid: detail.summary.guid,
-    name: detail.summary.name,
-    wcid: detail.summary.wcid ?? null,
+    guid: detail.guid,
+    name: detail.name,
+    wcid: detail.wcid ?? null,
     intel: intel ? formatIntelForCli(intel) : null,
   });
 }

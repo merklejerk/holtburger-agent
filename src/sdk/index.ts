@@ -33,6 +33,7 @@ export {
   whitelistEquippedLoadout,
 } from "./loadout.js";
 export {
+  DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   enterPortal,
   matchPortalEntity,

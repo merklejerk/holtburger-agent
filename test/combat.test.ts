@@ -166,7 +166,9 @@ describe("dynamic combat positioning", () => {
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(async () => (++scanCount === 1 ? [aliveTarget] : [])),
         getEntityDetail: vi.fn(async () => ({
-          summary: { ...aliveTarget, distanceToSelf: 36, isDead: false },
+          ...aliveTarget,
+          distanceToSelf: 36,
+          isDead: false,
           spellBook: [],
         })),
         preview: vi.fn(async () => ({
@@ -294,7 +296,8 @@ describe("dynamic combat positioning", () => {
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(async () => (++scanCount === 1 ? [flaggedTarget] : [])),
         getEntityDetail: vi.fn(async () => ({
-          summary: { ...flaggedTarget, isDead: true },
+          ...flaggedTarget,
+          isDead: true,
           spellBook: [],
         })),
         preview: vi.fn(async () => ({
@@ -375,5 +378,109 @@ describe("dynamic combat positioning", () => {
         items: [{ guid: 2, name: "Lightning Orb", equipMask: 0x1000000, slots: ["caster"] }],
       }),
     ).toBe("magic");
+  });
+
+  function makeMagicCombatContext(options: {
+    getEntities: () => Promise<LiveApiSchemas["EntitySummary"][]>;
+    raycastResults: Array<{ hit: boolean; distance: number }>;
+  }) {
+    const castTargets: number[] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ combatMode: "magic", position: makeWorldPos(0x00a40105, 10, 10, 0) }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+        getEntities: vi.fn(options.getEntities),
+        getSelfSheet: vi.fn(async () => ({ skills: [] })),
+        getWorldCells: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [],
+        })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 50,
+            name: "Incantation of Flame Bolt",
+            school: "War Magic",
+            power: 400,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+          }),
+        ]),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: options.raycastResults.map((r) => ({ ...r, point: null, normal: null })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {
+            castTargets.push(cmd.aim.selection);
+          }
+          return { accepted: true, settled: true, timedOut: false };
+        }),
+      },
+    });
+    return { ctx, castTargets };
+  }
+
+  it("immediately rejects newly acquired obstructed targets (e.g. below a floor) without casting", async () => {
+    const belowFloorMob = makeEntity({
+      guid: 901,
+      name: "Underfloor Desecrator",
+      distanceToSelf: 7,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x00a40101, 10, 10, -6),
+    });
+
+    const { ctx, castTargets } = makeMagicCombatContext({
+      getEntities: async () => [belowFloorMob],
+      raycastResults: [{ hit: true, distance: 1.5 }],
+    });
+
+    const res = await engageCombat(ctx, { tactic: "stand", maxRange: 25 });
+    expect(res.reason).toBe("cleared");
+    expect(res.kills).toBe(0);
+    // Must not cast any spell into the floor on tick 1.
+    expect(castTargets).toHaveLength(0);
+  });
+
+  it("skips a closer obstructed mob and immediately engages the next clear-LoS target", async () => {
+    const blockedMob = makeEntity({
+      guid: 910,
+      name: "Below Floor Mob",
+      distanceToSelf: 6,
+      position: makeWorldPos(0x00a40101, 10, 10, -6),
+    });
+    const clearMob = makeEntity({
+      guid: 911,
+      name: "Same Floor Mob",
+      distanceToSelf: 12,
+      position: makeWorldPos(0x00a40105, 22, 10, 0),
+    });
+
+    let scans = 0;
+    const { ctx, castTargets } = makeMagicCombatContext({
+      getEntities: async () => {
+        scans++;
+        return scans === 1 ? [blockedMob, clearMob] : [blockedMob, { ...clearMob, isDead: true }];
+      },
+      raycastResults: [
+        // index 0: blockedMob (closer, dist 6) -> hit: true (no LoS)
+        { hit: true, distance: 1.5 },
+        // index 1: clearMob (dist 12) -> hit: false (clear LoS)
+        { hit: false, distance: 12 },
+      ],
+    });
+
+    const res = await engageCombat(ctx, {
+      tactic: "stand",
+      maxRange: 25,
+      maxKills: 1,
+    });
+    expect(res.kills).toBe(1);
+    expect(castTargets).toEqual([911]);
   });
 });

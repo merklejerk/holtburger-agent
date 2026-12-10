@@ -16,6 +16,12 @@ const MAX_IN_STRIDE_RESUMES = 3;
 /** How navigation responds to closed or locked doors along a route. */
 export type DoorPolicy = "open-and-pick" | "open-only" | "avoid";
 
+/** Default door policy: open unlocked doors and escalate locked doors instead of burning lockpicks blindly. */
+export const DEFAULT_DOOR_POLICY: DoorPolicy = "open-only";
+
+/** Minimum server-reported lockpick success chance (%) required before attempting to pick a locked door. */
+const MIN_LOCKPICK_SUCCESS_PERCENT = 10;
+
 /** Declarative PVS entity watch checked in stride during navigation to avoid overshooting targets. */
 export interface NavWatchSpec {
   /** Case-insensitive entity name substring (or portal name query when `category === "portal"`). */
@@ -517,6 +523,28 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
 
   await ensureCombatMode(ctx, self?.combatMode, "peace").catch(() => {});
 
+  // Appraise before burning lockpick charges: skip locks with <10% server-reported chance.
+  const appraisal = await ctx.client
+    .command(
+      { kind: "request-appraisal", guid: doorGuid, factsOnly: false },
+      { until: "settled", timeoutMs: 4_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  const details =
+    appraisal?.outcome?.kind === "appraisal" &&
+    appraisal.outcome.inspection?.kind === "item" &&
+    typeof appraisal.outcome.inspection.details === "object" &&
+    appraisal.outcome.inspection.details !== null
+      ? (appraisal.outcome.inspection.details as {
+          lockpicking?: { successPercent?: number | null } | null;
+        })
+      : null;
+  const successPercent = details?.lockpicking?.successPercent;
+  if (typeof successPercent === "number" && successPercent < MIN_LOCKPICK_SUCCESS_PERCENT) {
+    return false;
+  }
+
   const deadline = Date.now() + 20_000;
   let picked = false;
   for (let attempt = 0; attempt < 12 && Date.now() < deadline; attempt++) {
@@ -542,7 +570,7 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
       break;
     }
     const chanceMatch = msgs.join(" ").match(/(\d+)\s*%/);
-    if (chanceMatch && Number(chanceMatch[1]) < 10) break;
+    if (chanceMatch && Number(chanceMatch[1]) < MIN_LOCKPICK_SUCCESS_PERCENT) break;
   }
   if (!picked) return false;
 
@@ -560,7 +588,7 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
 export async function openOrPickDoor(
   ctx: TaskContext,
   doorGuid: number,
-  doorPolicy: DoorPolicy = "open-and-pick",
+  doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
 ): Promise<boolean> {
   if (doorPolicy === "avoid") return false;
   const res = await ctx.client
@@ -581,7 +609,7 @@ export async function openOrPickDoor(
 export async function openNearbyClosedDoors(
   ctx: TaskContext,
   maxDistance = 4.5,
-  doorPolicy: DoorPolicy = "open-and-pick",
+  doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
 ): Promise<{ status: "opened" | "locked" | "none"; lockedDoorGuid?: number }> {
   const doors = await ctx.client
     .getEntities({ category: "door", maxDistance, includeFacts: true, worldOnly: true }, ctx.signal)
