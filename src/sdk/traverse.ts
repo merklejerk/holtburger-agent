@@ -573,6 +573,7 @@ export async function traverse(
               maxKills: 1,
               maxDurationMs: 15_000,
               maxRange: 12,
+              disableSummon: true,
               survivalConfig,
               hudPrefix: "Rush blocker clear",
             })

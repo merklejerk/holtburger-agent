@@ -15,6 +15,7 @@ import {
   inspectItemForLoadout,
   loadCharacterLoadout,
   removeLoadoutItem,
+  resolveEffectiveCombatLoadout,
   saveCharacterLoadout,
   upsertLoadoutItem,
   whitelistEquippedLoadout,
@@ -543,10 +544,12 @@ async function cmdLoadout(
   switch (action) {
     case "list": {
       const loadout = loadCharacterLoadout(state);
+      const effective = await resolveEffectiveCombatLoadout(client, state).catch(() => loadout);
       printJson({
         identity,
         path: state.resolvePath("character", "loadout"),
         loadout,
+        effective,
       });
       return;
     }
@@ -555,7 +558,9 @@ async function cmdLoadout(
       const guid = parseNumericId(positional[1], "item GUID");
       const inspected = await inspectItemForLoadout(client, guid, { preferred });
       if (!inspected) {
-        throw new Error(`Item ${guid} could not be classified as a weapon, ammo stack, or shield.`);
+        throw new Error(
+          `Item ${guid} could not be classified as a weapon, ammo stack, shield, or summoning essence.`,
+        );
       }
       const next = upsertLoadoutItem(loadCharacterLoadout(state), inspected);
       saveCharacterLoadout(state, next);
@@ -576,7 +581,7 @@ async function cmdLoadout(
     }
 
     case "remove": {
-      const id = parseNumericId(positional[1], "weapon/shield GUID or ammo WCID");
+      const id = parseNumericId(positional[1], "weapon/shield/summon GUID or ammo WCID");
       const { loadout, removed } = removeLoadoutItem(loadCharacterLoadout(state), id);
       if (removed) {
         saveCharacterLoadout(state, loadout);

@@ -7,19 +7,33 @@ import {
   type CharacterLoadout,
   classifyEntityForLoadout,
   createLoadoutSwapSession,
+  DEFAULT_SUMMON_COOLDOWN_GROUP,
   decodeDamageTypeBitmask,
+  ensureActiveCombatSummon,
   ensureOptimalCombatLoadout,
   importLoadoutFromHudBars,
+  inferSummonDamageTypes,
   loadCharacterLoadout,
   removeLoadoutItem,
+  resolveEffectiveCombatLoadout,
+  SUMMON_DESTROY_GUARD_CHARGES,
+  SUMMON_MAX_TARGET_DISTANCE_M,
+  SUMMON_RECHARGE_THRESHOLD,
   saveCharacterLoadout,
   selectBestWhitelistedAmmo,
+  selectBestWhitelistedSummon,
   selectBestWhitelistedWeapon,
   upsertLoadoutItem,
 } from "../src/sdk/loadout.js";
 import { createStateStore } from "../src/sdk/state.js";
 import { type CreatureWeaknessesData, lookupWeaknessByWcid } from "../src/sdk/weaknesses.js";
-import { createMemoryStateStore, makeEntity, makeInventoryItem } from "./helpers.js";
+import {
+  createMemoryStateStore,
+  makeEntity,
+  makeInventoryItem,
+  makeSelfView,
+  makeTaskContext,
+} from "./helpers.js";
 
 const SAMPLE_WEAKNESSES: CreatureWeaknessesData = {
   schemaVersion: 1,
@@ -132,6 +146,7 @@ describe("whitelisted loadout manager", () => {
       ],
       ammo: [],
       shield: null,
+      summons: [],
     };
 
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
@@ -174,6 +189,7 @@ describe("whitelisted loadout manager", () => {
         { wcid: 202, name: "Frost Quarrel", damageTypes: ["cold"], ammoType: 2 },
       ],
       shield: null,
+      summons: [],
     };
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
     if (!olthoi) throw new Error("Expected sample Olthoi weakness");
@@ -245,6 +261,7 @@ describe("whitelisted loadout manager", () => {
         },
       ],
       shield: null,
+      summons: [],
     };
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
     if (!olthoi) throw new Error("Expected sample Olthoi weakness");
@@ -285,6 +302,7 @@ describe("whitelisted loadout manager", () => {
       ],
       ammo: [],
       shield: null,
+      summons: [],
     };
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
     if (!olthoi) throw new Error("Expected sample Olthoi weakness");
@@ -322,6 +340,7 @@ describe("whitelisted loadout manager", () => {
       weapons: [{ guid: 10, name: "Frost Sword", style: "melee", damageTypes: ["cold"] }],
       ammo: [],
       shield: null,
+      summons: [],
     };
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
     if (!olthoi) throw new Error("Expected sample Olthoi weakness");
@@ -366,6 +385,7 @@ describe("whitelisted loadout manager", () => {
         },
       ],
       shield: null,
+      summons: [],
     };
     const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
     if (!olthoi) throw new Error("Expected sample Olthoi weakness");
@@ -458,6 +478,7 @@ describe("whitelisted loadout manager", () => {
       weapons: [],
       ammo: [],
       shield: null,
+      summons: [],
     });
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "holtburger-loadout-"));
@@ -540,5 +561,374 @@ describe("whitelisted loadout manager", () => {
     const imported = await importLoadoutFromHudBars(client, state);
     expect(imported.imported).toHaveLength(1);
     expect(loadCharacterLoadout(state).weapons[0]?.guid).toBe(700);
+  });
+
+  it("classifies summoning essences and ranks by weakness tier, immunity, and required skill", () => {
+    expect(inferSummonDamageTypes("Acid Zombie Essence (180)")).toEqual(["acid"]);
+    expect(inferSummonDamageTypes("Lightning Skeleton Samurai Essence")).toEqual(["electric"]);
+    expect(inferSummonDamageTypes("Frost Phyntos Wasp Essence (180)")).toEqual(["cold"]);
+
+    const makeEssenceDetail = (
+      guid: number,
+      name: string,
+      reqSkill: number,
+    ): LiveApiSchemas["EntityDetail"] =>
+      ({
+        ...makeEntity({ guid, name, category: "item" }),
+        spellBook: [],
+        properties: {
+          bools: {},
+          dids: {},
+          floats: { CooldownDuration: 45 },
+          iids: {},
+          int64s: {},
+          ints: {
+            SharedCooldown: DEFAULT_SUMMON_COOLDOWN_GROUP,
+            UseRequiresSkill: 54,
+            UseRequiresSkillLevel: reqSkill,
+            Structure: 50,
+            MaxStructure: 50,
+          },
+          strings: {},
+        },
+      }) as unknown as LiveApiSchemas["EntityDetail"];
+
+    const fireEssence = classifyEntityForLoadout(
+      makeEssenceDetail(3001, "Fire Zombie Essence (180)", 530),
+    );
+    const cold180 = classifyEntityForLoadout(
+      makeEssenceDetail(3002, "Frost Phyntos Wasp Essence (180)", 530),
+    );
+    const cold200 = classifyEntityForLoadout(
+      makeEssenceDetail(3003, "Frost Skeleton Samurai Essence", 570),
+    );
+    expect(fireEssence?.kind).toBe("summon");
+    expect(cold200?.kind).toBe("summon");
+
+    const loadout: CharacterLoadout = {
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [
+        ...(fireEssence?.kind === "summon" ? [fireEssence.item] : []),
+        ...(cold180?.kind === "summon" ? [cold180.item] : []),
+        ...(cold200?.kind === "summon" ? [cold200.item] : []),
+      ],
+    };
+
+    // Olthoi: weak to cold, immune to fire -> picks lv200 Frost (570) over lv180 Frost (530) and avoids Fire.
+    const olthoi = lookupWeaknessByWcid(10, SAMPLE_WEAKNESSES);
+    const picked = selectBestWhitelistedSummon(loadout, olthoi, {
+      availableGuids: new Set([3001, 3002, 3003]),
+      characterSummoningSkill: 720,
+    });
+    expect(picked?.guid).toBe(3003);
+
+    // Undead: weak to fire, immune to cold -> picks Fire Zombie.
+    const undead = lookupWeaknessByWcid(20, SAMPLE_WEAKNESSES);
+    const pickedUndead = selectBestWhitelistedSummon(loadout, undead, {
+      availableGuids: new Set([3001, 3002, 3003]),
+      characterSummoningSkill: 720,
+    });
+    expect(pickedUndead?.guid).toBe(3001);
+  });
+
+  it("includes h3d action-bar essences and gear by default via resolveEffectiveCombatLoadout and caches inspections", async () => {
+    const state = createMemoryStateStore();
+    const appraiseEntityProperties = vi.fn(async (guid: number) => ({
+      ...makeEntity({ guid, name: "Fire Zombie Essence (180)", category: "item" }),
+      spellBook: [],
+      properties: {
+        bools: {},
+        dids: {},
+        floats: { CooldownDuration: 45 },
+        iids: {},
+        int64s: {},
+        ints: { SharedCooldown: DEFAULT_SUMMON_COOLDOWN_GROUP, UseRequiresSkill: 54 },
+        strings: {},
+      },
+    }));
+    const client = {
+      getHudBars: vi.fn(async () => ({
+        actionBars: [
+          {
+            id: 3,
+            index: 1,
+            cells: [
+              {
+                slot: 0,
+                content: {
+                  kind: "item" as const,
+                  itemGuid: 4100,
+                  mode: "direct" as const,
+                  name: "Fire Zombie Essence (180)",
+                },
+              },
+              {
+                slot: 9,
+                content: {
+                  kind: "item" as const,
+                  itemGuid: 4199,
+                  mode: "targeted" as const,
+                  name: "Encapsulated Spirit",
+                },
+              },
+            ],
+          },
+        ],
+        spellBar: { selectedTab: 0, tabs: [] },
+      })),
+      getEquipment: vi.fn(async () => ({ items: [] })),
+      appraiseEntityProperties,
+    } as unknown as Parameters<typeof resolveEffectiveCombatLoadout>[0];
+
+    const first = await resolveEffectiveCombatLoadout(client, state);
+    expect(first.summons).toHaveLength(1);
+    expect(first.summons[0]?.guid).toBe(4100);
+    expect(appraiseEntityProperties).toHaveBeenCalledTimes(1);
+
+    // Second call uses the character hud-bar cache without re-appraising.
+    const second = await resolveEffectiveCombatLoadout(client, state);
+    expect(second.summons).toHaveLength(1);
+    expect(appraiseEntityProperties).toHaveBeenCalledTimes(1);
+  });
+
+  it("recharges essences at <= threshold with Encapsulated Spirit and refuses to destroy an essence on its final charge", async () => {
+    const loadout: CharacterLoadout = {
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [
+        {
+          guid: 5001,
+          name: "Fire Zombie Essence (180)",
+          damageTypes: ["fire"],
+          cooldownGroupId: DEFAULT_SUMMON_COOLDOWN_GROUP,
+          cooldownSeconds: 45,
+          requiredSkill: 530,
+        },
+        {
+          guid: 5002,
+          name: "Acid Zombie Essence (180)",
+          damageTypes: ["acid"],
+          cooldownGroupId: DEFAULT_SUMMON_COOLDOWN_GROUP,
+          cooldownSeconds: 45,
+          requiredSkill: 530,
+        },
+      ],
+    };
+
+    // Case 1: 5001 has SUMMON_RECHARGE_THRESHOLD charges & spirit is present -> recharges then summons!
+    let charges5001 = SUMMON_RECHARGE_THRESHOLD;
+    const commands1: LiveApiSchemas["ApiCommand"][] = [];
+    const ctx1 = makeTaskContext({
+      client: {
+        getEnchantments: vi.fn(async () => ({ cooldowns: [], groups: [], instances: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [
+            {
+              guid: 1,
+              name: "Main Pack",
+              pendingItemCount: 0,
+              items: [
+                makeInventoryItem({ guid: 5001, name: "Fire Zombie Essence (180)" }),
+                makeInventoryItem({ guid: 5999, name: "Encapsulated Spirit", stackCount: 2 }),
+              ],
+            },
+          ],
+        })),
+        getEntityDetail: vi.fn(async () => ({
+          ...makeEntity({ guid: 5001, name: "Fire Zombie Essence (180)" }),
+          properties: {
+            bools: {},
+            dids: {},
+            floats: {},
+            iids: {},
+            int64s: {},
+            ints: { Structure: charges5001, MaxStructure: 50 },
+            strings: {},
+          },
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands1.push(cmd);
+          if (cmd.kind === "use-item" && cmd.source === 5999 && cmd.target === 5001) {
+            charges5001 = 50;
+            return {
+              accepted: true,
+              settled: true,
+              outcome: { kind: "item-use", completion: { kind: "completed" }, messages: [] },
+            };
+          }
+          return { accepted: true, settled: true, outcome: { kind: "busy", succeeded: true } };
+        }),
+      },
+    });
+    const session1 = createLoadoutSwapSession(loadout);
+    const undead = lookupWeaknessByWcid(20, SAMPLE_WEAKNESSES);
+    const res1 = await ensureActiveCombatSummon(
+      ctx1,
+      makeSelfView({ guid: 10, combatMode: "magic" }),
+      [],
+      makeEntity({ guid: 99, healthFraction: 0.9 }),
+      1,
+      undead,
+      session1,
+      720,
+    );
+    expect(res1).toEqual({ summoned: true, name: "Fire Zombie Essence (180)", recharged: true });
+    expect(commands1.map((c) => c.kind)).toEqual(["use-item", "use-entity"]);
+
+    // Case 2: 5001 has SUMMON_DESTROY_GUARD_CHARGES (1) and NO Encapsulated Spirit -> refuses 5001, falls back to 5002!
+    const commands2: LiveApiSchemas["ApiCommand"][] = [];
+    const ctx2 = makeTaskContext({
+      client: {
+        getEnchantments: vi.fn(async () => ({ cooldowns: [], groups: [], instances: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [
+            {
+              guid: 1,
+              name: "Main Pack",
+              pendingItemCount: 0,
+              items: [
+                makeInventoryItem({ guid: 5001, name: "Fire Zombie Essence (180)" }),
+                makeInventoryItem({ guid: 5002, name: "Acid Zombie Essence (180)" }),
+              ],
+            },
+          ],
+        })),
+        getEntityDetail: vi.fn(async (guid: number) => ({
+          ...makeEntity({ guid, name: "Essence" }),
+          properties: {
+            bools: {},
+            dids: {},
+            floats: {},
+            iids: {},
+            int64s: {},
+            ints: {
+              Structure: guid === 5001 ? SUMMON_DESTROY_GUARD_CHARGES : 30,
+              MaxStructure: 50,
+            },
+            strings: {},
+          },
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands2.push(cmd);
+          return { accepted: true, settled: true, outcome: { kind: "busy", succeeded: true } };
+        }),
+      },
+    });
+    const session2 = createLoadoutSwapSession(loadout);
+    const res2 = await ensureActiveCombatSummon(
+      ctx2,
+      makeSelfView({ guid: 10, combatMode: "magic" }),
+      [],
+      makeEntity({ guid: 99, healthFraction: 0.9 }),
+      1,
+      undead,
+      session2,
+      720,
+    );
+    expect(res2).toEqual({ summoned: true, name: "Acid Zombie Essence (180)" });
+    expect(session2.failedSummonGuids.has(5001)).toBe(true);
+    expect(commands2).toEqual([{ kind: "use-entity", guid: 5002, unrestricted: false }]);
+  });
+
+  it("skips summoning when an active pet is owned by self or shared cooldown is active", async () => {
+    const loadout: CharacterLoadout = {
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [
+        {
+          guid: 5001,
+          name: "Fire Zombie Essence (180)",
+          damageTypes: ["fire"],
+          cooldownGroupId: DEFAULT_SUMMON_COOLDOWN_GROUP,
+          cooldownSeconds: 45,
+          requiredSkill: 530,
+        },
+      ],
+    };
+
+    const command = vi.fn();
+    const ctx = makeTaskContext({
+      client: {
+        getEnchantments: vi.fn(async () => ({
+          cooldowns: [{ groupId: DEFAULT_SUMMON_COOLDOWN_GROUP, remainingSeconds: 22 }],
+          groups: [],
+          instances: [],
+        })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [
+            {
+              guid: 1,
+              name: "Main Pack",
+              pendingItemCount: 0,
+              items: [makeInventoryItem({ guid: 5001, name: "Fire Zombie Essence (180)" })],
+            },
+          ],
+        })),
+        command,
+      },
+    });
+    const self = makeSelfView({ guid: 10, combatMode: "magic" });
+    const target = makeEntity({ guid: 99, healthFraction: 1 });
+
+    // Active pet owned by self -> skip immediately without even polling enchantments.
+    const pet = makeEntity({
+      guid: 777,
+      name: "My Pet",
+      isHostile: false,
+      isDead: false,
+      facts: {
+        useCapability: "unsupported",
+        isLocked: null,
+        isOpen: null,
+        blocksMovement: false,
+        lockTool: null,
+        ownedByPlayer: false,
+        canPickUp: false,
+        worldContainerContent: false,
+        canReceiveGive: false,
+        canTrade: false,
+        canOfferTrade: false,
+        isHostile: false,
+        isCorpse: false,
+        corpseOpen: false,
+        itemCapacity: null,
+        packCapacity: null,
+        summonOwner: 10,
+      },
+    });
+    const session = createLoadoutSwapSession(loadout);
+    expect(await ensureActiveCombatSummon(ctx, self, [pet], target, 1, null, session, 720)).toEqual(
+      { summoned: false },
+    );
+
+    // Target out of stationary pet tether range -> skip without touching enchantments/inventory.
+    const farTarget = makeEntity({
+      guid: 98,
+      healthFraction: 1,
+      distanceToSelf: SUMMON_MAX_TARGET_DISTANCE_M + 8,
+    });
+    expect(await ensureActiveCombatSummon(ctx, self, [], farTarget, 1, null, session, 720)).toEqual(
+      { summoned: false },
+    );
+
+    // No pet, but shared cooldown group 213 has 22s left -> skips and caches nextSummonReadyAt.
+    expect(await ensureActiveCombatSummon(ctx, self, [], target, 1, null, session, 720)).toEqual({
+      summoned: false,
+    });
+    expect(session.nextSummonReadyAt).toBeGreaterThan(Date.now() + 15_000);
+    expect(command).not.toHaveBeenCalled();
   });
 });

@@ -2,6 +2,7 @@ import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
 import type { StateStore } from "./state.js";
+import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
 import {
   type DamageElement,
   normalizeDamageElement,
@@ -11,6 +12,27 @@ import {
 
 /** Persistent character-scoped state namespace storing the user's whitelisted combat loadout. */
 export const LOADOUT_NAMESPACE = "loadout";
+
+/** Persistent character-scoped cache of inspected HUD action-bar items keyed by item GUID. */
+const HUD_BAR_CACHE_NAMESPACE = "hud-bar-cache";
+
+/** ACE `PropertyInt::UseRequiresSkill` value for Summoning. */
+const SUMMONING_SKILL_ID = 54;
+
+/** Default ACE `PropertyInt::SharedCooldown` group shared across summoning essences. */
+export const DEFAULT_SUMMON_COOLDOWN_GROUP = 213;
+
+/** Default summoning essence cooldown duration (seconds). */
+const DEFAULT_SUMMON_COOLDOWN_SECONDS = 45;
+
+/** Recharge essences with an Encapsulated Spirit when remaining uses drop to or below this threshold. */
+export const SUMMON_RECHARGE_THRESHOLD = 2;
+
+/** Never consume an essence at or below this charge count (using the final charge destroys the item). */
+export const SUMMON_DESTROY_GUARD_CHARGES = 1;
+
+/** Maximum target distance (m) for dropping a stationary summon so it spawns inside aggro range. */
+export const SUMMON_MAX_TARGET_DISTANCE_M = 16;
 
 /** Canonical combat stance / weapon style shared across loadout and combat modules. */
 export type CombatStyle = "melee" | "missile" | "magic";
@@ -50,12 +72,29 @@ export interface WhitelistedShield {
   name: string;
 }
 
-/** Durable per-character equipment whitelist stored in `character/loadout.json`. */
+/** Explicit or action-bar-whitelisted summoning essence tracked by permanent AC item GUID. */
+export interface WhitelistedSummon {
+  guid: number;
+  name: string;
+  /** Canonical damage elements inferred from the essence name (empty if neutral/physical). */
+  damageTypes: DamageElement[];
+  /** Shared cooldown group ID (`PropertyInt::SharedCooldown`, typically `213`). */
+  cooldownGroupId: number;
+  /** Cooldown duration in seconds (`PropertyFloat::CooldownDuration`, typically `45`). */
+  cooldownSeconds: number;
+  /** Required Summoning skill (`PropertyInt::UseRequiresSkillLevel`, e.g. 570 for lv200 vs 530 for lv180). */
+  requiredSkill: number;
+  /** Optional tie-breaker preference among equal-tier essences. */
+  preferred?: boolean;
+}
+
+/** Durable per-character equipment & summon whitelist stored in `character/loadout.json`. */
 export interface CharacterLoadout {
   schemaVersion: 1;
   weapons: WhitelistedWeapon[];
   ammo: WhitelistedAmmo[];
   shield: WhitelistedShield | null;
+  summons: WhitelistedSummon[];
 }
 
 // Standard ACE EquipMask bits (`PropertyInt::ValidLocations`).
@@ -91,7 +130,7 @@ export function decodeDamageTypeBitmask(mask: number): DamageElement[] {
 
 /** Return an empty valid `CharacterLoadout`. */
 export function createEmptyLoadout(): CharacterLoadout {
-  return { schemaVersion: 1, weapons: [], ammo: [], shield: null };
+  return { schemaVersion: 1, weapons: [], ammo: [], shield: null, summons: [] };
 }
 
 /**
@@ -113,6 +152,7 @@ export function loadCharacterLoadout(state: StateStore): CharacterLoadout {
     weapons: Array.isArray(obj.weapons) ? obj.weapons : [],
     ammo: Array.isArray(obj.ammo) ? obj.ammo : [],
     shield: obj.shield && typeof obj.shield.guid === "number" ? obj.shield : null,
+    summons: Array.isArray(obj.summons) ? obj.summons : [],
   };
 }
 
@@ -125,7 +165,45 @@ export function saveCharacterLoadout(state: StateStore, loadout: CharacterLoadou
 export type InspectedLoadoutItem =
   | { kind: "weapon"; item: WhitelistedWeapon }
   | { kind: "ammo"; item: WhitelistedAmmo }
-  | { kind: "shield"; item: WhitelistedShield };
+  | { kind: "shield"; item: WhitelistedShield }
+  | { kind: "summon"; item: WhitelistedSummon };
+
+const SUMMON_ELEMENT_PATTERNS: ReadonlyArray<readonly [RegExp, DamageElement]> = [
+  [/\b(acid|caustic)\b/i, "acid"],
+  [/\b(fire|flame|blazing|molten|volcanic|inferno|ember)\b/i, "fire"],
+  [/\b(frost|cold|freezing|ice|glacial|chilling)\b/i, "cold"],
+  [/\b(lightning|electric|electrified|galvanic|sparking|storm|voltaic)\b/i, "electric"],
+  [/\b(pierce|piercing|barbed|impaling)\b/i, "pierce"],
+  [/\b(bludgeon|bludgeoning|crushing|stone)\b/i, "bludgeon"],
+  [/\b(slash|slashing|blade)\b/i, "slash"],
+];
+
+/** Infer canonical damage elements dealt by a summoning essence from its item name. */
+export function inferSummonDamageTypes(name: string): DamageElement[] {
+  const out: DamageElement[] = [];
+  for (const [pattern, element] of SUMMON_ELEMENT_PATTERNS) {
+    if (pattern.test(name)) {
+      out.push(element);
+    }
+  }
+  return out;
+}
+
+function inferSummonRequiredSkill(name: string, ints: Record<string, number>): number {
+  if (typeof ints.UseRequiresSkillLevel === "number" && ints.UseRequiresSkillLevel > 0) {
+    return ints.UseRequiresSkillLevel;
+  }
+  const tierMatch = name.match(/\((\d+)\)\s*$/);
+  if (tierMatch) {
+    const petLevel = Number(tierMatch[1]);
+    if (petLevel >= 180) return 530;
+    if (petLevel >= 150) return 470;
+    if (petLevel >= 125) return 400;
+    return petLevel * 3;
+  }
+  // Untiered endgame essences (e.g. "Lightning Skeleton Samurai Essence") are level 200 (req 570 spec).
+  return 570;
+}
 
 function extractDamageTypes(detail: LiveApiSchemas["EntityDetail"]): DamageElement[] {
   const out = new Set<DamageElement>();
@@ -156,9 +234,37 @@ export function classifyEntityForLoadout(
   const guid = detail.guid >>> 0;
   const name = detail.name;
   const ints = detail.properties?.ints ?? {};
+  const floats = detail.properties?.floats ?? {};
   const validLoc = typeof ints.ValidLocations === "number" ? ints.ValidLocations >>> 0 : 0;
   const slotSet = new Set(equippedSlots.map((s) => s.toLowerCase()));
   const catLower = detail.category.toLowerCase();
+
+  // 0. Summoning Essence (identified by UseRequiresSkill=Summoning or shared cooldown group 213 + Essence name).
+  const isSummonEssence =
+    ints.UseRequiresSkill === SUMMONING_SKILL_ID ||
+    (ints.SharedCooldown === DEFAULT_SUMMON_COOLDOWN_GROUP && /\bessence\b/i.test(name));
+  if (isSummonEssence) {
+    const cooldownGroupId =
+      typeof ints.SharedCooldown === "number" && ints.SharedCooldown > 0
+        ? ints.SharedCooldown
+        : DEFAULT_SUMMON_COOLDOWN_GROUP;
+    const cooldownSeconds =
+      typeof floats.CooldownDuration === "number" && floats.CooldownDuration > 0
+        ? floats.CooldownDuration
+        : DEFAULT_SUMMON_COOLDOWN_SECONDS;
+    return {
+      kind: "summon",
+      item: {
+        guid,
+        name,
+        damageTypes: inferSummonDamageTypes(name),
+        cooldownGroupId,
+        cooldownSeconds,
+        requiredSkill: inferSummonRequiredSkill(name, ints),
+        ...(preferred ? { preferred: true } : {}),
+      },
+    };
+  }
 
   const ammoType =
     typeof ints.AmmoType === "number" && Number.isInteger(ints.AmmoType) && ints.AmmoType > 0
@@ -305,11 +411,15 @@ export function upsertLoadoutItem(
     const rest = loadout.ammo.filter((a) => a.wcid !== inspected.item.wcid);
     return { ...loadout, ammo: [...rest, inspected.item] };
   }
+  if (inspected.kind === "summon") {
+    const rest = loadout.summons.filter((s) => s.guid !== inspected.item.guid);
+    return { ...loadout, summons: [...rest, inspected.item] };
+  }
   const rest = loadout.weapons.filter((w) => w.guid !== inspected.item.guid);
   return { ...loadout, weapons: [...rest, inspected.item] };
 }
 
-/** Remove an item from a `CharacterLoadout` by weapon/shield GUID or ammo WCID. */
+/** Remove an item from a `CharacterLoadout` by weapon/shield/summon GUID or ammo WCID. */
 export function removeLoadoutItem(
   loadout: CharacterLoadout,
   id: number,
@@ -317,17 +427,48 @@ export function removeLoadoutItem(
   const norm = id >>> 0;
   const weapons = loadout.weapons.filter((w) => w.guid !== norm);
   const ammo = loadout.ammo.filter((a) => a.wcid !== norm);
+  const summons = loadout.summons.filter((s) => s.guid !== norm);
   const shield = loadout.shield && loadout.shield.guid === norm ? null : loadout.shield;
   const removed =
     weapons.length !== loadout.weapons.length ||
     ammo.length !== loadout.ammo.length ||
+    summons.length !== loadout.summons.length ||
     shield !== loadout.shield;
-  return { loadout: { ...loadout, weapons, ammo, shield }, removed };
+  return { loadout: { ...loadout, weapons, ammo, shield, summons }, removed };
+}
+
+/** Collect candidate combat equipment and summoning essence GUIDs bound to `h3d` action bars. */
+function collectHudBarCandidateGuids(bars: LiveApiSchemas["HudBarsView"]): number[] {
+  const candidateGuids = new Set<number>();
+  for (const bar of bars.actionBars) {
+    for (const cell of bar.cells) {
+      if (cell.content.kind === "item") {
+        // Equipment shortcuts (`mode === "equipment"`) and direct-use summoning essences (`mode === "direct"`).
+        if (
+          cell.content.mode === "equipment" ||
+          (cell.content.mode === "direct" && /\bessence\b/i.test(cell.content.name ?? ""))
+        ) {
+          candidateGuids.add(cell.content.itemGuid >>> 0);
+        }
+      } else if (cell.content.kind === "loadout") {
+        for (const binding of cell.content.bindings) {
+          if (
+            binding.item !== undefined &&
+            binding.item !== null &&
+            binding.slots.some((s) => COMBAT_EQUIP_SLOT_RE.test(s))
+          ) {
+            candidateGuids.add(binding.item >>> 0);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(candidateGuids);
 }
 
 /**
- * Inspect and whitelist all combat equipment found on `h3d`'s configured action bars
- * (`GET /v1/hud/bars` equipment shortcuts and saved equipment loadouts).
+ * Inspect and whitelist all combat equipment and summoning essences found on `h3d`'s configured
+ * action bars (`GET /v1/hud/bars`).
  */
 export async function importLoadoutFromHudBars(
   client: Pick<LiveApiClient, "getHudBars" | "appraiseEntityProperties" | "getEquipment">,
@@ -335,20 +476,7 @@ export async function importLoadoutFromHudBars(
   signal?: AbortSignal,
 ): Promise<{ imported: InspectedLoadoutItem[]; loadout: CharacterLoadout }> {
   const bars = await client.getHudBars(signal);
-  const candidateGuids = new Set<number>();
-  for (const bar of bars.actionBars) {
-    for (const cell of bar.cells) {
-      if (cell.content.kind === "item" && cell.content.mode === "equipment") {
-        candidateGuids.add(cell.content.itemGuid >>> 0);
-      } else if (cell.content.kind === "loadout") {
-        for (const binding of cell.content.bindings) {
-          if (binding.item !== undefined && binding.item !== null) {
-            candidateGuids.add(binding.item >>> 0);
-          }
-        }
-      }
-    }
-  }
+  const candidateGuids = collectHudBarCandidateGuids(bars);
 
   let loadout = loadCharacterLoadout(state);
   const imported: InspectedLoadoutItem[] = [];
@@ -365,6 +493,98 @@ export async function importLoadoutFromHudBars(
   }
   saveCharacterLoadout(state, loadout);
   return { imported, loadout };
+}
+
+interface HudBarCacheDoc {
+  schemaVersion: 1;
+  items: Record<string, InspectedLoadoutItem | null>;
+}
+
+function loadHudBarCache(state: StateStore): Record<string, InspectedLoadoutItem | null> {
+  if (!state.hasScope("character")) {
+    return {};
+  }
+  try {
+    const raw = state.get<unknown>("character", HUD_BAR_CACHE_NAMESPACE);
+    if (
+      typeof raw === "object" &&
+      raw !== null &&
+      "items" in raw &&
+      typeof (raw as HudBarCacheDoc).items === "object" &&
+      (raw as HudBarCacheDoc).items !== null
+    ) {
+      return { ...(raw as HudBarCacheDoc).items };
+    }
+  } catch {
+    // Treat corrupt cache as empty; it is purely derived from live item inspection.
+  }
+  return {};
+}
+
+/**
+ * Resolve the effective combat loadout by merging durable `character/loadout.json` with live
+ * `h3d` action-bar items (`GET /v1/hud/bars`). Action-bar items are included by default so
+ * anything bound to the player's action bars (weapons, shields, ammo, summoning essences) works
+ * immediately without a manual import step, while explicit `character/loadout` entries take
+ * precedence (e.g. `preferred: true` or TUI setups).
+ */
+export async function resolveEffectiveCombatLoadout(
+  client: Pick<LiveApiClient, "getHudBars" | "appraiseEntityProperties" | "getEquipment">,
+  state: StateStore,
+  signal?: AbortSignal,
+): Promise<CharacterLoadout> {
+  const persisted = loadCharacterLoadout(state);
+  if (typeof client.getHudBars !== "function") {
+    return persisted;
+  }
+  const bars = await client.getHudBars(signal).catch(() => null);
+  if (!bars) {
+    return persisted;
+  }
+
+  const candidateGuids = collectHudBarCandidateGuids(bars);
+  if (candidateGuids.length === 0) {
+    return persisted;
+  }
+
+  const cache = loadHudBarCache(state);
+  let cacheDirty = false;
+  let merged = createEmptyLoadout();
+
+  for (const guid of candidateGuids) {
+    const key = String(guid);
+    let inspected: InspectedLoadoutItem | null;
+    if (key in cache) {
+      inspected = cache[key] ?? null;
+    } else {
+      inspected = await inspectItemForLoadout(client, guid, signal ? { signal } : undefined).catch(
+        () => null,
+      );
+      cache[key] = inspected;
+      cacheDirty = true;
+    }
+    if (inspected) {
+      merged = upsertLoadoutItem(merged, inspected);
+    }
+  }
+
+  if (cacheDirty && state.hasScope("character")) {
+    state.set("character", HUD_BAR_CACHE_NAMESPACE, {
+      schemaVersion: 1,
+      items: cache,
+    } satisfies HudBarCacheDoc);
+  }
+
+  // Persisted entries override action-bar defaults (preserving explicit `preferred` / TUI entries).
+  for (const w of persisted.weapons)
+    merged = upsertLoadoutItem(merged, { kind: "weapon", item: w });
+  for (const a of persisted.ammo) merged = upsertLoadoutItem(merged, { kind: "ammo", item: a });
+  for (const s of persisted.summons)
+    merged = upsertLoadoutItem(merged, { kind: "summon", item: s });
+  if (persisted.shield) {
+    merged = upsertLoadoutItem(merged, { kind: "shield", item: persisted.shield });
+  }
+  return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -534,15 +754,72 @@ export function selectBestWhitelistedAmmo(
   return best;
 }
 
-/** Runtime session state avoiding redundant inventory polls and repeated failed equip attempts. */
+/**
+ * Select the best whitelisted summoning essence for `intel`:
+ * 1. Non-immune element against the target's weakness profile
+ * 2. Best weakness tier (`magic` profile, falling back to neutral if essence has no inferred element)
+ * 3. Highest required Summoning skill (prefers lv200 essences over lv180 essences in tied tiers)
+ * 4. Optional `preferred` tie-breaker
+ */
+export function selectBestWhitelistedSummon(
+  loadout: CharacterLoadout,
+  intel: ResolvedCreatureIntel | null,
+  options: {
+    availableGuids: ReadonlySet<number>;
+    failedGuids?: ReadonlySet<number>;
+    characterSummoningSkill?: number;
+  },
+): WhitelistedSummon | null {
+  const profile = intel?.magic ?? null;
+  let best: WhitelistedSummon | null = null;
+  let bestRank: [number, number, number, number] | null = null;
+
+  for (const summon of loadout.summons) {
+    const guid = summon.guid >>> 0;
+    if (!options.availableGuids.has(guid) || options.failedGuids?.has(guid)) {
+      continue;
+    }
+    if (
+      options.characterSummoningSkill !== undefined &&
+      options.characterSummoningSkill > 0 &&
+      summon.requiredSkill > options.characterSummoningSkill
+    ) {
+      continue;
+    }
+    const { immunePenalty, tierRank } = scoreElementsAgainstProfile(summon.damageTypes, profile);
+    const rank: [number, number, number, number] = [
+      immunePenalty,
+      tierRank,
+      -summon.requiredSkill,
+      summon.preferred ? 0 : 1,
+    ];
+    const isBetter =
+      !bestRank ||
+      (rank[0] - bestRank[0] ||
+        rank[1] - bestRank[1] ||
+        rank[2] - bestRank[2] ||
+        rank[3] - bestRank[3]) < 0;
+    if (isBetter) {
+      best = summon;
+      bestRank = rank;
+    }
+  }
+
+  return best;
+}
+
+/** Runtime session state avoiding redundant inventory polls and repeated failed equip/summon attempts. */
 export interface LoadoutSwapSession {
   readonly loadout: CharacterLoadout;
   readonly failedWeaponGuids: Set<number>;
   readonly failedAmmoWcids: Set<number>;
+  readonly failedSummonGuids: Set<number>;
   readonly equippedLauncherCache: Map<number, { ammoType?: number; damageTypes: DamageElement[] }>;
   lastSwapAt: number;
   lastCheckedTargetKey: string | null;
   lastCheckedAt: number;
+  /** Local wall-clock timestamp (ms) before which shared summon cooldown is known to be active. */
+  nextSummonReadyAt: number;
 }
 
 /** Construct a fresh runtime `LoadoutSwapSession` from character state (or an explicit loadout). */
@@ -555,10 +832,12 @@ export function createLoadoutSwapSession(
     loadout,
     failedWeaponGuids: new Set(),
     failedAmmoWcids: new Set(),
+    failedSummonGuids: new Set(),
     equippedLauncherCache: new Map(),
     lastSwapAt: 0,
     lastCheckedTargetKey: null,
     lastCheckedAt: 0,
+    nextSummonReadyAt: 0,
   };
 }
 
@@ -778,4 +1057,173 @@ async function equipItemAndVerify(
     );
   }
   return false;
+}
+
+const SUMMON_SKIP_DYING_HP_FRACTION = 0.25;
+
+async function readEssenceRemainingCharges(
+  client: Pick<LiveApiClient, "getEntityDetail">,
+  essenceGuid: number,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  const detail = await client
+    .getEntityDetail(essenceGuid >>> 0, { properties: true }, signal)
+    .catch(() => null);
+  const structure = detail?.properties?.ints?.Structure;
+  return typeof structure === "number" ? structure : null;
+}
+
+async function rechargeEssenceWithSpirit(
+  ctx: TaskContext,
+  self: LiveApiSchemas["SelfView"],
+  spiritGuid: number,
+  essenceGuid: number,
+): Promise<boolean> {
+  const previousMode = self.combatMode;
+  const tryRecharge = async (): Promise<boolean> => {
+    const res = await ctx.client
+      .command(
+        { kind: "use-item", source: spiritGuid >>> 0, target: essenceGuid >>> 0 },
+        { until: "settled", timeoutMs: 4_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    return Boolean(
+      res?.accepted &&
+        (res.outcome?.kind !== "item-use" || res.outcome.completion.kind === "completed"),
+    );
+  };
+
+  if (await tryRecharge()) {
+    return true;
+  }
+  if (previousMode === "melee" || previousMode === "missile" || previousMode === "magic") {
+    await ensureCombatMode(ctx, previousMode, "peace", 2_500).catch(() => {});
+    const ok = await tryRecharge();
+    await ensureCombatMode(ctx, "peace", previousMode, 2_500).catch(() => {});
+    return ok;
+  }
+  return false;
+}
+
+/**
+ * Maintain an active combat pet from the character's whitelisted/action-bar summoning essences.
+ * Respects the shared cooldown (`GET /v1/self/enchantments` `cooldowns`), skips when an active
+ * pet (`facts.summonOwner === self.guid`) is already present or only a nearly-dead mob remains,
+ * auto-recharges essences at `<= 2` charges with an `Encapsulated Spirit`, and refuses to use
+ * any essence at `<= 1` charge when no spirit is available so an essence is never destroyed.
+ */
+export async function ensureActiveCombatSummon(
+  ctx: TaskContext,
+  self: LiveApiSchemas["SelfView"],
+  entities: readonly LiveApiSchemas["EntitySummary"][],
+  target: LiveApiSchemas["EntitySummary"],
+  aliveHostileCount: number,
+  intel: ResolvedCreatureIntel | null,
+  session: LoadoutSwapSession,
+  characterSummoningSkill?: number,
+): Promise<{ summoned: boolean; name?: string; recharged?: boolean }> {
+  if (session.loadout.summons.length === 0) {
+    return { summoned: false };
+  }
+  const now = Date.now();
+  if (now < session.nextSummonReadyAt) {
+    return { summoned: false };
+  }
+  // Never use an essence while our pet is already active (using an essence toggles/dismisses it).
+  if (entities.some((e) => !e.isDead && e.facts?.summonOwner === self.guid)) {
+    return { summoned: false };
+  }
+  // Summons are stationary/tethered to their spawn point: wait until close to the fight.
+  if (
+    target.distanceToSelf !== null &&
+    target.distanceToSelf !== undefined &&
+    target.distanceToSelf > SUMMON_MAX_TARGET_DISTANCE_M
+  ) {
+    return { summoned: false };
+  }
+  // Don't burn a 45s cooldown + essence charge on a single nearly-dead target.
+  if (
+    aliveHostileCount <= 1 &&
+    target.healthFraction !== null &&
+    target.healthFraction !== undefined &&
+    target.healthFraction < SUMMON_SKIP_DYING_HP_FRACTION
+  ) {
+    return { summoned: false };
+  }
+
+  const [enchantments, inventory] = await Promise.all([
+    ctx.client.getEnchantments(ctx.signal).catch(() => null),
+    ctx.client.getInventory(ctx.signal).catch(() => null),
+  ]);
+  if (!inventory) {
+    return { summoned: false };
+  }
+
+  const ownedItems = getOwnedInventoryItems(inventory);
+  const availableGuids = new Set<number>(ownedItems.map((i) => i.guid >>> 0));
+  const spirit = ownedItems.find((i) => /^encapsulated spirit$/i.test(i.name));
+
+  // Walk candidates in priority order so if one essence is at 1 charge with no spirit, we can fall back safely.
+  while (true) {
+    const best = selectBestWhitelistedSummon(session.loadout, intel, {
+      availableGuids,
+      failedGuids: session.failedSummonGuids,
+      ...(characterSummoningSkill !== undefined ? { characterSummoningSkill } : {}),
+    });
+    if (!best) {
+      return { summoned: false };
+    }
+
+    const activeCooldown = enchantments?.cooldowns.find(
+      (c) => c.groupId === best.cooldownGroupId && c.remainingSeconds > 0,
+    );
+    if (activeCooldown) {
+      session.nextSummonReadyAt = Date.now() + Math.ceil(activeCooldown.remainingSeconds * 1_000);
+      return { summoned: false };
+    }
+
+    let charges = await readEssenceRemainingCharges(ctx.client, best.guid, ctx.signal);
+    let recharged = false;
+    if (charges !== null && charges <= SUMMON_RECHARGE_THRESHOLD && spirit) {
+      const ok = await rechargeEssenceWithSpirit(ctx, self, spirit.guid, best.guid);
+      if (ok) {
+        const refreshed = await readEssenceRemainingCharges(ctx.client, best.guid, ctx.signal);
+        if (refreshed !== null) {
+          charges = refreshed;
+          recharged = refreshed > SUMMON_DESTROY_GUARD_CHARGES;
+        }
+      }
+    }
+
+    // Hard safety guard: never use an essence on its final charge (using it destroys the item permanently).
+    if (charges !== null && charges <= SUMMON_DESTROY_GUARD_CHARGES) {
+      session.failedSummonGuids.add(best.guid >>> 0);
+      const warnMsg = `Skipping ${best.name} (${charges} charge left, no Encapsulated Spirit) to avoid destroying it!`;
+      try {
+        await ctx.hud.toast(warnMsg, "warn");
+        await ctx.sayLocal(warnMsg);
+      } catch {
+        // Non-fatal notification failure.
+      }
+      continue;
+    }
+
+    const useRes = await ctx.client
+      .command(
+        { kind: "use-entity", guid: best.guid >>> 0, unrestricted: false },
+        { until: "settled", timeoutMs: 5_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    const succeeded = Boolean(
+      useRes?.accepted && (useRes.outcome?.kind !== "busy" || useRes.outcome.succeeded),
+    );
+    if (succeeded) {
+      session.nextSummonReadyAt = Date.now() + best.cooldownSeconds * 1_000;
+      return { summoned: true, name: best.name, ...(recharged ? { recharged: true } : {}) };
+    }
+
+    session.failedSummonGuids.add(best.guid >>> 0);
+  }
 }

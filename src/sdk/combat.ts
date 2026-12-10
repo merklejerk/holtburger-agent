@@ -3,8 +3,10 @@ import { LiveApiError } from "./client.js";
 import {
   type CombatStyle,
   createLoadoutSwapSession,
+  ensureActiveCombatSummon,
   ensureOptimalCombatLoadout,
   type LoadoutSwapSession,
+  resolveEffectiveCombatLoadout,
 } from "./loadout.js";
 import {
   IDENTITY_ROTATION,
@@ -277,6 +279,8 @@ export interface EngageCombatOptions {
   hudPrefix?: string;
   /** Disable automatic swapping between user-whitelisted weapons/ammo for this fight. */
   disableLoadoutSwap?: boolean;
+  /** Disable automatic summoning of whitelisted / action-bar essences for this fight. */
+  disableSummon?: boolean;
 }
 
 export interface EngageCombatResult {
@@ -832,6 +836,7 @@ interface CombatSessionConfig {
   readonly topology: LiveApiSchemas["WorldCellsView"] | null;
   readonly anchorPos: LiveApiSchemas["WorldPosition"] | null;
   readonly disableLoadoutSwap: boolean;
+  readonly disableSummon: boolean;
 }
 
 interface DamageProbe {
@@ -1400,13 +1405,15 @@ export async function engageCombat(
   ctx: TaskContext,
   options: EngageCombatOptions = {},
 ): Promise<EngageCombatResult> {
-  const [initialSelf, equipment, survivalResources, knownSpells, sheet] = await Promise.all([
-    ctx.client.getSelf(ctx.signal),
-    ctx.client.getEquipment(ctx.signal),
-    loadSurvivalResources(ctx),
-    ctx.client.getSpells({ known: true, hasComponents: true }, ctx.signal).catch(() => []),
-    ctx.client.getSelfSheet(ctx.signal).catch(() => null),
-  ]);
+  const [initialSelf, equipment, survivalResources, knownSpells, sheet, effectiveLoadout] =
+    await Promise.all([
+      ctx.client.getSelf(ctx.signal),
+      ctx.client.getEquipment(ctx.signal),
+      loadSurvivalResources(ctx),
+      ctx.client.getSpells({ known: true, hasComponents: true }, ctx.signal).catch(() => []),
+      ctx.client.getSelfSheet(ctx.signal).catch(() => null),
+      resolveEffectiveCombatLoadout(ctx.client, ctx.state, ctx.signal).catch(() => null),
+    ]);
 
   const skillLevels = sheet ? extractSkillLevels(sheet) : undefined;
   const style = inferCombatStyle(initialSelf, equipment, options.explicitMode);
@@ -1448,6 +1455,7 @@ export async function engageCombat(
     topology,
     anchorPos: initialSelf.position ?? null,
     disableLoadoutSwap: options.disableLoadoutSwap === true,
+    disableSummon: options.disableSummon === true,
   };
 
   const state: CombatSessionState = {
@@ -1461,7 +1469,7 @@ export async function engageCombat(
     ineffectiveKindsByTarget: new Map(),
     intelByGuid: new Map(),
     creatureTypeCache: new Map(),
-    loadoutSession: createLoadoutSwapSession(ctx.state),
+    loadoutSession: createLoadoutSwapSession(effectiveLoadout ?? ctx.state),
     lastDamageProbe: null,
     currentTargetGuid: cfg.explicitGuid,
     lastTargetGuid: cfg.explicitGuid,
@@ -1618,6 +1626,27 @@ export async function engageCombat(
       }
 
       await ensureCombatMode(ctx, self.combatMode, style);
+
+      if (!cfg.disableSummon && !state.pullRetreating) {
+        const summonRes = await ensureActiveCombatSummon(
+          ctx,
+          self,
+          entities,
+          target,
+          aliveHostiles.length,
+          targetIntel,
+          state.loadoutSession,
+          cfg.skillLevels?.get("summoning"),
+        ).catch(() => ({ summoned: false as const }));
+        if (summonRes.summoned) {
+          ctx.hud.setProgress([
+            `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
+            `Summoned: **${summonRes.name ?? "pet"}**${summonRes.recharged ? " (recharged)" : ""}`,
+          ]);
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
+      }
 
       if (style === "magic") {
         await stepMagicAttack(ctx, self, target, targetIntel, dist, tactic, cfg, state);

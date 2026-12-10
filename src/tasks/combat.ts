@@ -17,7 +17,7 @@ function parseTacticArg(value: string | boolean | undefined): CombatTactic {
 export default defineTask({
   name: "combat",
   description:
-    "Fight selected target or nearby hostiles with concurrent move-while-casting (--mode melee|missile|magic --tactic auto|kite|pull|stand --target <name|guid> --range 30 --spell <name> --single --defensive --no-swap)",
+    "Fight selected target or nearby hostiles with concurrent move-while-casting (--mode melee|missile|magic --tactic auto|kite|pull|stand --target <name|guid> --range 30 --spell <name> --single --defensive --no-swap --no-summon)",
   async run(ctx, args) {
     const targetArg = typeof args.target === "string" ? args.target : null;
     const explicitGuid = targetArg && /^\d+$/.test(targetArg) ? toUint32(Number(targetArg)) : null;
@@ -28,6 +28,7 @@ export default defineTask({
       singleOnly: args.single === true,
       defensiveOnly: args.defensive === true,
       disableLoadoutSwap: args["no-swap"] === true,
+      disableSummon: args["no-summon"] === true,
       tactic: parseTacticArg(args.tactic),
       ...(typeof args.mode === "string" ? { explicitMode: args.mode } : {}),
       ...(typeof args.spell === "string" ? { explicitSpell: args.spell } : {}),
