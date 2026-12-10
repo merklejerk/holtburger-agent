@@ -229,11 +229,32 @@ export class LiveApiClient {
 
   getEntityDetail(
     guid: number,
-    factsOnly = false,
+    options?: { properties?: boolean },
     signal?: AbortSignal,
   ): Promise<LiveApiSchemas["EntityDetail"]> {
-    const qs = factsOnly ? "?factsOnly=true" : "";
+    const qs = options?.properties ? "?properties=true" : "";
     return this.requestJson("GET", `/v1/entities/${guid >>> 0}${qs}`, undefined, signal);
+  }
+
+  /**
+   * Silently appraise `guid` (`factsOnly: true`, awaiting settlement) and fetch full
+   * `WorldObject` properties (`?properties=true`). Returns `null` if the entity lookup fails.
+   */
+  async appraiseEntityProperties(
+    guid: number,
+    signal?: AbortSignal,
+  ): Promise<LiveApiSchemas["EntityDetail"] | null> {
+    const normGuid = guid >>> 0;
+    await this.command(
+      { kind: "request-appraisal", guid: normGuid, factsOnly: true },
+      { until: "settled", timeoutMs: 3_000 },
+      signal,
+    ).catch(() => null);
+    return this.getEntityDetail(normGuid, { properties: true }, signal).catch(() => null);
+  }
+
+  getHudBars(signal?: AbortSignal): Promise<LiveApiSchemas["HudBarsView"]> {
+    return this.requestJson("GET", "/v1/hud/bars", undefined, signal);
   }
 
   getInventory(signal?: AbortSignal): Promise<LiveApiSchemas["InventoryView"]> {

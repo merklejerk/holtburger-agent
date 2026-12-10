@@ -1,5 +1,6 @@
 import type { LiveApiSchemas, PauseReason, WorkerToSupervisorMsg } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
+import type { StateStore } from "./state.js";
 
 /** Thrown inside a task worker when the supervisor aborts/stops the task. */
 export class TaskAbortedError extends Error {
@@ -71,6 +72,8 @@ export interface TaskContext {
   readonly client: LiveApiClient;
   readonly signal: AbortSignal;
   readonly hud: TaskHudHandle;
+  /** Durable scoped JSON state store partitioned by global / world / character. */
+  readonly state: StateStore;
   /** True while the supervisor has paused this task. */
   isPaused(): boolean;
   /**

@@ -7,6 +7,7 @@ import type {
   WaitResponse,
 } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
 import type { InboxQueue } from "./inbox.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
 import type { TaskSupervisor } from "./supervisor.js";
@@ -102,26 +103,34 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
-  const compactEntities = worldEntities.map((e) => ({
-    guid: e.guid,
-    name: e.name,
-    category: e.category,
-    distance:
-      e.distanceToSelf !== null && e.distanceToSelf !== undefined
-        ? Number(e.distanceToSelf.toFixed(1))
-        : null,
-    isHostile: e.isHostile,
-    isDead: e.isDead,
-    isVendor: e.isVendor,
-    healthFraction: e.healthFraction ?? null,
-    ...(full
-      ? { facts: e.facts ?? null }
-      : {
-          isCorpse: e.facts?.isCorpse ?? false,
-          isOpen: e.facts?.isOpen ?? null,
-          isLocked: e.facts?.isLocked ?? null,
-        }),
-  }));
+  const compactEntities = worldEntities.map((e) => {
+    const weaknessIntel =
+      e.isHostile && !e.isDead && e.wcid !== undefined && e.wcid !== null
+        ? lookupWeaknessByWcid(e.wcid)
+        : null;
+    return {
+      guid: e.guid,
+      ...(e.wcid !== undefined && e.wcid !== null ? { wcid: e.wcid } : {}),
+      name: e.name,
+      category: e.category,
+      distance:
+        e.distanceToSelf !== null && e.distanceToSelf !== undefined
+          ? Number(e.distanceToSelf.toFixed(1))
+          : null,
+      isHostile: e.isHostile,
+      isDead: e.isDead,
+      isVendor: e.isVendor,
+      healthFraction: e.healthFraction ?? null,
+      ...(weaknessIntel ? { weakness: summarizeCreatureIntel(weaknessIntel) } : {}),
+      ...(full
+        ? { facts: e.facts ?? null }
+        : {
+            isCorpse: e.facts?.isCorpse ?? false,
+            isOpen: e.facts?.isOpen ?? null,
+            isLocked: e.facts?.isLocked ?? null,
+          }),
+    };
+  });
 
   const snapshot: Record<string, unknown> = {
     lifecycle: info.lifecycle,

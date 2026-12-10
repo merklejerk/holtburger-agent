@@ -9,7 +9,29 @@ import type {
   WaitResponse,
 } from "../protocol/types.js";
 import { LiveApiClient } from "../sdk/client.js";
+import {
+  createEmptyLoadout,
+  importLoadoutFromHudBars,
+  inspectItemForLoadout,
+  loadCharacterLoadout,
+  removeLoadoutItem,
+  saveCharacterLoadout,
+  upsertLoadoutItem,
+  whitelistEquippedLoadout,
+} from "../sdk/loadout.js";
+import {
+  createStateStore,
+  resolveStateIdentity,
+  type StateIdentity,
+  type StateScope,
+} from "../sdk/state.js";
 import { parseNumberArg } from "../sdk/task-runtime.js";
+import {
+  lookupWeaknessByCreatureType,
+  lookupWeaknessByWcid,
+  type ResolvedCreatureIntel,
+  resolveCreatureIntel,
+} from "../sdk/weaknesses.js";
 
 function getRootDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -78,6 +100,8 @@ const BOOLEAN_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
   snapshot: new Set(["full"]),
   say: new Set(["local", "fellowship"]),
   cmd: new Set(["settled"]),
+  weakness: new Set(["guid", "type"]),
+  loadout: new Set(["preferred"]),
 };
 
 /** Parse CLI positional arguments and `--flag` / `--flag=value` options cleanly. */
@@ -330,8 +354,249 @@ function printHelp(): void {
       "  hud clear-markers [namespace]                           Clear 3D HUD markers",
       "  cmd <json> [--settled | --wait settled] [--timeout <ms>] Send raw ApiCommand JSON via gated proxy",
       "",
+      "Intel, Loadout & Persistent State:",
+      "  weakness <wcid|guid|typeId> [--guid | --type]           Query creature weaknesses without loading raw JSON",
+      "  loadout <list|add|add-equipped|import-bars|remove|clear> Manage character equipment whitelist for combat swaps",
+      "  state <list|get|set|delete|path> [ns] [json] [--scope character|world|global] Read/write durable JSON state",
+      "",
     ].join("\n"),
   );
+}
+
+async function tryResolveLiveClientAndIdentity(
+  rootDir: string,
+): Promise<{ client: LiveApiClient; identity: StateIdentity } | null> {
+  const record = readDaemonRecord(rootDir);
+  if (!record) return null;
+  const health = await probeDaemon(record.ipcPort);
+  if (!health) return null;
+  const client = new LiveApiClient({
+    baseUrl: `http://127.0.0.1:${record.ipcPort}`,
+    caller: "cli",
+  });
+  const identity = await resolveStateIdentity(client).catch(() => ({}));
+  return { client, identity };
+}
+
+function formatIntelForCli(intel: ResolvedCreatureIntel): Record<string, unknown> {
+  const magicImmune = Array.from(intel.magic.immune);
+  const physImmune = Array.from(intel.phys.immune);
+  return {
+    source: intel.source,
+    wcid: intel.wcid,
+    creatureType: intel.creatureType,
+    creatureTypeName: intel.creatureTypeName,
+    magicTiers: intel.magic.tiers,
+    physTiers: intel.phys.tiers,
+    magicImmune,
+    ...(physImmune.join(",") !== magicImmune.join(",") ? { physImmune } : {}),
+    nether: intel.nether,
+    flags: intel.flags,
+  };
+}
+
+function parseStateScope(raw: string | boolean | undefined, fallback: StateScope): StateScope {
+  if (raw === undefined) return fallback;
+  if (raw === "global" || raw === "world" || raw === "character") {
+    return raw;
+  }
+  throw new Error(`Invalid --scope "${String(raw)}". Expected "character", "world", or "global".`);
+}
+
+function parseNumericId(raw: string | undefined, label: string): number {
+  if (!raw || !/^(?:0x[0-9a-f]+|\d+)$/i.test(raw.trim())) {
+    throw new Error(`Expected numeric ${label} (decimal or 0xHEX), got "${raw ?? ""}".`);
+  }
+  return Number(raw.trim()) >>> 0;
+}
+
+async function cmdWeakness(
+  rootDir: string,
+  positional: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const id = parseNumericId(positional[0], "WCID, GUID, or CreatureType ID");
+
+  if (flags.type === true) {
+    const intel = lookupWeaknessByCreatureType(id);
+    printJson({ found: intel !== null, intel: intel ? formatIntelForCli(intel) : null });
+    return;
+  }
+
+  if (flags.guid !== true) {
+    const exact = lookupWeaknessByWcid(id);
+    printJson({
+      found: exact !== null,
+      wcid: id,
+      intel: exact ? formatIntelForCli(exact) : null,
+    });
+    return;
+  }
+
+  const live = await tryResolveLiveClientAndIdentity(rootDir);
+  if (!live) {
+    throw new Error("`./bot weakness --guid` requires an attached daemon (`./bot attach`).");
+  }
+
+  const state = createStateStore({ identity: live.identity });
+  const detail = await live.client.getEntityDetail(id).catch(() => null);
+  if (!detail) {
+    printJson({ found: false, guid: id, intel: null });
+    return;
+  }
+  const intel = await resolveCreatureIntel(live.client, detail.summary, { state });
+  printJson({
+    found: intel !== null,
+    guid: detail.summary.guid,
+    name: detail.summary.name,
+    wcid: detail.summary.wcid ?? null,
+    intel: intel ? formatIntelForCli(intel) : null,
+  });
+}
+
+async function cmdState(
+  rootDir: string,
+  positional: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const action = positional[0];
+  const live = await tryResolveLiveClientAndIdentity(rootDir);
+  const identity: StateIdentity = {
+    worldName: typeof flags.world === "string" ? flags.world : (live?.identity.worldName ?? null),
+    characterName:
+      typeof flags.character === "string"
+        ? flags.character
+        : (live?.identity.characterName ?? null),
+    characterGuid: live?.identity.characterGuid ?? null,
+  };
+  const defaultScope: StateScope =
+    identity.characterName || identity.characterGuid ? "character" : "global";
+  const scope = parseStateScope(flags.scope, defaultScope);
+  const store = createStateStore({ identity });
+
+  switch (action) {
+    case "list":
+      printJson({ scope, rootDir: store.rootDir, namespaces: store.list(scope) });
+      return;
+
+    case "path": {
+      const ns = positional[1];
+      printJson({
+        scope,
+        rootDir: store.rootDir,
+        path: ns ? store.resolvePath(scope, ns) : store.rootDir,
+      });
+      return;
+    }
+
+    case "get": {
+      const ns = positional[1];
+      if (!ns)
+        throw new Error("Usage: ./bot state get <namespace> [--scope character|world|global]");
+      const value = store.get(scope, ns);
+      printJson({ scope, namespace: ns, exists: value !== null, value });
+      return;
+    }
+
+    case "set": {
+      const ns = positional[1];
+      const rawJson = positional.slice(2).join(" ").trim();
+      if (!ns || !rawJson) {
+        throw new Error(
+          "Usage: ./bot state set <namespace> '<json>' [--scope character|world|global]",
+        );
+      }
+      const parsed: unknown = JSON.parse(rawJson);
+      store.set(scope, ns, parsed);
+      printJson({ ok: true, scope, namespace: ns, path: store.resolvePath(scope, ns) });
+      return;
+    }
+
+    case "delete": {
+      const ns = positional[1];
+      if (!ns) {
+        throw new Error("Usage: ./bot state delete <namespace> [--scope character|world|global]");
+      }
+      printJson({ ok: true, scope, namespace: ns, deleted: store.delete(scope, ns) });
+      return;
+    }
+
+    default:
+      throw new Error(
+        "Usage: ./bot state <list|get|set|delete|path> [namespace] [json] [--scope character|world|global]",
+      );
+  }
+}
+
+async function cmdLoadout(
+  rootDir: string,
+  positional: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const action = positional[0] ?? "list";
+  const { baseUrl } = await requireLiveDaemon(rootDir);
+  const client = new LiveApiClient({ baseUrl, caller: "cli" });
+  const identity = await resolveStateIdentity(client);
+  const state = createStateStore({ identity });
+  const preferred = flags.preferred === true;
+
+  switch (action) {
+    case "list": {
+      const loadout = loadCharacterLoadout(state);
+      printJson({
+        identity,
+        path: state.resolvePath("character", "loadout"),
+        loadout,
+      });
+      return;
+    }
+
+    case "add": {
+      const guid = parseNumericId(positional[1], "item GUID");
+      const inspected = await inspectItemForLoadout(client, guid, { preferred });
+      if (!inspected) {
+        throw new Error(`Item ${guid} could not be classified as a weapon, ammo stack, or shield.`);
+      }
+      const next = upsertLoadoutItem(loadCharacterLoadout(state), inspected);
+      saveCharacterLoadout(state, next);
+      printJson({ ok: true, added: inspected, loadout: next });
+      return;
+    }
+
+    case "add-equipped": {
+      const result = await whitelistEquippedLoadout(client, state, { preferred });
+      printJson({ ok: true, ...result });
+      return;
+    }
+
+    case "import-bars": {
+      const result = await importLoadoutFromHudBars(client, state);
+      printJson({ ok: true, importedCount: result.imported.length, ...result });
+      return;
+    }
+
+    case "remove": {
+      const id = parseNumericId(positional[1], "weapon/shield GUID or ammo WCID");
+      const { loadout, removed } = removeLoadoutItem(loadCharacterLoadout(state), id);
+      if (removed) {
+        saveCharacterLoadout(state, loadout);
+      }
+      printJson({ ok: true, removed, loadout });
+      return;
+    }
+
+    case "clear": {
+      const empty = createEmptyLoadout();
+      saveCharacterLoadout(state, empty);
+      printJson({ ok: true, loadout: empty });
+      return;
+    }
+
+    default:
+      throw new Error(
+        "Usage: ./bot loadout <list|add <guid>|add-equipped|import-bars|remove <guid|wcid>|clear> [--preferred]",
+      );
+  }
 }
 
 async function callDaemonAndPrint(
@@ -520,6 +785,18 @@ async function main(): Promise<void> {
       printJson(res);
       return;
     }
+
+    case "weakness":
+      await cmdWeakness(rootDir, positional, flags);
+      return;
+
+    case "state":
+      await cmdState(rootDir, positional, flags);
+      return;
+
+    case "loadout":
+      await cmdLoadout(rootDir, positional, flags);
+      return;
 
     default:
       throw new Error(`Unknown command "${subcommand}". Run \`./bot --help\` for usage.`);

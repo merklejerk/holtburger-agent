@@ -963,6 +963,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/hud/bars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get configured action bars and spell bar (h3d only)
+         * @description Returns a read-only snapshot of the active character's configured h3d action bars (item shortcuts, named equipment loadouts, chat macros) and spell bar tabs.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["HudBarsView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/world/cells": {
         parameters: {
             query?: never;
@@ -1521,7 +1560,7 @@ export interface components {
         } | {
             /** @constant */
             kind: "set-rest-posture";
-            posture: components["schemas"]["RestPostureSpec"];
+            posture: components["schemas"]["RestPosture"];
         } | {
             /** @constant */
             kind: "cancel-rest-posture";
@@ -2249,6 +2288,12 @@ export interface components {
             kind: "waypoint";
         } | {
             /** @constant */
+            kind: "hud-status";
+        } | {
+            /** @constant */
+            kind: "hud-bars";
+        } | {
+            /** @constant */
             kind: "world-cells";
             /** @default null */
             landblock: components["schemas"]["Guid"] | null;
@@ -2417,8 +2462,8 @@ export interface components {
             /** @description Target indoor EnvCell GUID in the same landblock, or `null` when `isOutdoor` is `true`. */
             otherCellId?: components["schemas"]["Guid"] | null;
             /**
-             * @description Derived traversal classification (`"walk"`, `"drop"`, or `"none"`) combining aperture
-             *      dimensions with floor-continuity probing in the resident collision scene.
+             * @description Derived traversal classification (`"walk"`, `"drop"`, `"ledge"`, or `"none"`) combining
+             *      aperture dimensions with floor-continuity probing in the resident collision scene.
              */
             traversal: components["schemas"]["PortalTraversalKind"];
             /** @description Ordered doorway polygon corners in landblock-local coordinates. */
@@ -2802,7 +2847,10 @@ export interface components {
         } & components["schemas"]["CombatModeOutcome"]) | ({
             /** @constant */
             kind: "inventory";
-        } & components["schemas"]["InventoryOutcome"]);
+        } & components["schemas"]["InventoryOutcome"]) | ({
+            /** @constant */
+            kind: "equipment-set";
+        } & components["schemas"]["EquipmentSetOutcome"]);
         /** @description Request envelope for `POST /v1/command`. */
         CommandRequest: {
             command: components["schemas"]["ApiCommand"];
@@ -3109,12 +3157,12 @@ export interface components {
              *      locked (`isLocked == true`) and appraised; omitted otherwise.
              */
             lockDifficulty?: number | null;
-            lockTool?: components["schemas"]["LockToolView"] | null;
+            lockTool?: components["schemas"]["LockToolFacts"] | null;
             ownedByPlayer: boolean;
             /** Format: uint32 */
             packCapacity?: number | null;
             summonOwner?: components["schemas"]["Guid"] | null;
-            useCapability: components["schemas"]["ItemUseCapabilityView"];
+            useCapability: components["schemas"]["ItemUseCapability"];
             worldContainerContent: boolean;
         };
         /** @description Filter parameters for `GET /v1/entities` and `ApiQuery::Entities`. */
@@ -3259,6 +3307,22 @@ export interface components {
             /** @description Item GUID to equip, or `null` to unequip/leave the slot empty. */
             item?: components["schemas"]["Guid"] | null;
         };
+        /** @description Settlement outcome of `apply-equipment-set`. */
+        EquipmentSetOutcome: {
+            error?: string | null;
+            /**
+             * Format: uint
+             * @description Number of requested bindings satisfied in live equipment state when settled.
+             */
+            satisfied: number;
+            /** @description `"applied"`, `"already-equipped"`, or `"rejected"`. */
+            settledBy: string;
+            /**
+             * Format: uint
+             * @description Total number of requested bindings.
+             */
+            total: number;
+        };
         EquipmentView: {
             items: components["schemas"]["EquippedItemView"][];
         };
@@ -3379,6 +3443,8 @@ export interface components {
             effective: number;
             modifiers: components["schemas"]["ModifierContributionView"][];
         };
+        /** @description Primary category of obstruction found ahead of a grounded actor along a heading. */
+        ForwardObstructionKind: "steep-slope" | "closed-door" | "entity" | "water" | "static-obstacle" | "edge-drop" | "unknown";
         /** @description One character entry on the friends list (`SocialView.friends`). */
         FriendView: {
             guid: components["schemas"]["Guid"];
@@ -3411,11 +3477,85 @@ export interface components {
         };
         /** Format: uint32 */
         Guid: number;
+        /** @description One configured h3d action bar containing its occupied cells in slot order. */
+        HudActionBar: {
+            cells: components["schemas"]["HudActionBarCell"][];
+            /**
+             * Format: uint32
+             * @description Stable 1-based bar identity from h3d.
+             */
+            id: number;
+            /**
+             * Format: uint8
+             * @description Zero-based display order index (`0` = primary bar 1).
+             */
+            index: number;
+        };
+        /** @description One occupied cell inside an h3d action bar. */
+        HudActionBarCell: {
+            content: components["schemas"]["HudActionBarCellContent"];
+            /**
+             * Format: uint8
+             * @description Zero-based slot index within the bar (`0..=9`; `0` is key `1`, `9` is key `0`).
+             */
+            slot: number;
+        };
+        /** @description Discriminated content of one occupied h3d action-bar cell. */
+        HudActionBarCellContent: {
+            itemGuid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "item";
+            mode: components["schemas"]["HudItemActionMode"];
+            /** @description Resolved live entity name when currently present in `WorldState`. */
+            name?: string | null;
+        } | {
+            bindings: components["schemas"]["HudLoadoutBinding"][];
+            /** @constant */
+            kind: "loadout";
+            name: string;
+        } | {
+            /** @constant */
+            kind: "chat-macro";
+            lines: string[];
+            name: string;
+        };
         /**
          * @description Semantic non-diegetic UI attention chime identifier for `hud-play-cue`.
          * @enum {string}
          */
         HudAudioCue: "info" | "success" | "warn" | "error" | "alert";
+        /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
+        HudBarsView: {
+            actionBars: components["schemas"]["HudActionBar"][];
+            spellBar: components["schemas"]["HudSpellBar"];
+        };
+        /** @description Activation mode of an inventory-backed action-bar item shortcut. */
+        HudItemActionMode: "equipment" | "direct" | "targeted";
+        /**
+         * @description One slot row inside a saved action-bar equipment loadout.
+         *
+         *      Uses the same `item` and `equipMask` field names as `EquipmentBindingSpec` so callers can pass
+         *      `bindings` directly to `apply-equipment-set`.
+         */
+        HudLoadoutBinding: {
+            /**
+             * Format: uint32
+             * @description Raw AC `EquipMask` bitflags for this equipment row.
+             */
+            equipMask: number;
+            /** @description Exact item GUID to equip in this slot, or `null` to explicitly clear/unequip the slot. */
+            item?: components["schemas"]["Guid"] | null;
+            /**
+             * @description Captured item label when `item` is present, or `null` for an unequip row.
+             * @default null
+             */
+            name: string | null;
+            /**
+             * @description Decoded kebab-case `EquipMask` slot names (e.g. `["melee-weapon"]`, `["chest-armor"]`).
+             * @default []
+             */
+            slots: string[];
+        };
         /** @description World-space 3D overlay primitive rendered via existing h3d WebGL2 overlay passes. */
         HudMarkerGeometry: {
             position: components["schemas"]["WorldPosition"];
@@ -3479,6 +3619,37 @@ export interface components {
              */
             ttlMs: number;
         };
+        /** @description Read-only snapshot of h3d's configured spell bar. */
+        HudSpellBar: {
+            /**
+             * Format: uint8
+             * @description Active zero-based spell-bar tab index (`0..=9`).
+             */
+            selectedTab: number;
+            /** @description Tabs containing at least one bound spell, in ascending tab order. */
+            tabs: components["schemas"]["HudSpellBarTab"][];
+        };
+        /** @description One occupied spell slot inside an h3d spell-bar tab. */
+        HudSpellBarSlot: {
+            /** @description Resolved spell name from the spell catalog when loaded. */
+            name?: string | null;
+            /**
+             * Format: uint16
+             * @description Zero-based slot index within the tab (`0..=9` are keyboard-bound; `>= 10` overflow).
+             */
+            slot: number;
+            /** Format: uint32 */
+            spellId: number;
+        };
+        /** @description One spell-bar tab containing its occupied spell slots in slot order. */
+        HudSpellBarTab: {
+            slots: components["schemas"]["HudSpellBarSlot"][];
+            /**
+             * Format: uint8
+             * @description Zero-based tab index (`0..=9`).
+             */
+            tab: number;
+        };
         /** @description Persistent text-only status panel displayed in h3d's HUD (`hud-set-status`, `GET /v1/hud/status`). */
         HudStatusPanel: {
             /** @description Optional single-line heading shown in the status panel header. */
@@ -3540,7 +3711,7 @@ export interface components {
             /** @description Normalized outdoor `WorldPosition` (`coords.z` is `0.0` when created from map coordinates). */
             position: components["schemas"]["WorldPosition"];
         };
-        /** @description Structured diagnostic reason when `IndoorPathPreview.reachable` is `false`. */
+        /** @description Structured diagnostic reason returned when [`IndoorPathResult::reachable`] is `false`. */
         IndoorPathFailureReason: "start-off-mesh" | "goal-off-mesh" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
         /** @description Result of `ApiPreviewRequest::IndoorPath`. */
         IndoorPathPreview: {
@@ -3611,7 +3782,7 @@ export interface components {
             name: string;
             /** Format: uint32 */
             stackCount?: number | null;
-            useCapability: components["schemas"]["ItemUseCapabilityView"];
+            useCapability: components["schemas"]["ItemUseCapability"];
             /** Format: uint32 */
             wcid?: number | null;
         };
@@ -3693,12 +3864,12 @@ export interface components {
             /** @description Carried containers plus the currently open world container (`openWorldContainer`), if any. */
             containers: components["schemas"]["ContainerView"][];
             openWorldContainer?: components["schemas"]["Guid"] | null;
-            projectileSupply: components["schemas"]["ProjectileSupplyView"];
+            projectileSupply: components["schemas"]["ProjectileSupply"];
             /** Format: uint32 */
             pyreals?: number | null;
         };
-        /** @description Public interaction capability derived from an entity's `ItemUseable` flags. */
-        ItemUseCapabilityView: "unavailable" | "unsupported" | "direct" | "salvage-tool" | "targeted";
+        /** @description Authored use shape, independent of the current target and character busy state. */
+        ItemUseCapability: "unavailable" | "unsupported" | "direct" | "salvage-tool" | "targeted";
         /**
          * @description Terminal `UseDone` status for a guarded `use-item` command.
          *
@@ -3873,10 +4044,8 @@ export interface components {
             /** @description Outward surface normal of the obstructing geometry or slope, when available. */
             normal?: components["schemas"]["Vector3"] | null;
             /** @description Primary obstruction category along the player's attempted heading. */
-            reason: components["schemas"]["LocalNavigationStuckReason"];
+            reason: components["schemas"]["ForwardObstructionKind"];
         };
-        /** @description Coarse obstruction category diagnosed when local steering finishes with `Stuck`. */
-        LocalNavigationStuckReason: "steep-slope" | "closed-door" | "entity" | "water" | "static-obstacle" | "edge-drop" | "unknown";
         /** @description High-level local steering goal executed through `MovementSystem`. */
         LocalSteeringGoal: {
             /**
@@ -3977,8 +4146,8 @@ export interface components {
              */
             waypointIndex?: number | null;
         };
-        /** @description Lock-tool classification on keys and lockpicks. */
-        LockToolView: {
+        /** @description Public tool classification and authored template knowledge for targeted lock interactions. */
+        LockToolFacts: {
             /** @constant */
             kind: "key";
         } | {
@@ -4177,8 +4346,9 @@ export interface components {
         };
         /** @description How a grounded actor can traverse an indoor cell portal. */
         PortalTraversalKind: "walk" | "drop" | "ledge" | "none";
-        /** @description Equipped projectile/ammunition supply state (`InventoryView.projectileSupply`). */
-        ProjectileSupplyView: {
+        /** @description Reusable missile supply, independent of combat controls and HUD formatting. */
+        ProjectileSupply: {
+            /** @description Core may appraise this source to establish its consumption policy. */
             appraisal?: components["schemas"]["Guid"] | null;
             /** @constant */
             kind: "pending";
@@ -4186,7 +4356,10 @@ export interface components {
             /** @constant */
             kind: "not-applicable";
         } | {
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Quantity of the equipped ammunition or thrown weapon, excluding reserves.
+             */
             count: number;
             /** @constant */
             kind: "finite";
@@ -4309,8 +4482,11 @@ export interface components {
             groups: components["schemas"]["EnchantmentLayerGroup"][];
             instances: components["schemas"]["ResolvedEnchantment"][];
         };
-        /** @enum {string} */
-        RestPostureSpec: "standing" | "crouching" | "sitting" | "lying";
+        /**
+         * @description Gameplay resting postures, distinct from similarly named social animations.
+         * @enum {string}
+         */
+        RestPosture: "standing" | "crouching" | "sitting" | "lying";
         /** @description Result of `ApiPreviewRequest::Salvage`. */
         SalvagePreview: {
             bags: components["schemas"]["SalvagePreviewBagView"][];
@@ -4530,8 +4706,8 @@ export interface components {
             /** @description Whether current mana is at least the spell's `baseMana` (`null` if spell metadata is absent). */
             sufficientMana?: boolean | null;
         };
-        /** @description Ordinary-cast targeting route for a spellbook spell. */
-        SpellCastingRouteView: "self-target" | "untargeted" | "selected-target";
+        /** @description Recipient source for an ordinary spellbook cast, independent of UI selection. */
+        SpellCastingRoute: "self-target" | "untargeted" | "selected-target";
         /**
          * @description Retail spell component categories used for the component buyer's category filter.
          * @enum {string}
@@ -4570,7 +4746,7 @@ export interface components {
             /** Format: uint32 */
             bitfield: number;
             /** @description Decoded targeting route (`self-target`, `untargeted`, or `selected-target`). */
-            castingRoute: components["schemas"]["SpellCastingRouteView"];
+            castingRoute: components["schemas"]["SpellCastingRoute"];
             /** Format: uint32 */
             category: number;
             /** @description Authored formula component IDs, independent of the current character. */
@@ -5070,10 +5246,10 @@ export interface components {
          * @description Optional waiting behavior for `POST /v1/command` and WS `command` frames.
          *
          *      Commands with async runtime/server settlement under `until = "settled"` are `select-character`,
-         *      `logout`, `recall`, `set-combat-mode`, `inventory`, `auto-merge-container`, `use-entity`,
-         *      `use-item`, `request-appraisal`, `steer` (`move-to`/`follow-path`/`approach`/`face-heading`/`face-entity`),
-         *      `jump-to`, `cast-spell`, and `vendor-trade`; other commands return `settled: false` immediately
-         *      upon admission (`outcome: null`).
+         *      `logout`, `recall`, `set-combat-mode`, `inventory`, `apply-equipment-set`, `auto-merge-container`,
+         *      `use-entity`, `use-item`, `request-appraisal`, `steer` (`move-to`/`follow-path`/`approach`/
+         *      `face-heading`/`face-entity`), `jump-to`, `cast-spell`, and `vendor-trade`; other commands
+         *      return `settled: false` immediately upon admission (`outcome: null`).
          */
         WaitPolicy: {
             /**

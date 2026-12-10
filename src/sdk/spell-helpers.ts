@@ -122,7 +122,7 @@ export function filterSpellsNeedingRefresh(
 }
 
 /** Canonicalize a skill/school name so `"LifeMagic"` and `"Life Magic"` match identically. */
-function normalizeSchoolKey(name: string): string {
+export function normalizeSchoolKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z]/g, "");
 }
 

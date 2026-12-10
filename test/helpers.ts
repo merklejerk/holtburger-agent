@@ -1,5 +1,11 @@
 import { vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import {
+  assertValidNamespace,
+  type StateIdentity,
+  type StateScope,
+  type StateStore,
+} from "../src/sdk/state.js";
 import type { TaskContext } from "../src/sdk/task-runtime.js";
 
 export const IDENTITY_ROT = { w: 1, x: 0, y: 0, z: 0 } as const;
@@ -84,9 +90,65 @@ export function makeSelfView(
   } as unknown as LiveApiSchemas["SelfView"];
 }
 
+export function createMemoryStateStore(identity: StateIdentity = {}): StateStore {
+  const resolvedIdentity: StateIdentity = {
+    worldName: identity.worldName === undefined ? "TestWorld" : identity.worldName,
+    characterName: identity.characterName === undefined ? "TestChar" : identity.characterName,
+    characterGuid: identity.characterGuid === undefined ? 0x50000001 : identity.characterGuid,
+  };
+  const buckets = new Map<StateScope, Map<string, unknown>>([
+    ["global", new Map()],
+    ["world", new Map()],
+    ["character", new Map()],
+  ]);
+  const getBucket = (scope: StateScope): Map<string, unknown> => {
+    const bucket = buckets.get(scope);
+    if (!bucket) throw new Error(`Unknown scope ${scope}`);
+    return bucket;
+  };
+  const hasScope = (scope: StateScope): boolean => {
+    if (scope === "global") return true;
+    const hasWorld = Boolean(resolvedIdentity.worldName?.trim());
+    if (scope === "world") return hasWorld;
+    return (
+      hasWorld &&
+      (Boolean(resolvedIdentity.characterName?.trim()) ||
+        (resolvedIdentity.characterGuid !== undefined && resolvedIdentity.characterGuid !== null))
+    );
+  };
+  return {
+    rootDir: "/memory",
+    identity: resolvedIdentity,
+    hasScope,
+    resolvePath: (scope, ns) => `/memory/${scope}/${assertValidNamespace(ns)}.json`,
+    get: <T = unknown>(scope: StateScope, ns: string): T | null => {
+      const key = assertValidNamespace(ns);
+      const bucket = getBucket(scope);
+      return bucket.has(key) ? (structuredClone(bucket.get(key)) as T) : null;
+    },
+    set: <T>(scope: StateScope, ns: string, value: T): void => {
+      const key = assertValidNamespace(ns);
+      getBucket(scope).set(key, structuredClone(value));
+    },
+    update: <T>(scope: StateScope, ns: string, updater: (current: T | null) => T): T => {
+      const key = assertValidNamespace(ns);
+      const bucket = getBucket(scope);
+      const cur = bucket.has(key) ? (structuredClone(bucket.get(key)) as T) : null;
+      const next = updater(cur);
+      bucket.set(key, structuredClone(next));
+      return next;
+    },
+    delete: (scope: StateScope, ns: string): boolean => {
+      return getBucket(scope).delete(assertValidNamespace(ns));
+    },
+    list: (scope: StateScope): string[] => Array.from(getBucket(scope).keys()).sort(),
+  };
+}
+
 export function makeTaskContext(options?: {
   signal?: AbortSignal;
   client?: Record<string, unknown>;
+  state?: StateStore;
   escalate?: ReturnType<typeof vi.fn>;
   setProgress?: ReturnType<typeof vi.fn>;
 }): TaskContext & {
@@ -95,9 +157,11 @@ export function makeTaskContext(options?: {
 } {
   const escalate = options?.escalate ?? vi.fn();
   const setProgress = options?.setProgress ?? vi.fn();
+  const state = options?.state ?? createMemoryStateStore();
   return {
     name: "test",
     signal: options?.signal ?? new AbortController().signal,
+    state,
     escalate,
     hud: {
       setProgress,

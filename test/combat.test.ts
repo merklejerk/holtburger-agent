@@ -6,9 +6,12 @@ import {
   collectIndoorSafeCandidates,
   engageCombat,
   findLoSCoverDestination,
+  inferCombatStyle,
   resolveCombatTactic,
+  selectOffensiveSpell,
 } from "../src/sdk/combat.js";
 import { distance2d } from "../src/sdk/spatial.js";
+import type { ResolvedCreatureIntel } from "../src/sdk/weaknesses.js";
 import {
   makeEntity,
   makeSelfView,
@@ -176,5 +179,201 @@ describe("dynamic combat positioning", () => {
     const result = await engageCombat(ctx, { singleOnly: true, tactic: "stand", maxRange: 30 });
     expect(result.kills).toBe(0);
     expect(result.reason).toBe("cleared");
+  });
+
+  it("picks the highest-power spell within a tied top weakness tier and avoids immune elements", () => {
+    const spells = [
+      makeSpellDef({
+        id: 1,
+        name: "Incantation of Flame Bolt",
+        school: "War Magic",
+        power: 400,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+      makeSpellDef({
+        id: 2,
+        name: "Frost Bolt VI",
+        school: "War Magic",
+        power: 250,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+      makeSpellDef({
+        id: 3,
+        name: "Incantation of Shock Wave",
+        school: "War Magic",
+        power: 350,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+      makeSpellDef({
+        id: 4,
+        name: "Incantation of Nether Bolt",
+        school: "Void Magic",
+        power: 360,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+    ];
+
+    const fireImmuneIntel: ResolvedCreatureIntel = {
+      source: "wcid",
+      wcid: 100,
+      creatureType: 13,
+      creatureTypeName: "Elemental",
+      magic: { tiers: [["cold", "bludgeon"], ["pierce"]], immune: new Set(["fire"]) },
+      phys: { tiers: [["cold", "bludgeon"], ["pierce"]], immune: new Set(["fire"]) },
+      nether: "neutral",
+      nonProjectileMagicImmune: false,
+      bypassesMagicDefense: false,
+      flags: [],
+    };
+
+    // Cold and Bludgeon are tied in tier 0: Shock Wave (power 350) beats Frost Bolt VI (250), and Fire (400) is immune.
+    const skills = new Map([
+      ["warmagic", 450],
+      ["voidmagic", 400],
+    ]);
+    expect(selectOffensiveSpell(spells, skills, undefined, fireImmuneIntel)?.id).toBe(3);
+
+    // When target is Nether-weak, prioritize Nether Bolt.
+    const netherWeakIntel: ResolvedCreatureIntel = { ...fireImmuneIntel, nether: "weak" };
+    expect(selectOffensiveSpell(spells, skills, undefined, netherWeakIntel)?.id).toBe(4);
+
+    // When target is Nether-immune, never select Nether Bolt even if Void is primary skill.
+    const netherImmuneIntel: ResolvedCreatureIntel = { ...fireImmuneIntel, nether: "immune" };
+    const voidPrimarySkills = new Map([
+      ["warmagic", 400],
+      ["voidmagic", 500],
+    ]);
+    expect(selectOffensiveSpell(spells, voidPrimarySkills, undefined, netherImmuneIntel)?.id).toBe(
+      3,
+    );
+  });
+
+  it("skips Elemental Vulnerability when target has nonProjectileMagicImmune flag", async () => {
+    const castIds: number[] = [];
+    let scanCount = 0;
+    // WCID 7418 carries the nonProjectileMagicImmune flag in assets/creature-weaknesses.json.
+    const flaggedTarget = makeEntity({
+      guid: 900,
+      wcid: 7418,
+      name: "Non-Projectile Immune Mob",
+      distanceToSelf: 10,
+      position: makeWorldPos(0x80800025, 10, 0, 0),
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ combatMode: "magic", position: makeWorldPos(0x80800025, 0, 0, 0) }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 301,
+            name: "Incantation of Frost Bolt",
+            school: "War Magic",
+            power: 350,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+          }),
+          makeSpellDef({
+            id: 302,
+            name: "Cold Vulnerability Other VII",
+            school: "Life Magic",
+            power: 300,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+          }),
+        ]),
+        getSelfSheet: vi.fn(async () => null),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+        getEntities: vi.fn(async () => (++scanCount === 1 ? [flaggedTarget] : [])),
+        getEntityDetail: vi.fn(async () => ({
+          summary: { ...flaggedTarget, isDead: true },
+          spellBook: [],
+        })),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: 10, point: null, normal: null }],
+        })),
+        command: vi.fn(async (cmd: { kind: string; spellId?: number }) => {
+          if (cmd.kind === "cast-spell" && cmd.spellId !== undefined) {
+            castIds.push(cmd.spellId);
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+
+    await engageCombat(ctx, { singleOnly: true, tactic: "stand", maxRange: 30 });
+    // First cast must be the offensive spell (301), NOT Vulnerability (302).
+    expect(castIds).toEqual([301]);
+  });
+
+  it("never picks Blade Vulnerability Other as an offensive spell and never casts into known immunity", () => {
+    const slashWeakIntel: ResolvedCreatureIntel = {
+      source: "wcid",
+      wcid: 101,
+      creatureType: 1,
+      creatureTypeName: "Olthoi",
+      magic: { tiers: [["slash"], ["cold"]], immune: new Set(["fire"]) },
+      phys: { tiers: [["slash"], ["cold"]], immune: new Set(["fire"]) },
+      nether: "neutral",
+      nonProjectileMagicImmune: false,
+      bypassesMagicDefense: false,
+      flags: [],
+    };
+    const spells = [
+      makeSpellDef({
+        id: 10,
+        name: "Blade Vulnerability Other VII",
+        school: "Life Magic",
+        power: 350,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+      makeSpellDef({
+        id: 11,
+        name: "Frost Bolt VI",
+        school: "War Magic",
+        power: 250,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+    ];
+    expect(selectOffensiveSpell(spells, undefined, undefined, slashWeakIntel)?.id).toBe(11);
+
+    // A mage who only knows Fire spells gets null (must not cast Fire into fire-immune target).
+    const fireOnly = [
+      makeSpellDef({
+        id: 12,
+        name: "Incantation of Flame Bolt",
+        school: "War Magic",
+        power: 400,
+        castingRoute: "selected-target",
+        isBeneficial: false,
+      }),
+    ];
+    expect(selectOffensiveSpell(fireOnly, undefined, undefined, slashWeakIntel)).toBeNull();
+  });
+
+  it("infers combat style from EquipmentView.slots before item-name heuristics", () => {
+    const peaceSelf = makeSelfView({ combatMode: "peace" });
+    // A melee Quarterstaff contains "staff" in its name, but occupies melee-weapon/two-handed slot.
+    expect(
+      inferCombatStyle(peaceSelf, {
+        items: [{ guid: 1, name: "Quarterstaff", equipMask: 0x100000, slots: ["melee-weapon"] }],
+      }),
+    ).toBe("melee");
+    expect(
+      inferCombatStyle(peaceSelf, {
+        items: [{ guid: 2, name: "Lightning Orb", equipMask: 0x1000000, slots: ["caster"] }],
+      }),
+    ).toBe("magic");
   });
 });

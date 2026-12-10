@@ -1,6 +1,12 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiError } from "./client.js";
 import {
+  type CombatStyle,
+  createLoadoutSwapSession,
+  ensureOptimalCombatLoadout,
+  type LoadoutSwapSession,
+} from "./loadout.js";
+import {
   IDENTITY_ROTATION,
   makePathGoal,
   offsetOutdoorPosition,
@@ -13,15 +19,31 @@ import {
   type SurvivalConfig,
 } from "./reflex.js";
 import { distance2d, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
-import { extractSkillLevels, pickBestSpell } from "./spell-helpers.js";
+import { extractSkillLevels, filterSpellsBySkill, pickBestSpell } from "./spell-helpers.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
+import {
+  type DamageElement,
+  type ResolvedCreatureIntel,
+  rankElementsByProfile,
+  resolveCreatureIntel,
+  spellDamageKind,
+  vulnPatternForElement,
+} from "./weaknesses.js";
 
-export type CombatStyle = "melee" | "missile" | "magic";
+export type { CombatStyle };
 
 /** Movement & positioning posture during combat (`auto` picks `kite`/`pull` for ranged/magic and `stand` for melee). */
 export type CombatTactic = "auto" | "kite" | "pull" | "stand";
 
-const ALL_OFFENSIVE_ELEMENTS = ["frost", "lightning", "flame", "shock", "force", "acid"] as const;
+const FALLBACK_ELEMENT_ORDER: readonly DamageElement[] = [
+  "pierce",
+  "cold",
+  "electric",
+  "fire",
+  "bludgeon",
+  "acid",
+  "slash",
+];
 const SAME_FLOOR_MAX_DZ = 3.5;
 const KITE_RETREAT_TRIGGER_M = 4.5;
 const KITE_INTERRUPT_COOLDOWN_MS = 2_200;
@@ -29,6 +51,8 @@ const MAGIC_STRAFE_REFRESH_MS = 260;
 const MAGIC_STRAFE_PULSE_MS = 450;
 const ORBIT_FLIP_INTERVAL_MS = 12_000;
 const COVER_HP_THRESHOLD = 0.6;
+const HOLLOW_COVER_HP_THRESHOLD = 0.75;
+const HOLLOW_HEAL_THRESHOLD = 0.85;
 const COMBAT_TICK_MS = 260;
 
 /**
@@ -197,6 +221,12 @@ export function inferCombatStyle(
     return self.combatMode;
   }
 
+  // Prefer decoded EquipMask slot names over item-name regexes (avoids e.g. melee Quarterstaff -> magic).
+  const slots = new Set(equipment.items.flatMap((i) => i.slots.map((s) => s.toLowerCase())));
+  if (slots.has("missile-weapon")) return "missile";
+  if (slots.has("caster") || slots.has("wand")) return "magic";
+  if (slots.has("melee-weapon") || slots.has("two-handed")) return "melee";
+
   const names = equipment.items.map((i) => (i.name ?? "").toLowerCase()).join(" ");
   if (/bow|crossbow|atlatl|dart|throwing/i.test(names)) {
     return "missile";
@@ -232,6 +262,8 @@ export interface EngageCombatOptions {
   survivalConfig?: SurvivalConfig;
   /** Optional prefix shown on HUD progress lines (e.g. `"Clearing blocker"`). */
   hudPrefix?: string;
+  /** Disable automatic swapping between user-whitelisted weapons/ammo for this fight. */
+  disableLoadoutSwap?: boolean;
 }
 
 export interface EngageCombatResult {
@@ -241,73 +273,62 @@ export interface EngageCombatResult {
   lastTargetGuid: number | null;
 }
 
-function spellElement(spellName: string): string | null {
-  const lower = spellName.toLowerCase();
-  if (/frost|cold/.test(lower)) return "frost";
-  if (/flame|fire/.test(lower)) return "flame";
-  if (/lightning/.test(lower)) return "lightning";
-  if (/shock|bludgeon/.test(lower)) return "shock";
-  if (/acid/.test(lower)) return "acid";
-  if (/force|pierc/.test(lower)) return "force";
-  if (/blade/.test(lower)) return "blade";
-  return null;
-}
-
-function preferredElementsForTarget(targetName?: string): string[] {
-  const lower = (targetName ?? "").toLowerCase();
-  if (/magma|fire|flame|lava|ember|pyre|efreet|inferno|hellfire/.test(lower)) {
-    return ["frost", "shock", "force", "lightning"];
-  }
-  if (/ice|frost|snow|glacial|frozen|cold/.test(lower)) {
-    return ["flame", "shock", "lightning", "force"];
-  }
-  if (
-    /undead|skeleton|lich|zombie|wight|reaper|revenant|wraith|mummy|spectre|aerfalle/.test(lower)
-  ) {
-    return ["flame", "shock", "force", "frost"];
-  }
-  if (/mist|nubilous|vapor|cloud|steam|water/.test(lower)) {
-    return ["frost", "acid", "lightning", "force"];
-  }
-  if (/golem|gargoyle|construct|statue|crystal/.test(lower)) {
-    return ["shock", "frost", "lightning", "force"];
-  }
-  if (/acid|slime|ooze|reedshark|olthoi/.test(lower)) {
-    return ["lightning", "flame", "frost", "force"];
-  }
-  return ["force", "frost", "lightning", "flame", "shock", "acid"];
-}
+const DIRECT_SPELL_FORM_RE = /\b(bolt|wave|streak)\b/i;
+const ANY_OFFENSIVE_FORM_RE =
+  /\b(arc|blast|bolt|wave|streak|nether|corrupting|destructive|blight|whirling|shock)\b/i;
 
 function selectVulnSpellForAttack(
   knownSpells: LiveApiSchemas["SpellDefinitionView"][],
   attackSpell: LiveApiSchemas["SpellDefinitionView"],
   skillLevels?: ReadonlyMap<string, number>,
 ): LiveApiSchemas["SpellDefinitionView"] | null {
-  const lower = attackSpell.name.toLowerCase();
-  let vulnElement: string | null = null;
-  if (/frost|cold/.test(lower)) vulnElement = "cold";
-  else if (/flame|fire/.test(lower)) vulnElement = "fire";
-  else if (/lightning/.test(lower)) vulnElement = "lightning";
-  else if (/shock|bludgeon/.test(lower)) vulnElement = "bludgeoning";
-  else if (/acid/.test(lower)) vulnElement = "acid";
-  else if (/blade/.test(lower)) vulnElement = "blade";
-  else if (/force|pierc/.test(lower)) vulnElement = "piercing";
-
-  if (!vulnElement) return null;
+  const kind = spellDamageKind(attackSpell);
+  // Void/Nether spells do not benefit from Elemental Vulnerability.
+  if (!kind || kind === "nether") return null;
   return pickBestSpell(
     knownSpells,
-    new RegExp(`${vulnElement}\\s+vulnerability\\s+other`, "i"),
+    vulnPatternForElement(kind),
     (s) => !s.isBeneficial && s.castingRoute === "selected-target",
     skillLevels,
   );
 }
 
-function selectOffensiveSpell(
+function pickHighestPowerSpellForKinds(
+  targetedAttacks: readonly LiveApiSchemas["SpellDefinitionView"][],
+  kinds: ReadonlySet<DamageElement | "nether">,
+): LiveApiSchemas["SpellDefinitionView"] | null {
+  let bestDirect: LiveApiSchemas["SpellDefinitionView"] | null = null;
+  let bestAny: LiveApiSchemas["SpellDefinitionView"] | null = null;
+
+  for (const spell of targetedAttacks) {
+    const kind = spellDamageKind(spell);
+    if (!kind || !kinds.has(kind)) continue;
+    if (DIRECT_SPELL_FORM_RE.test(spell.name)) {
+      if (!bestDirect || spell.power > bestDirect.power) {
+        bestDirect = spell;
+      }
+    }
+    if (ANY_OFFENSIVE_FORM_RE.test(spell.name) || kind === "nether") {
+      if (!bestAny || spell.power > bestAny.power) {
+        bestAny = spell;
+      }
+    }
+  }
+  return bestDirect ?? bestAny;
+}
+
+/**
+ * Select the best castable offensive spell for `intel`:
+ * - Walks `intel.magic.tiers` in order, picking the highest-power castable spell across each tied tier.
+ * - Excludes intrinsic `intel.magic.immune` elements and runtime-excluded elements.
+ * - Integrates Void (`nether`: `"weak" | "neutral" | "resist" | "immune"`).
+ */
+export function selectOffensiveSpell(
   knownSpells: LiveApiSchemas["SpellDefinitionView"][],
   skillLevels?: ReadonlyMap<string, number>,
   explicitName?: string,
-  targetName?: string,
-  excludeElements?: ReadonlySet<string>,
+  intel?: ResolvedCreatureIntel | null,
+  excludeKinds?: ReadonlySet<DamageElement | "nether">,
 ): LiveApiSchemas["SpellDefinitionView"] | null {
   const isTargetedAttack = (s: LiveApiSchemas["SpellDefinitionView"]) =>
     !s.isBeneficial && s.castingRoute === "selected-target";
@@ -323,41 +344,70 @@ function selectOffensiveSpell(
     if (exact) return exact;
   }
 
-  const ordered = [...preferredElementsForTarget(targetName), ...ALL_OFFENSIVE_ELEMENTS].filter(
-    (el, idx, arr) => arr.indexOf(el) === idx && !excludeElements?.has(el),
-  );
-  // Prefer accurate single-target Bolts/Waves/Streaks matching target weakness over Arcs.
-  for (const el of ordered) {
-    const direct = pickBestSpell(
-      knownSpells,
-      new RegExp(
-        `\\b${el}\\b.*\\b(bolt|wave|streak)\\b|\\b(bolt|wave|streak)\\b.*\\b${el}\\b`,
-        "i",
-      ),
-      isTargetedAttack,
-      skillLevels,
-    );
-    if (direct) return direct;
-  }
-  for (const el of ordered) {
-    const anyForm = pickBestSpell(
-      knownSpells,
-      new RegExp(`\\b${el}\\b.*\\b(arc|blast|bolt|wave|streak)\\b`, "i"),
-      isTargetedAttack,
-      skillLevels,
-    );
-    if (anyForm) return anyForm;
+  const castable = (
+    skillLevels ? filterSpellsBySkill(knownSpells, skillLevels) : knownSpells
+  ).filter(isTargetedAttack);
+  if (castable.length === 0) {
+    return null;
   }
 
-  const fallback = pickBestSpell(
-    knownSpells,
-    /(bolt|wave|streak|arc|blast|nether|curse)/i,
-    isTargetedAttack,
-    skillLevels,
-  );
-  if (fallback) return fallback;
+  const availableElements = new Set<DamageElement>();
+  let hasVoidSpells = false;
+  for (const spell of castable) {
+    const kind = spellDamageKind(spell);
+    if (kind === "nether") hasVoidSpells = true;
+    else if (kind) availableElements.add(kind);
+  }
 
-  return pickBestSpell(knownSpells, /.+/, isTargetedAttack, skillLevels);
+  const excludedElements = new Set<DamageElement>();
+  for (const k of excludeKinds ?? []) {
+    if (k !== "nether") excludedElements.add(k);
+  }
+
+  const netherUsable = hasVoidSpells && !excludeKinds?.has("nether") && intel?.nether !== "immune";
+  const voidSkill = skillLevels?.get("voidmagic") ?? 0;
+  const warSkill = skillLevels?.get("warmagic") ?? 0;
+  const prefersVoidPrimary = netherUsable && (availableElements.size === 0 || voidSkill > warSkill);
+
+  // 1. Prioritize Void when target is explicitly Nether-weak, or when Void is primary & neutral.
+  if (
+    netherUsable &&
+    (intel?.nether === "weak" || (prefersVoidPrimary && intel?.nether !== "resist"))
+  ) {
+    const voidSpell = pickHighestPowerSpellForKinds(castable, new Set(["nether"]));
+    if (voidSpell) return voidSpell;
+  }
+
+  // 2. Walk structured weakness tiers; elements in the same tier deal within ~10%, so pick highest power.
+  if (intel) {
+    const rankedTiers = rankElementsByProfile(intel.magic, availableElements, excludedElements);
+    for (const tier of rankedTiers) {
+      const picked = pickHighestPowerSpellForKinds(castable, new Set(tier));
+      if (picked) return picked;
+    }
+  }
+
+  // 3. Try Void if usable (including against elemental-immune targets or when no intel exists).
+  if (netherUsable) {
+    const voidSpell = pickHighestPowerSpellForKinds(castable, new Set(["nether"]));
+    if (voidSpell) return voidSpell;
+  }
+
+  // 4. Fallback order across any non-immune, non-excluded canonical element.
+  for (const el of FALLBACK_ELEMENT_ORDER) {
+    if (intel?.magic.immune.has(el) || excludedElements.has(el)) continue;
+    const picked = pickHighestPowerSpellForKinds(castable, new Set([el]));
+    if (picked) return picked;
+  }
+
+  // 5. Last resort: any non-immune, damage-bearing targeted attack spell (never Life/Void debuffs).
+  const nonImmune = castable.filter((s) => {
+    const kind = spellDamageKind(s);
+    if (!kind) return false;
+    if (kind === "nether") return intel?.nether !== "immune" && !excludeKinds?.has("nether");
+    return !intel?.magic.immune.has(kind) && !excludedElements.has(kind);
+  });
+  return pickBestSpell(nonImmune, ANY_OFFENSIVE_FORM_RE) ?? pickBestSpell(nonImmune, /.+/);
 }
 
 // ---------------------------------------------------------------------------
@@ -766,14 +816,14 @@ interface CombatSessionConfig {
   readonly style: CombatStyle;
   readonly knownSpells: LiveApiSchemas["SpellDefinitionView"][];
   readonly skillLevels: ReadonlyMap<string, number> | undefined;
-  readonly defaultSpell: LiveApiSchemas["SpellDefinitionView"] | null;
   readonly topology: LiveApiSchemas["WorldCellsView"] | null;
   readonly anchorPos: LiveApiSchemas["WorldPosition"] | null;
+  readonly disableLoadoutSwap: boolean;
 }
 
 interface DamageProbe {
   guid: number;
-  element: string;
+  kind: DamageElement | "nether";
   healthFraction: number;
   zeroDamageStreak: number;
 }
@@ -784,7 +834,10 @@ interface CombatSessionState {
   losMissStreaks: Map<number, number>;
   engagedGuids: Set<number>;
   vulnedGuids: Set<number>;
-  ineffectiveElementsByName: Map<string, Set<string>>;
+  ineffectiveKindsByTarget: Map<string, Set<DamageElement | "nether">>;
+  intelByGuid: Map<number, ResolvedCreatureIntel | null>;
+  creatureTypeCache: Map<number, number | null>;
+  loadoutSession: LoadoutSwapSession;
   lastDamageProbe: DamageProbe | null;
   currentTargetGuid: number | null;
   lastTargetGuid: number | null;
@@ -793,6 +846,61 @@ interface CombatSessionState {
   lastOrbitFlipAt: number;
   lastSteerAt: number;
   pullRetreating: boolean;
+}
+
+function targetIneffectiveKey(
+  target: Pick<LiveApiSchemas["EntitySummary"], "wcid" | "name">,
+): string {
+  return target.wcid !== undefined && target.wcid !== null
+    ? `wcid:${target.wcid >>> 0}`
+    : target.name;
+}
+
+async function getTargetIntel(
+  ctx: TaskContext,
+  target: LiveApiSchemas["EntitySummary"],
+  state: CombatSessionState,
+): Promise<ResolvedCreatureIntel | null> {
+  if (state.intelByGuid.has(target.guid)) {
+    return state.intelByGuid.get(target.guid) ?? null;
+  }
+  const intel = await resolveCreatureIntel(ctx.client, target, {
+    sessionCache: state.creatureTypeCache,
+    state: ctx.state,
+    signal: ctx.signal,
+  }).catch(() => null);
+  state.intelByGuid.set(target.guid, intel);
+  return intel;
+}
+
+function effectiveSurvivalConfig(
+  base: SurvivalConfig,
+  intel: ResolvedCreatureIntel | null,
+): SurvivalConfig {
+  if (!intel?.bypassesMagicDefense) {
+    return base;
+  }
+  return {
+    ...base,
+    healThreshold: Math.max(base.healThreshold, HOLLOW_HEAL_THRESHOLD),
+  };
+}
+
+function formatTargetTacticalBadges(
+  style: CombatStyle,
+  intel: ResolvedCreatureIntel | null,
+): string {
+  if (!intel) return "";
+  const badges: string[] = [];
+  const profile = style === "magic" ? intel.magic : intel.phys;
+  const topTier = profile.tiers[0];
+  if (topTier && topTier.length > 0) {
+    badges.push(`Weak: ${topTier.join("/")}`);
+  }
+  if (intel.bypassesMagicDefense) badges.push("Hollow");
+  if (intel.nonProjectileMagicImmune) badges.push("No-Debuff");
+  if (style === "magic" && intel.nether !== "neutral") badges.push(`Nether:${intel.nether}`);
+  return badges.length > 0 ? ` [${badges.join(" | ")}]` : "";
 }
 
 /**
@@ -816,7 +924,9 @@ async function checkTargetKilled(
 
   // If the target disappeared from the `maxRange` scan, distinguish death/despawn from kiting out of range.
   if (!prev) {
-    const detail = await ctx.client.getEntityDetail(prevGuid, true, ctx.signal).catch(() => null);
+    const detail = await ctx.client
+      .getEntityDetail(prevGuid, undefined, ctx.signal)
+      .catch(() => null);
     if (detail && !detail.summary.isDead) {
       state.currentTargetGuid = null;
       state.pullRetreating = false;
@@ -900,6 +1010,7 @@ async function stepCombatMovement(
   ctx: TaskContext,
   self: LiveApiSchemas["SelfView"],
   target: LiveApiSchemas["EntitySummary"],
+  targetIntel: ResolvedCreatureIntel | null,
   aliveHostiles: readonly LiveApiSchemas["EntitySummary"][],
   activeAttackers: readonly LiveApiSchemas["EntitySummary"][],
   tactic: "stand" | "kite" | "pull",
@@ -924,7 +1035,12 @@ async function stepCombatMovement(
     (min, h) => Math.min(min, h.distanceToSelf ?? 999),
     999,
   );
-  const needsCover = indoor && hpFrac < COVER_HP_THRESHOLD && activeAttackers.length >= 2;
+  const coverHpThreshold = targetIntel?.bypassesMagicDefense
+    ? HOLLOW_COVER_HP_THRESHOLD
+    : COVER_HP_THRESHOLD;
+  const coverMinAttackers = targetIntel?.bypassesMagicDefense ? 1 : 2;
+  const needsCover =
+    indoor && hpFrac < coverHpThreshold && activeAttackers.length >= coverMinAttackers;
   const isIdleStanding = !self.navigation;
   const canInterruptActiveSteer = now - state.lastSteerAt >= KITE_INTERRUPT_COOLDOWN_MS;
   const shouldPullRetreat = tactic === "pull" && state.pullRetreating && cfg.anchorPos !== null;
@@ -1048,18 +1164,19 @@ async function stepCombatMovement(
 /** Pick the offensive spell for `target`, rotating away from an element after 2 zero-damage casts. */
 function resolveMagicSpell(
   target: LiveApiSchemas["EntitySummary"],
+  targetIntel: ResolvedCreatureIntel | null,
   cfg: CombatSessionConfig,
   state: CombatSessionState,
 ): LiveApiSchemas["SpellDefinitionView"] | null {
-  const excluded = state.ineffectiveElementsByName.get(target.name);
-  let chosen =
-    selectOffensiveSpell(
-      cfg.knownSpells,
-      cfg.skillLevels,
-      cfg.explicitSpell,
-      target.name,
-      excluded,
-    ) ?? cfg.defaultSpell;
+  const targetKey = targetIneffectiveKey(target);
+  const excluded = state.ineffectiveKindsByTarget.get(targetKey);
+  let chosen = selectOffensiveSpell(
+    cfg.knownSpells,
+    cfg.skillLevels,
+    cfg.explicitSpell,
+    targetIntel,
+    excluded,
+  );
 
   if (
     !chosen ||
@@ -1070,28 +1187,27 @@ function resolveMagicSpell(
     return chosen;
   }
 
-  const curEl = spellElement(chosen.name);
+  const curKind = spellDamageKind(chosen);
   const probe = state.lastDamageProbe;
-  if (curEl && probe?.guid === target.guid && probe.element === curEl) {
+  if (curKind && probe?.guid === target.guid && probe.kind === curKind) {
     if (target.healthFraction >= probe.healthFraction - 0.005) {
       probe.zeroDamageStreak++;
       if (probe.zeroDamageStreak >= 2) {
-        let bad = state.ineffectiveElementsByName.get(target.name);
+        let bad = state.ineffectiveKindsByTarget.get(targetKey);
         if (!bad) {
-          bad = new Set<string>();
-          state.ineffectiveElementsByName.set(target.name, bad);
+          bad = new Set<DamageElement | "nether">();
+          state.ineffectiveKindsByTarget.set(targetKey, bad);
         }
-        bad.add(curEl);
+        bad.add(curKind);
         state.vulnedGuids.delete(target.guid);
         state.lastDamageProbe = null;
-        chosen =
-          selectOffensiveSpell(
-            cfg.knownSpells,
-            cfg.skillLevels,
-            cfg.explicitSpell,
-            target.name,
-            bad,
-          ) ?? cfg.defaultSpell;
+        chosen = selectOffensiveSpell(
+          cfg.knownSpells,
+          cfg.skillLevels,
+          cfg.explicitSpell,
+          targetIntel,
+          bad,
+        );
       }
     } else {
       probe.healthFraction = target.healthFraction;
@@ -1106,13 +1222,18 @@ async function stepMagicAttack(
   ctx: TaskContext,
   self: LiveApiSchemas["SelfView"],
   target: LiveApiSchemas["EntitySummary"],
+  targetIntel: ResolvedCreatureIntel | null,
   dist: number,
   tactic: "stand" | "kite" | "pull",
   cfg: CombatSessionConfig,
   state: CombatSessionState,
 ): Promise<void> {
-  const chosenSpell = resolveMagicSpell(target, cfg, state);
-  if (!chosenSpell) return;
+  const chosenSpell = resolveMagicSpell(target, targetIntel, cfg, state);
+  if (!chosenSpell) {
+    // Target is immune to every castable spell we know; rotate away briefly instead of casting into immunity.
+    state.obstructedCooldowns.set(target.guid, Date.now() + 2_500);
+    return;
+  }
 
   if (dist > 24) {
     await ctx.client.command(
@@ -1135,15 +1256,17 @@ async function stepMagicAttack(
     ctx.signal,
   );
 
-  // Open with matching Elemental Vulnerability once per target (Imperil only helps physical damage).
+  // Open with matching Elemental Vulnerability once per target unless target is immune to non-projectile magic.
   let castSpellToFire = chosenSpell;
   let isVulnCast = false;
   if (!state.vulnedGuids.has(target.guid)) {
     state.vulnedGuids.add(target.guid);
-    const vulnSpell = selectVulnSpellForAttack(cfg.knownSpells, chosenSpell, cfg.skillLevels);
-    if (vulnSpell && self.mana >= vulnSpell.baseMana) {
-      castSpellToFire = vulnSpell;
-      isVulnCast = true;
+    if (!targetIntel?.nonProjectileMagicImmune) {
+      const vulnSpell = selectVulnSpellForAttack(cfg.knownSpells, chosenSpell, cfg.skillLevels);
+      if (vulnSpell && self.mana >= vulnSpell.baseMana) {
+        castSpellToFire = vulnSpell;
+        isVulnCast = true;
+      }
     }
   }
 
@@ -1178,12 +1301,12 @@ async function stepMagicAttack(
     target.healthFraction !== null &&
     target.healthFraction !== undefined
   ) {
-    const curEl = spellElement(chosenSpell.name);
+    const curKind = spellDamageKind(chosenSpell);
     const probe = state.lastDamageProbe;
-    if (curEl && (!probe || probe.guid !== target.guid || probe.element !== curEl)) {
+    if (curKind && (!probe || probe.guid !== target.guid || probe.kind !== curKind)) {
       state.lastDamageProbe = {
         guid: target.guid,
-        element: curEl,
+        kind: curKind,
         healthFraction: target.healthFraction,
         zeroDamageStreak: 0,
       };
@@ -1249,12 +1372,12 @@ export async function engageCombat(
 
   const skillLevels = sheet ? extractSkillLevels(sheet) : undefined;
   const style = inferCombatStyle(initialSelf, equipment, options.explicitMode);
-  const defaultSpell =
+  const hasOffensiveSpell =
     style === "magic"
-      ? selectOffensiveSpell(knownSpells, skillLevels, options.explicitSpell)
-      : null;
+      ? selectOffensiveSpell(knownSpells, skillLevels, options.explicitSpell) !== null
+      : true;
 
-  if (style === "magic" && !defaultSpell) {
+  if (style === "magic" && !hasOffensiveSpell) {
     return { kills: 0, style, reason: "no-spell", lastTargetGuid: null };
   }
 
@@ -1284,9 +1407,9 @@ export async function engageCombat(
     style,
     knownSpells,
     skillLevels,
-    defaultSpell,
     topology,
     anchorPos: initialSelf.position ?? null,
+    disableLoadoutSwap: options.disableLoadoutSwap === true,
   };
 
   const state: CombatSessionState = {
@@ -1297,7 +1420,10 @@ export async function engageCombat(
     losMissStreaks: new Map(),
     engagedGuids: new Set(),
     vulnedGuids: new Set(),
-    ineffectiveElementsByName: new Map(),
+    ineffectiveKindsByTarget: new Map(),
+    intelByGuid: new Map(),
+    creatureTypeCache: new Map(),
+    loadoutSession: createLoadoutSwapSession(ctx.state),
     lastDamageProbe: null,
     currentTargetGuid: cfg.explicitGuid,
     lastTargetGuid: cfg.explicitGuid,
@@ -1364,6 +1490,7 @@ export async function engageCombat(
       state.lastTargetGuid = target.guid;
       state.engagedGuids.add(target.guid);
       const dist = target.distanceToSelf ?? 0;
+      const targetIntel = await getTargetIntel(ctx, target, state);
 
       const aliveHostiles = entities.filter(
         (e) => e.guid !== self.guid && e.isHostile && !e.isDead && e.position,
@@ -1383,6 +1510,7 @@ export async function engageCombat(
         ctx,
         self,
         target,
+        targetIntel,
         aliveHostiles,
         activeAttackers,
         tactic,
@@ -1396,9 +1524,10 @@ export async function engageCombat(
         target.healthFraction !== null && target.healthFraction !== undefined
           ? `${Math.round(target.healthFraction * 100)}%`
           : "?%";
+      const tacticalBadges = formatTargetTacticalBadges(style, targetIntel);
       ctx.hud.setProgress([
         `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
-        `Target: **${target.name}** (${hpLabel}, ${dist.toFixed(1)}m)`,
+        `Target: **${target.name}** (${hpLabel}, ${dist.toFixed(1)}m)${tacticalBadges}`,
         `Vitals: HP ${self.health}/${self.healthMax} | MP ${self.mana}/${self.manaMax}`,
       ]);
       await ctx.hud.markers([
@@ -1423,7 +1552,8 @@ export async function engageCombat(
         continue;
       }
 
-      const reflex = await runSurvivalReflex(ctx, self, survivalResources, cfg.survivalConfig, {
+      const survivalCfg = effectiveSurvivalConfig(cfg.survivalConfig, targetIntel);
+      const reflex = await runSurvivalReflex(ctx, self, survivalResources, survivalCfg, {
         nonBlocking: isMobile,
       });
       if (reflex.acted) {
@@ -1435,10 +1565,24 @@ export async function engageCombat(
         continue;
       }
 
+      if (!cfg.disableLoadoutSwap) {
+        const swap = await ensureOptimalCombatLoadout(
+          ctx.client,
+          style,
+          targetIntel,
+          state.loadoutSession,
+          ctx.signal,
+        ).catch(() => ({ swapped: false as const }));
+        if (swap.swapped) {
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
+      }
+
       await ensureCombatMode(ctx, self.combatMode, style);
 
       if (style === "magic") {
-        await stepMagicAttack(ctx, self, target, dist, tactic, cfg, state);
+        await stepMagicAttack(ctx, self, target, targetIntel, dist, tactic, cfg, state);
         await ctx.sleep(COMBAT_TICK_MS);
       } else {
         await stepPhysicalAttack(ctx, target, dist, cfg, state);

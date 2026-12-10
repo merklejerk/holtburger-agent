@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import type { DaemonStatus, LiveApiSchemas, SupervisorToWorkerMsg } from "../protocol/types.js";
 import { LiveApiClient } from "./client.js";
+import { createStateStore, resolveStateIdentity } from "./state.js";
 import {
   PausedInterruptedError,
   sendWorkerIpc,
@@ -97,11 +98,14 @@ async function runWorker(): Promise<void> {
 
   const task = mod.default;
   const taskName = task.name || fallbackTaskName;
+  const stateIdentity = await resolveStateIdentity(client, lifecycle.signal).catch(() => ({}));
+  const state = createStateStore({ identity: stateIdentity });
 
   const ctx: TaskContext = {
     name: taskName,
     client,
     signal: lifecycle.signal,
+    state,
     isPaused: () => lifecycle.isPaused(),
     checkpoint: () => lifecycle.checkpoint(),
     sleep: (ms) => lifecycle.sleep(ms),

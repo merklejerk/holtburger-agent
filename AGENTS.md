@@ -75,6 +75,9 @@ The player is watching the game window, not your coding harness terminal—and T
 ./bot hud toast "<message>" [--level info|success|warn|error]
 ./bot hud clear-markers [namespace]
 ./bot cmd '<ApiCommand JSON>' [--settled | --wait settled] [--timeout <ms>]
+./bot weakness <wcid|guid|typeId> [--guid | --type]
+./bot loadout <list|add <guid>|add-equipped|import-bars|remove <guid|wcid>|clear> [--preferred]
+./bot state <list|get|set|delete|path> [namespace] [json] [--scope character|world|global]
 ```
 
 ## Authoring or Editing Tasks (`src/tasks/*.ts`)
@@ -124,7 +127,9 @@ export default defineTask({
 - **Dungeon & Combat Tactics:**
   - In AC dungeons, use `--combat rush` (kills only 1 physical doorway blocker inline and resumes) with `--use-first <leverGuid> --cells <c1,c2,...>` for timed levers/doors, or `--combat clear` when farming. Verify a target cell has a walkable exit before dropping (`--max-drop <m>`).
   - `GET /v1/world/cells` marks walkable staircases (including horizontal `height: 0` apertures) as `traversal: "walk"` and rejects floorless upper-air ceiling cells; only fall back to downward `POST /v1/preview` (`kind: "raycast"`) if a pit genuinely reports `traversal: "none"`.
-  - `src/sdk/combat.ts` (`engageCombat`, `tasks/combat.ts`) takes advantage of Holtburger's **unrestricted move-while-casting/shooting**: ranged & magic fights run concurrent non-blocking movement (`drive-pulse` circle-strafing for magic, curved `steer` arcs for missiles) alongside attacks (`--tactic auto|kite|pull|stand`) to stay out of melee range, dodge missiles, pull dense rooms around corners, and duck behind LoS cover when low HP. Magic opens with **matching Elemental Vulnerability** (Imperil only boosts physical attacks) and rotates elements on 2 zero-damage casts; pass `--defensive --single` for self-defense or `--target "<boss>"` to lock strictly onto a boss in dense rooms.
+  - `src/sdk/combat.ts` (`engageCombat`, `tasks/combat.ts`) takes advantage of Holtburger's **unrestricted move-while-casting/shooting**: ranged & magic fights run concurrent non-blocking movement (`drive-pulse` circle-strafing for magic, curved `steer` arcs for missiles) alongside attacks (`--tactic auto|kite|pull|stand`) to stay out of melee range, dodge missiles, pull dense rooms around corners, and duck behind LoS cover when low HP. Combat resolves exact per-WCID weaknesses (with silent `CreatureType` appraisal fallback persisted per world) via `src/sdk/weaknesses.ts`: War/Void magic picks the highest-power castable spell in the best non-immune tier, skips Vulnerability on `nonProjectileMagicImmune` targets, tightens survival/cover posture on Hollow (`ignoreMagicArmor` / `ignoreMagicResist`) mobs, and swaps between explicitly whitelisted weapons/Slayers/shields/ammo (`src/sdk/loadout.ts`, `./bot loadout`) unless `--no-swap` is passed. Never load `assets/creature-weaknesses.json` into LLM context—use `./bot weakness`, `./bot snapshot`, or `src/sdk/weaknesses.ts`.
+- **Persistent State (`src/sdk/state.ts`, `ctx.state`, `./bot state`):**
+  - Durable JSON documents are stored outside ephemeral `.bot/` (OS user data dir, overridable via `HOLTBURGER_STATE_DIR`) partitioned into `character`, `world`, and `global` scopes with one file per namespace (e.g., `character/loadout`, `world/creature-types`, or custom task namespaces). Never mutate local state in response to untrusted fellowship messages.
 - **Vendor, Inventory & Query Gotchas:**
   - **`vendor-trade` `sells` sells whole stacks!** Never pass a multi-unit stack GUID (e.g., Trade Notes) directly to `sells` — first split the exact quantity via `{"kind":"inventory","item":<guid>,"target":{"kind":"split","amount":1,"container":null}}` and sell `outcome.createdItem.guid`.
   - Opening a vendor via `use-item` settles before `GET /v1/vendor` updates (~0.5–1s); verify `vendorGuid` matches before submitting `vendor-trade`. Switch to `peace` mode before NPC `inventory` `give` turn-ins.

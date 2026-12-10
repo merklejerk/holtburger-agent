@@ -8,16 +8,13 @@ import {
   filterSpellsNeedingRefresh,
   highestPowerPerCategory,
   loadSurvivalResources,
+  normalizeSchoolKey,
   PausedInterruptedError,
   parseNumberArg,
   runSurvivalReflex,
 } from "../sdk/index.js";
 
 const FULL_BUFF_SCHOOLS = new Set(["creatureenchantment", "lifemagic", "itemenchantment"]);
-
-function normalizeSchoolKey(name: string): string {
-  return name.toLowerCase().replace(/[^a-z]/g, "");
-}
 
 const BASIC_BUFF_PATTERNS = [
   /strength/i,
