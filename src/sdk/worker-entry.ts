@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { DaemonStatus, LiveApiSchemas, SupervisorToWorkerMsg } from "../protocol/types.js";
 import { LiveApiClient } from "./client.js";
@@ -12,6 +14,37 @@ import {
   type TaskDefinition,
   WorkerLifecycleController,
 } from "./task-runtime.js";
+
+const TRACE_MAX_BYTES = 2 * 1024 * 1024;
+
+function createTraceWriter(
+  taskName: string,
+  taskId: string | undefined,
+): (phase: string, data?: Record<string, unknown>) => void {
+  const tracePath = path.join(process.cwd(), ".bot", "trace.jsonl");
+  let initialized = false;
+  return (phase, data) => {
+    try {
+      if (!initialized) {
+        fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+        if (fs.existsSync(tracePath) && fs.statSync(tracePath).size > TRACE_MAX_BYTES) {
+          fs.truncateSync(tracePath, 0);
+        }
+        initialized = true;
+      }
+      const line = JSON.stringify({
+        ts: Date.now(),
+        ...(taskId ? { taskId } : {}),
+        task: taskName,
+        phase,
+        ...data,
+      });
+      fs.appendFileSync(tracePath, `${line}\n`, "utf8");
+    } catch {
+      // Tracing must never interrupt gameplay execution.
+    }
+  };
+}
 
 function isTaskDefinition(value: unknown): value is TaskDefinition {
   return (
@@ -98,6 +131,7 @@ async function runWorker(): Promise<void> {
 
   const task = mod.default;
   const taskName = task.name || fallbackTaskName;
+  const writeTrace = createTraceWriter(taskName, taskId);
   const stateIdentity = await resolveStateIdentity(client, lifecycle.signal).catch(() => ({}));
   const state = createStateStore({ identity: stateIdentity });
 
@@ -109,6 +143,7 @@ async function runWorker(): Promise<void> {
     isPaused: () => lifecycle.isPaused(),
     checkpoint: () => lifecycle.checkpoint(),
     sleep: (ms) => lifecycle.sleep(ms),
+    trace: writeTrace,
     hud: {
       setProgress(lines: string[]) {
         sendWorkerIpc({ type: "progress", lines });
@@ -145,9 +180,12 @@ async function runWorker(): Promise<void> {
   };
 
   sendWorkerIpc({ type: "ready", task: taskName });
+  const taskStartedAt = Date.now();
+  writeTrace("task-start", { args });
 
   try {
     const result = await task.run(ctx, args);
+    writeTrace("task-end", { durationMs: Date.now() - taskStartedAt, summary: result.summary });
     await ctx.hud.clearMarkers();
     await sendWorkerIpcAsync({
       type: "complete",
@@ -158,8 +196,11 @@ async function runWorker(): Promise<void> {
   } catch (err) {
     await ctx.hud.clearMarkers();
     if (err instanceof TaskAbortedError || lifecycle.signal.aborted) {
+      writeTrace("task-aborted", { durationMs: Date.now() - taskStartedAt });
       process.exit(0);
     }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    writeTrace("task-error", { durationMs: Date.now() - taskStartedAt, error: errMsg });
     if (err instanceof Error) {
       process.stderr.write(`${err.stack ?? err.message}\n`);
     } else {

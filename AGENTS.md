@@ -124,7 +124,7 @@ export default defineTask({
 - **Macro Route-Finding Tips (for Brain planning):**
   - Check `GET /v1/self/recalls` (zero-component `/lifestone`, `/marketplace`, etc.) and `GET /v1/content/spells?known=true&hasComponents=true&search=Recall` before long overland runs.
   - Use `./bot run travel --to <town>` to hop via **Town Network** (note: Marketplace spawn has no direct Town Network portal; hop from any town's `Portal to Town Network`).
-  - `outdoor-path` handles both resident 3D collision (trees, fences, bridges, gates) and native-24m `cell.dat` macro terrain up to 8.2km automatically; still pick the closest Town Network town or settlement-portal shortcut before multi-kilometer runs.
+  - `outdoor-path` handles both resident 3D collision (trees, fences, bridges, gates) and native-24m `cell.dat` macro terrain up to 8.2km automatically, **but never launch an overland run > 10 clicks (~2.4km) without first checking the wiki's Route/Portals section** for a closer Town Network hop, housing settlement portal, Facility Hub portal, or recall spell—AC almost always has a 1–2 hop portal shortcut within a few clicks of major POIs.
 - **Dungeon & Combat Tactics:**
   - In AC dungeons, use `--combat rush` (kills only 1 physical doorway blocker inline and resumes) with `--use-first <leverGuid> --cells <c1,c2,...>` for timed levers/doors, or `--combat clear` when farming. Verify a target cell has a walkable exit before dropping (`--max-drop <m>`).
   - `GET /v1/world/cells` marks walkable staircases (including horizontal `height: 0` apertures) as `traversal: "walk"` and rejects floorless upper-air ceiling cells; only fall back to downward `POST /v1/preview` (`kind: "raycast"`) if a pit genuinely reports `traversal: "none"`.

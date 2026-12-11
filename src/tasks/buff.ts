@@ -131,8 +131,10 @@ export default defineTask({
       return { summary: msg, data: { castCount: 0 } };
     }
 
-    const ownedByWcid = countOwnedByWcid(inventory);
-    const shortfalls = computeComponentShortfalls(queue, ownedByWcid);
+    const shortfalls =
+      self.spellComponentsRequired === false
+        ? []
+        : computeComponentShortfalls(queue, countOwnedByWcid(inventory));
 
     if (shortfalls.length > 0) {
       const missingStr = shortfalls.map((s) => `${s.name} (need ${s.missing})`).join(", ");

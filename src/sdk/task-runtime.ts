@@ -85,6 +85,8 @@ export interface TaskContext {
   sleep(ms: number): Promise<void>;
   /** Escalate an unexpected condition back to the coding agent inbox (`task-escalated`). */
   escalate(reason: string, details?: Record<string, unknown>): void;
+  /** Append a lightweight timestamped diagnostic record to `.bot/trace.jsonl` for bottleneck analysis. */
+  trace?(phase: string, data?: Record<string, unknown>): void;
   /** Print a local-only chat message to the player (`ui-print`). */
   sayLocal(message: string, style?: LiveApiSchemas["UiPrintStyle"]): Promise<void>;
   /** Send an in-game fellowship chat message. */

@@ -95,8 +95,8 @@ export function offsetOutdoorPosition(
 
 /**
  * Pick a guaranteed floor-grounded `WorldPosition` inside an indoor `CellTopologyView`.
- * Prefers a walkable portal's `floorCenter` because `cell.origin` lies in mid-air on pit,
- * shaft, and balcony cells.
+ * Prefers the engine-verified `cell.floorPoint` (which handles pit cells, curved cave elbows,
+ * and doorway seams), falling back to a walkable portal's `floorCenter` or `cell.origin`.
  */
 export function resolveCellFloorPosition(
   cell: LiveApiSchemas["CellTopologyView"],
@@ -112,7 +112,8 @@ export function resolveCellFloorPosition(
             toUint32(p.otherCellId) === toUint32(preferredNeighborId),
         )
       : undefined;
-  const coords = preferred?.floorCenter ?? walkPortals[0]?.floorCenter ?? cell.origin;
+  const coords =
+    preferred?.floorCenter ?? cell.floorPoint ?? walkPortals[0]?.floorCenter ?? cell.origin;
   return {
     landblockId: toUint32(cell.cellId),
     coords,
@@ -225,7 +226,7 @@ export async function resolveOutdoorCoords(
 
 /**
  * Trim leading waypoints that are already behind or underfoot while running so an in-flight
- * `hot-swap` never whips the character 180 degrees backward toward a waypoint passed during preview.
+ * `hot-swap` or replan never whips the character 180 degrees backward toward a passed waypoint.
  */
 export function trimLeadingWaypoints(
   waypoints: readonly LiveApiSchemas["WorldPosition"][],
@@ -233,6 +234,7 @@ export function trimLeadingWaypoints(
   dropLips?: ReadonlySet<number>,
 ): { waypoints: LiveApiSchemas["WorldPosition"][]; dropLips: Set<number> } {
   let start = 0;
+  const selfBlock = landblockBlock(selfPos.landblockId);
   while (start < waypoints.length - 1) {
     if (dropLips?.has(start)) break;
     const cur = waypoints[start] as LiveApiSchemas["WorldPosition"];
@@ -246,6 +248,28 @@ export function trimLeadingWaypoints(
     if (dCur !== null && dNext !== null && dNext + 0.5 < dCur && dCur <= 8.0) {
       start++;
       continue;
+    }
+    // Segment-projection check: if `selfPos` has already moved past `cur` along `cur -> next`
+    // while staying within corridor width (<= 3.5m perpendicular), drop `cur` to avoid a U-turn.
+    if (
+      dCur !== null &&
+      dCur <= 12.0 &&
+      landblockBlock(cur.landblockId) === selfBlock &&
+      landblockBlock(next.landblockId) === selfBlock
+    ) {
+      const vx = next.coords.x - cur.coords.x;
+      const vy = next.coords.y - cur.coords.y;
+      const segLen = Math.hypot(vx, vy);
+      if (segLen > 0.25) {
+        const ux = selfPos.coords.x - cur.coords.x;
+        const uy = selfPos.coords.y - cur.coords.y;
+        const proj = (ux * vx + uy * vy) / segLen;
+        const perp = Math.abs(ux * vy - uy * vx) / segLen;
+        if (proj > 0 && perp <= 3.5) {
+          start++;
+          continue;
+        }
+      }
     }
     break;
   }
@@ -503,7 +527,7 @@ function isLockedDoorOutcome(res: LiveApiSchemas["CommandResponse"] | null): boo
   return (
     res?.outcome?.kind === "busy" &&
     res.outcome.succeeded === false &&
-    /locked/i.test(res.outcome.error ?? "")
+    (res.outcome.locked === true || /locked/i.test(res.outcome.error ?? ""))
   );
 }
 
@@ -673,12 +697,32 @@ export async function jumpOffDropLip(
 export async function escapeSteepSlopeDownhill(
   ctx: TaskContext,
   pos: LiveApiSchemas["WorldPosition"],
-  normal: LiveApiSchemas["Vector3"],
+  normal?: LiveApiSchemas["Vector3"],
 ): Promise<boolean> {
-  const horizLen = Math.hypot(normal.x, normal.y);
+  let slopeNormal = normal;
+  if (!slopeNormal) {
+    const sample = await ctx.client
+      .preview(
+        {
+          kind: "raycast",
+          includeDynamicDoors: false,
+          rays: [
+            {
+              from: { ...pos, coords: { ...pos.coords, z: pos.coords.z + 4 } },
+              to: { ...pos, coords: { ...pos.coords, z: pos.coords.z - 12 } },
+            },
+          ],
+        },
+        ctx.signal,
+      )
+      .catch(() => null);
+    slopeNormal = sample?.kind === "raycast" ? (sample.results[0]?.normal ?? undefined) : undefined;
+  }
+  if (!slopeNormal) return false;
+  const horizLen = Math.hypot(slopeNormal.x, slopeNormal.y);
   if (horizLen < 0.05) return false;
-  const ux = normal.x / horizLen;
-  const uy = normal.y / horizLen;
+  const ux = slopeNormal.x / horizLen;
+  const uy = slopeNormal.y / horizLen;
   const probes = [6.0, 10.0].map((dist) =>
     offsetOutdoorPosition(pos, ux * dist, uy * dist, pos.coords.z),
   );

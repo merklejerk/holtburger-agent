@@ -1,6 +1,9 @@
 import {
+  BotPausedError,
   defineTask,
   ensureCombatMode,
+  LiveApiError,
+  navigateToEntity,
   PausedInterruptedError,
   parseNumberArg,
 } from "../sdk/index.js";
@@ -53,16 +56,14 @@ export default defineTask({
 
       try {
         if ((corpse.distanceToSelf ?? 0) > 3.5) {
-          await ctx.client.command(
-            {
-              kind: "steer",
-              goal: { kind: "approach", target: corpse.guid, arrivalDistance: 2.5, gait: "run" },
-              maxDurationMs: 6_000,
-              stuckTimeoutMs: 2_500,
-            },
-            { until: "settled", timeoutMs: 7_000 },
-            ctx.signal,
-          );
+          const nav = await navigateToEntity(ctx, corpse.guid, {
+            arrivalDistance: 2.5,
+            maxSteps: 10,
+            doorPolicy: "open-only",
+          });
+          if (!nav.reached) {
+            continue;
+          }
         }
 
         const curSelf = await ctx.client.getSelf(ctx.signal);
@@ -116,6 +117,14 @@ export default defineTask({
       } catch (err) {
         if (err instanceof PausedInterruptedError) {
           idx--;
+          continue;
+        }
+        // Skip corpses that decayed or left PVS while iterating.
+        if (
+          err instanceof LiveApiError &&
+          !(err instanceof BotPausedError) &&
+          (err.status === 400 || err.status === 404)
+        ) {
           continue;
         }
         throw err;

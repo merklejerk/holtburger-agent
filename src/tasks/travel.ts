@@ -92,6 +92,17 @@ function parseWatchPolicy(args: Record<string, string | boolean>): TraverseWatch
   return undefined;
 }
 
+function formatTraverseTiming(timing: TraverseResult["timing"]): string {
+  if (!timing || timing.totalMs <= 0) return "";
+  const parts = [`steer ${(timing.steerMs / 1000).toFixed(1)}s`];
+  if (timing.planMs >= 100) parts.push(`plan ${(timing.planMs / 1000).toFixed(1)}s`);
+  if (timing.doorMs >= 100) parts.push(`door ${(timing.doorMs / 1000).toFixed(1)}s`);
+  if (timing.combatMs >= 100) parts.push(`combat ${(timing.combatMs / 1000).toFixed(1)}s`);
+  if (timing.replans > 1) parts.push(`replans ${timing.replans}`);
+  if (timing.hotSwaps > 0) parts.push(`swaps ${timing.hotSwaps}`);
+  return ` [${(timing.totalMs / 1000).toFixed(1)}s: ${parts.join(", ")}]`;
+}
+
 function formatTraverseOutcome(
   goalLabel: string,
   res: TraverseResult,
@@ -102,9 +113,11 @@ function formatTraverseOutcome(
   const killsSuffix =
     res.kills > 0 ? ` (${res.kills} hostile${res.kills === 1 ? "" : "s"} cleared)` : "";
   const incSuffix = formatNavIncidents(res.incidents);
+  const timingSuffix = formatTraverseTiming(res.timing);
   const data: Record<string, unknown> = {
     ...(res.kills > 0 ? { kills: res.kills } : {}),
     ...(res.incidents?.length ? { incidents: res.incidents } : {}),
+    ...(res.timing ? { timing: res.timing } : {}),
     ...(res.escalation ? { escalation: res.escalation } : {}),
   };
   const withData = Object.keys(data).length > 0 ? { data } : {};
@@ -113,7 +126,7 @@ function formatTraverseOutcome(
     const code = res.escalation?.code ?? res.reason;
     const engineSuffix = res.escalation?.engineReason ? `:${res.escalation.engineReason}` : "";
     return {
-      summary: `Stopped before ${goalLabel} (${code}${engineSuffix})${killsSuffix}${incSuffix}`,
+      summary: `Stopped before ${goalLabel} (${code}${engineSuffix})${killsSuffix}${timingSuffix}${incSuffix}`,
       ...withData,
     };
   }
@@ -131,12 +144,12 @@ function formatTraverseOutcome(
         ? formatEntityTag(res.spottedEntity.name, res.spottedEntity.guid)
         : res.spottedEntity.name;
     return {
-      summary: `${verb} ${targetLabel} in ${res.steps} legs.${killsSuffix}${incSuffix}`,
+      summary: `${verb} ${targetLabel} in ${res.steps} legs.${killsSuffix}${timingSuffix}${incSuffix}`,
       ...withData,
     };
   }
   return {
-    summary: `Reached ${goalLabel} in ${res.steps} legs.${killsSuffix}${incSuffix}`,
+    summary: `Reached ${goalLabel} in ${res.steps} legs.${killsSuffix}${timingSuffix}${incSuffix}`,
     ...withData,
   };
 }

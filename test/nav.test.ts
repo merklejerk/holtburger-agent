@@ -6,6 +6,7 @@ import {
   matchWatchedEntity,
   normalizePlaceName,
   offsetOutdoorPosition,
+  openOrPickDoor,
   resolveCellFloorPosition,
   runSteer,
   trimLeadingWaypoints,
@@ -80,7 +81,7 @@ describe("nav helpers", () => {
     ]);
   });
 
-  it("resolves floor-grounded indoor cell positions from walkable portal floorCenter instead of mid-air origin", () => {
+  it("resolves floor-grounded indoor cell positions from engine floorPoint or walkable portal floorCenter", () => {
     const pitCell = makeCell(0x02ed011b, 50, -10, -120, [
       { otherCellId: 0x02ed0114, fx: 54.15, fy: -10, fz: -120.5, traversal: "walk" },
       { otherCellId: 0x02ed011f, fx: 55, fy: -10, fz: -119.85, traversal: "walk" },
@@ -92,6 +93,13 @@ describe("nav helpers", () => {
       x: 55,
       y: -10,
       z: -119.85,
+    });
+
+    const withFloorPoint = { ...pitCell, floorPoint: { x: 52.5, y: -10, z: -120.2 } };
+    expect(resolveCellFloorPosition(withFloorPoint).coords).toEqual({
+      x: 52.5,
+      y: -10,
+      z: -120.2,
     });
 
     const isolated = makeCell(0x02ed0100, 30, -10, -150, []);
@@ -233,12 +241,16 @@ describe("nav helpers", () => {
     expect(onTick).toHaveBeenCalledTimes(1);
   });
 
-  it("trimLeadingWaypoints drops underfoot/passed waypoints and shifts drop lip indices", () => {
+  it("trimLeadingWaypoints drops underfoot/passed waypoints (including segment-projected) and shifts drop lip indices", () => {
     const wp = (x: number) => makeWorldPos(0x01f50101, x, 0, 0);
     const selfPos = wp(5.5);
     const trimmed = trimLeadingWaypoints([wp(0), wp(4.5), wp(10), wp(15)], selfPos, new Set([2]));
     expect(trimmed.waypoints.map((p) => p.coords.x)).toEqual([10, 15]);
     expect(Array.from(trimmed.dropLips)).toEqual([0]);
+
+    // Segment projection: self at x=3.2 is 3.2m past wp(0) along wp(0)->wp(10) even though wp(10) is farther.
+    const projTrimmed = trimLeadingWaypoints([wp(0), wp(10), wp(15)], wp(3.2));
+    expect(projTrimmed.waypoints.map((p) => p.coords.x)).toEqual([10, 15]);
   });
 
   it("matchWatchedEntity filters alive world entities and delegates portal matching", () => {
@@ -385,5 +397,68 @@ describe("nav helpers", () => {
     expect(result).toEqual({ outcome: "arrived", stuckDetail: null });
     expect(command).toHaveBeenCalledTimes(2);
     expect(onTick).toHaveBeenCalled();
+  });
+
+  it("openOrPickDoor detects locked doors from typed outcome.locked=true even when error is null", async () => {
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "use-entity") {
+        // First use-entity fails silently with typed `locked: true` (0x94 sound); second opens cleanly.
+        const firstAttempt =
+          command.mock.calls.filter((c) => c[0].kind === "use-entity").length === 1;
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 1,
+          outcome: firstAttempt
+            ? {
+                kind: "busy" as const,
+                operation: "use",
+                succeeded: false,
+                locked: true,
+                error: null,
+              }
+            : { kind: "busy" as const, operation: "use", succeeded: true, error: null },
+        };
+      }
+      if (cmd.kind === "request-appraisal") {
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 2,
+          outcome: {
+            kind: "appraisal" as const,
+            inspection: { kind: "item" as const, details: { lockpicking: { successPercent: 90 } } },
+          },
+        };
+      }
+      return {
+        accepted: true,
+        settled: true,
+        timedOut: false,
+        latestEventSeq: 3,
+        outcome: { kind: "item-use" as const, messages: ["You unlocked the Door!"] },
+      };
+    });
+    const getInventory = vi.fn(async () => ({
+      openWorldContainer: null,
+      containers: [
+        { guid: 1, items: [makeEntity({ guid: 555, name: "Master Lockpick", category: "key" })] },
+      ],
+      equipped: [],
+    }));
+    const getSelf = vi.fn(
+      async () => ({ combatMode: "peace" }) as unknown as LiveApiSchemas["SelfView"],
+    );
+    const ctx = makeTaskContext({ client: { command, getInventory, getSelf } });
+
+    expect(await openOrPickDoor(ctx, 777, "open-and-pick")).toBe(true);
+    expect(command.mock.calls.map((c) => c[0].kind)).toEqual([
+      "use-entity",
+      "request-appraisal",
+      "use-item",
+      "use-entity",
+    ]);
   });
 });

@@ -51,6 +51,10 @@ const KITE_RETREAT_TRIGGER_M = 4.5;
 const KITE_INTERRUPT_COOLDOWN_MS = 2_200;
 const MAGIC_STRAFE_REFRESH_MS = 260;
 const MAGIC_STRAFE_PULSE_MS = 450;
+/** Minimum raycast clearance required before firing a `run` strafe pulse (~4.5m travel at max Run). */
+const MIN_STRAFE_CLEARANCE_M = 4.0;
+const MIN_BACKPEDAL_CLEARANCE_M = 3.5;
+const STRAFE_PROBE_DIST_M = 5.5;
 const ORBIT_FLIP_INTERVAL_MS = 12_000;
 const COVER_HP_THRESHOLD = 0.6;
 const HOLLOW_COVER_HP_THRESHOLD = 0.75;
@@ -660,7 +664,7 @@ export async function chooseClearStrafeDirection(
   selfPos: LiveApiSchemas["WorldPosition"],
   targetPos: LiveApiSchemas["WorldPosition"],
   preferredSign: 1 | -1,
-  probeDist = 4.5,
+  probeDist = STRAFE_PROBE_DIST_M,
 ): Promise<{ lateral: "right" | "left" | null; canBackpedal: boolean; nextSign: 1 | -1 }> {
   let fx = targetPos.coords.x - selfPos.coords.x;
   let fy = targetPos.coords.y - selfPos.coords.y;
@@ -673,11 +677,14 @@ export async function chooseClearStrafeDirection(
     fy /= len;
   }
 
-  // Right-handed Z-up: right = (fy, -fx), left = (-fy, fx), back = (-fx, -fy).
+  // Right-handed Z-up: right = (fy, -fx), left = (-fy, fx), back = (-fx, -fy), plus back diagonals.
+  const invSqrt2 = Math.SQRT1_2;
   const dirs = [
     { x: fy, y: -fx },
     { x: -fy, y: fx },
     { x: -fx, y: -fy },
+    { x: (fy - fx) * invSqrt2, y: (-fx - fy) * invSqrt2 }, // back-right
+    { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 }, // back-left
   ];
   const makeProbeEnd = (dx: number, dy: number): LiveApiSchemas["WorldPosition"] =>
     isIndoorLandblock(selfPos.landblockId)
@@ -707,8 +714,8 @@ export async function chooseClearStrafeDirection(
 
   if (preview?.kind !== "raycast" || preview.results.length < 3) {
     return {
-      lateral: preferredSign === 1 ? "right" : "left",
-      canBackpedal: true,
+      lateral: null,
+      canBackpedal: false,
       nextSign: preferredSign,
     };
   }
@@ -719,26 +726,33 @@ export async function chooseClearStrafeDirection(
   const rightClear = clearance(preview.results[0]);
   const leftClear = clearance(preview.results[1]);
   const backClear = clearance(preview.results[2]);
-  const canBackpedal = backClear >= 2.2;
+  const backRightClear = preview.results[3] ? clearance(preview.results[3]) : backClear;
+  const backLeftClear = preview.results[4] ? clearance(preview.results[4]) : backClear;
 
   const prefClear = preferredSign === 1 ? rightClear : leftClear;
   const altClear = preferredSign === 1 ? leftClear : rightClear;
-  if (prefClear >= 2.2) {
+  if (prefClear >= MIN_STRAFE_CLEARANCE_M) {
+    const diagClear = preferredSign === 1 ? backRightClear : backLeftClear;
     return {
       lateral: preferredSign === 1 ? "right" : "left",
-      canBackpedal,
+      canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M && diagClear >= MIN_STRAFE_CLEARANCE_M,
       nextSign: preferredSign,
     };
   }
-  if (altClear >= 2.2) {
+  if (altClear >= MIN_STRAFE_CLEARANCE_M) {
     const flipped: 1 | -1 = preferredSign === 1 ? -1 : 1;
+    const diagClear = flipped === 1 ? backRightClear : backLeftClear;
     return {
       lateral: flipped === 1 ? "right" : "left",
-      canBackpedal,
+      canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M && diagClear >= MIN_STRAFE_CLEARANCE_M,
       nextSign: flipped,
     };
   }
-  return { lateral: null, canBackpedal, nextSign: preferredSign };
+  return {
+    lateral: null,
+    canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M,
+    nextSign: preferredSign,
+  };
 }
 
 /** Issue a non-blocking path-checked combat `steer` (`until: "accepted"`) while keeping casts active. */
@@ -788,6 +802,7 @@ async function issueCombatSteer(
         kind: "outdoor-path",
         from: null,
         to: destination,
+        arrivalRadius: 2.0,
         avoidPositions: null,
         clearanceRadius: null,
         spacing: null,
@@ -1056,7 +1071,6 @@ async function stepCombatMovement(
   activeAttackers: readonly LiveApiSchemas["EntitySummary"][],
   tactic: "stand" | "kite" | "pull",
   indoor: boolean,
-  dist: number,
   cfg: CombatSessionConfig,
   state: CombatSessionState,
 ): Promise<void> {
@@ -1147,12 +1161,7 @@ async function stepCombatMovement(
           {
             kind: "drive-pulse",
             lateral: strafe.lateral,
-            longitudinal:
-              closestThreatDist < 6.5 && strafe.canBackpedal
-                ? "backward"
-                : dist > 16.0
-                  ? "forward"
-                  : null,
+            longitudinal: closestThreatDist < 6.5 && strafe.canBackpedal ? "backward" : null,
             turning: null,
             durationMs: MAGIC_STRAFE_PULSE_MS,
             gait: "run",
@@ -1561,7 +1570,6 @@ export async function engageCombat(
         activeAttackers,
         tactic,
         indoor,
-        dist,
         cfg,
         state,
       );

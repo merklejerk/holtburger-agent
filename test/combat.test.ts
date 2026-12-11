@@ -122,8 +122,10 @@ describe("dynamic combat positioning", () => {
       kind: "raycast" as const,
       results: [
         { hit: true, distance: 1.0, point: null, normal: null }, // right blocked
-        { hit: false, distance: 4.5, point: null, normal: null }, // left clear
-        { hit: false, distance: 4.5, point: null, normal: null }, // back clear
+        { hit: false, distance: 5.5, point: null, normal: null }, // left clear
+        { hit: false, distance: 5.5, point: null, normal: null }, // back clear
+        { hit: true, distance: 1.5, point: null, normal: null }, // back-right blocked
+        { hit: false, distance: 5.5, point: null, normal: null }, // back-left clear
       ],
     }));
     const ctx = makeTaskContext({ client: { preview } });

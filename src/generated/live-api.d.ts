@@ -1954,6 +1954,14 @@ export interface components {
             /** @constant */
             kind: "user-message";
             text: string;
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "sound-cue";
+            /** Format: uint32 */
+            soundId: number;
+            /** Format: float */
+            volume: number;
         };
         /** @description Ordered event envelope returned by `GET /v1/events` and pushed on `WS /v1/ws`. */
         ApiEventEnvelope: {
@@ -1968,7 +1976,7 @@ export interface components {
          * @description Subscription topics for `GET /v1/events` and `WS /v1/ws`.
          * @enum {string}
          */
-        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "chat" | "social" | "movement" | "selection" | "hud" | "automation";
+        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation";
         /** @description Top-level metadata returned by `GET /v1/info`. */
         ApiInfo: {
             accountName: string;
@@ -2054,6 +2062,15 @@ export interface components {
             /** @description Sweep target position. */
             to: components["schemas"]["WorldPosition"];
         } | {
+            /**
+             * Format: float
+             * @description Optional planar arrival tolerance in meters around `to` inside the resident collision
+             *      window (default `0.0`; finite in `[0.0, 16.0]`). When `> 0.0`, succeeds upon reaching
+             *      any walkable non-avoid point within `arrivalRadius` of `to` without a closed door
+             *      between that point and `to` — useful for solid outdoor props/POIs.
+             * @default null
+             */
+            arrivalRadius: number | null;
             /**
              * @description Optional circular hazard/mob avoidance zones (`0..=64`) honored by the resident solver.
              * @default null
@@ -2423,6 +2440,8 @@ export interface components {
         /** @description Settlement outcome of a busy operation (`use-entity`, `cast-spell`, `recall`, `salvage`, etc.). */
         BusyOperationOutcome: {
             error?: string | null;
+            /** @description Present and `true` when `use-entity` failed because the target door or container is locked. */
+            locked?: boolean | null;
             /**
              * @description Present when `use-entity` targeted a closed world container (chest or corpse): `true` if the
              *      container opened (`InventoryView.openWorldContainer == guid`), `false` if the server refused
@@ -2489,6 +2508,12 @@ export interface components {
         /** @description One indoor EnvCell's origin, visibility links, and doorway portals (`GET /v1/world/cells`). */
         CellTopologyView: {
             cellId: components["schemas"]["Guid"];
+            /**
+             * @description Verified walkable interior floor point inside this cell (`null` for floorless air/shaft
+             *      cells). Prefer this over `origin` when targeting `indoor-path`, since `origin` can sit
+             *      inside solid rock on curved cave elbows, mid-air over pits, or outside thin archways.
+             */
+            floorPoint?: components["schemas"]["Vector3"] | null;
             origin: components["schemas"]["Vector3"];
             portals: components["schemas"]["CellPortalView"][];
             seenOutside: boolean;
@@ -3138,7 +3163,10 @@ export interface components {
             creatureProfile?: unknown;
             /** Format: float */
             distanceToSelf?: number | null;
-            /** @description Derived client gameplay facts, populated on `GET /v1/entities` when `includeFacts=true`. */
+            /**
+             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
+             *      and always populated on `GET /v1/entities/{guid}`).
+             */
             facts?: components["schemas"]["EntityFactsView"] | null;
             guid: components["schemas"]["Guid"];
             /**
@@ -3327,7 +3355,10 @@ export interface components {
             container?: components["schemas"]["Guid"] | null;
             /** Format: float */
             distanceToSelf?: number | null;
-            /** @description Derived client gameplay facts, populated on `GET /v1/entities` when `includeFacts=true`. */
+            /**
+             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
+             *      and always populated on `GET /v1/entities/{guid}`).
+             */
             facts?: components["schemas"]["EntityFactsView"] | null;
             guid: components["schemas"]["Guid"];
             /**
@@ -4377,6 +4408,8 @@ export interface components {
              */
             lon: number;
         };
+        /** @description Structured diagnostic reason returned when [`OutdoorPathResult::reachable`] is `false`. */
+        OutdoorPathFailureReason: "start-unwalkable" | "goal-unwalkable" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
         /** @description Result of `ApiPreviewRequest::OutdoorPath`. */
         OutdoorPathPreview: {
             /**
@@ -4384,6 +4417,8 @@ export interface components {
              *      retained solid closed outdoor door or fortress gate.
              */
             blockedByDoor?: components["schemas"]["Guid"] | null;
+            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
+            failureReason?: components["schemas"]["OutdoorPathFailureReason"] | null;
             /**
              * Format: float
              * @description Remaining estimated macro corridor distance (meters) from the final waypoint to `to` when
@@ -4393,9 +4428,10 @@ export interface components {
             /** @description `true` when a collision-free route (full to `to`, or receding-horizon leg toward `to`) exists. */
             reachable: boolean;
             /**
-             * @description `true` when `waypoints` reach the requested `to` destination; `false` when `to` lies outside
-             *      the resident collision window (or requires an out-of-window detour) and `waypoints` advance
-             *      to a receding-horizon carrot near the resident frontier.
+             * @description `true` when `waypoints` reach the requested `to` destination (or within `arrivalRadius`);
+             *      `false` when `to` lies outside the resident collision window (or requires an out-of-window
+             *      detour) and `waypoints` advance to a receding-horizon carrot near the resident frontier,
+             *      or when `reachable` is `false`.
              */
             reachedGoal: boolean;
             /**
@@ -4405,7 +4441,10 @@ export interface components {
             totalDistance: number;
             /**
              * @description Ordered, string-pulled outdoor `WorldPosition` waypoints ready for `steer`
-             *      (`kind: "follow-path"`), capped at `128`.
+             *      (`kind: "follow-path"`), capped at `128`. When `blockedByDoor` is set, contains the
+             *      walkable approach prefix stopping ~1.5m in front of that door. When `reachable` is `false`
+             *      due to `goal-unreachable` or `node-budget-exceeded` for a resident target, contains the
+             *      closest reachable frontier prefix if near-field search progressed toward `to`.
              */
             waypoints: components["schemas"]["WorldPosition"][];
         };

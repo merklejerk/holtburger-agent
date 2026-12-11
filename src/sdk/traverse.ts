@@ -7,6 +7,7 @@ import {
   type NavIncident,
   type NavigateOptions,
   type NavigateResult,
+  type NavTiming,
   type NavWatchSpec,
   navigateToEntity,
   navigateToPosition,
@@ -109,6 +110,11 @@ export interface TraverseOptions
   policy?: Partial<TraversalPolicy>;
 }
 
+/** Aggregated phase timing across a `traverse` run (navigation + inline combat). */
+export interface TraverseTiming extends NavTiming {
+  combatMs: number;
+}
+
 export interface TraverseResult {
   reached: boolean;
   reason:
@@ -125,6 +131,7 @@ export interface TraverseResult {
   spottedEntity?: LiveApiSchemas["EntitySummary"];
   escalation?: EscalationPayload;
   incidents?: NavIncident[];
+  timing?: TraverseTiming;
 }
 
 const SAFE_SURVIVAL_CONFIG: SurvivalConfig = {
@@ -438,12 +445,26 @@ export async function traverse(
   const maxCombatInterrupts = policy.maxCombatInterrupts ?? (policy.combat === "rush" ? 2 : 6);
   const navWatch = toNavWatch(policy.watch);
 
+  const startedAt = Date.now();
   let remainingDests = [...destinations];
   let totalSteps = 0;
   let totalKills = 0;
   let combatInterrupts = 0;
   let clearWatchSuppressUntil = 0;
   const allIncidents: NavIncident[] = [];
+  const timingAccum = { steerMs: 0, planMs: 0, doorMs: 0, combatMs: 0, replans: 0, hotSwaps: 0 };
+  const snapshotTiming = (): TraverseTiming => ({
+    totalMs: Math.max(0, Date.now() - startedAt),
+    ...timingAccum,
+  });
+  const addNavTiming = (t?: NavTiming) => {
+    if (!t) return;
+    timingAccum.steerMs += t.steerMs;
+    timingAccum.planMs += t.planMs;
+    timingAccum.doorMs += t.doorMs;
+    timingAccum.replans += t.replans;
+    timingAccum.hotSwaps += t.hotSwaps;
+  };
   const baseNavOpts: NavigateOptions = {
     ...(options.arrivalDistance !== undefined ? { arrivalDistance: options.arrivalDistance } : {}),
     ...(options.gait !== undefined ? { gait: options.gait } : {}),
@@ -468,12 +489,14 @@ export async function traverse(
         )
         .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
       if (hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)) {
+        const combatStart = Date.now();
         const cleared = await engageCombat(ctx, {
           maxRange: 18,
           maxKills: 6,
           survivalConfig,
           hudPrefix: `Clearing route (${options.goalLabel})`,
         });
+        timingAccum.combatMs += Date.now() - combatStart;
         totalKills += cleared.kills;
       }
     }
@@ -499,6 +522,7 @@ export async function traverse(
       ...(effectiveWatch ? { watch: effectiveWatch } : {}),
     });
     totalSteps += nav.steps;
+    addNavTiming(nav.timing);
     if (nav.completedDestinations > 0) {
       remainingDests = remainingDests.slice(nav.completedDestinations);
     }
@@ -509,12 +533,14 @@ export async function traverse(
     let watchFailureCode: EscalationCode | undefined;
     if (nav.reason === "spotted-target" && nav.spottedEntity && clearRoomWatch && !policy.watch) {
       // Under `clear` posture, spotting a hostile mid-route engages it inline and then resumes advancing!
+      const combatStart = Date.now();
       const cleared = await engageCombat(ctx, {
         maxRange: 24,
         maxKills: 10,
         survivalConfig,
         hudPrefix: `Clearing route (${options.goalLabel})`,
       });
+      timingAccum.combatMs += Date.now() - combatStart;
       totalKills += cleared.kills;
       if (cleared.kills > 0) {
         continue;
@@ -543,6 +569,7 @@ export async function traverse(
           finalDistance: resolved.finalDistance,
           ...(resolved.spottedEntity ? { spottedEntity: resolved.spottedEntity } : {}),
           ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
+          timing: snapshotTiming(),
         };
       }
       watchFailureCode = resolved.failureCode;
@@ -557,6 +584,7 @@ export async function traverse(
         kills: totalKills,
         finalDistance: nav.finalDistance,
         ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
+        timing: snapshotTiming(),
       };
     }
 
@@ -564,6 +592,7 @@ export async function traverse(
     if (nav.reason === "blocked-by-hostiles" && combatInterrupts < maxCombatInterrupts) {
       combatInterrupts++;
       const blockerGuid = nav.blockingGuids?.[0] ?? null;
+      const combatStart = Date.now();
       const combat =
         policy.combat === "rush"
           ? await engageCombat(ctx, {
@@ -585,6 +614,7 @@ export async function traverse(
               survivalConfig,
               hudPrefix: "Clearing hostiles",
             });
+      timingAccum.combatMs += Date.now() - combatStart;
       totalKills += combat.kills;
       if (combat.kills > 0) {
         // Blocker cleared — resume monotonically from the remaining destinations!
@@ -612,6 +642,7 @@ export async function traverse(
       finalDistance: nav.finalDistance,
       escalation: payload,
       ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
+      timing: snapshotTiming(),
     };
   }
 
@@ -622,5 +653,6 @@ export async function traverse(
     kills: totalKills,
     finalDistance: null,
     ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
+    timing: snapshotTiming(),
   };
 }
