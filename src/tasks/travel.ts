@@ -242,7 +242,7 @@ export default defineTask({
         : null;
     const arrivalDistance = explicitDistance ?? (coordsArg ? 12.0 : 2.0);
     const maxSteps = Math.max(5, Math.round(parseNumberArg(args["max-steps"], 80)));
-    const maxDropHeight = Math.max(0, parseNumberArg(args["max-drop"], 1.5));
+    const maxDropHeight = Math.min(48, Math.max(0.5, parseNumberArg(args["max-drop"], 1.5)));
     const gait = args.walk === true ? "walk" : "run";
 
     if (!toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
@@ -306,13 +306,25 @@ export default defineTask({
         if (coordsArg) {
           ctx.hud.setProgress([`- [ ] Resolving outdoor coords **${coordsArg}**...`]);
           const resolved = await resolveOutdoorCoords(ctx, coordsArg);
-          return runTraverseAndFinalize(ctx, [resolved.position], {
-            goalLabel: formatOutdoorCoords(resolved.outdoorCoords),
+          const coordLabel = formatOutdoorCoords(resolved.outdoorCoords);
+          const waypointLabel =
+            typeof args.label === "string" && args.label.trim().length > 0
+              ? args.label.trim().slice(0, 64)
+              : coordLabel;
+          await ctx.hud.setWaypoint?.({
+            coords: coordLabel,
+            label: waypointLabel,
+            position: null,
+          });
+          const result = await runTraverseAndFinalize(ctx, [resolved.position], {
+            goalLabel: coordLabel,
             policy,
             arrivalDistance,
             gait,
             maxSteps,
           });
+          await ctx.hud.setWaypoint?.(null);
+          return result;
         }
 
         // 2. Navigate to a specific nearby entity by name or GUID.

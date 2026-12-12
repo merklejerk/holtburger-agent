@@ -64,6 +64,8 @@ export interface TaskHudHandle {
   markers(specs: LiveApiSchemas["HudMarkerSpec"][]): Promise<void>;
   /** Clear 3D HUD markers created under this task's namespace. */
   clearMarkers(): Promise<void>;
+  /** Set or clear the h3d outdoor navigation waypoint (compass, minimap, world map). */
+  setWaypoint?(waypoint: LiveApiSchemas["HudWaypointInput"] | null): Promise<void>;
 }
 
 /** Execution context injected into every task worker. */

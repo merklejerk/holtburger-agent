@@ -2150,7 +2150,7 @@ export interface components {
             /**
              * Format: float
              * @description Maximum downward step/drop height in meters admitted per step (default `1.5`, retail
-             *      grounded step-down; finite in `[0.5, 32.0]`). Drops `> 1.5m` are never string-pulled
+             *      grounded step-down; finite in `[0.5, 48.0]`). Drops `> 1.5m` are never string-pulled
              *      across open air and emit explicit lip -> landing waypoint pairs.
              * @default null
              */
@@ -2436,7 +2436,7 @@ export interface components {
          * @enum {string}
          */
         AutoMergeStatus: "completed" | "rejected" | "stopped";
-        BusyOperationKind: ("use" | "use-with-target" | "spell-cast" | "buy" | "sell") | "housing-purchase" | "housing-maintenance" | "housing-management";
+        BusyOperationKind: ("use" | "use-with-target" | "spell-cast" | "buy" | "sell") | "housing-purchase" | "housing-maintenance" | "housing-management" | "recall";
         /** @description Settlement outcome of a busy operation (`use-entity`, `cast-spell`, `recall`, `salvage`, etc.). */
         BusyOperationOutcome: {
             error?: string | null;

@@ -161,6 +161,9 @@ async function runWorker(): Promise<void> {
       async clearMarkers() {
         await client.hudClearMarkers(taskName).catch(() => {});
       },
+      async setWaypoint(waypoint) {
+        await client.hudSetWaypoint(waypoint).catch(() => {});
+      },
     },
     escalate(reason, details) {
       sendWorkerIpc({

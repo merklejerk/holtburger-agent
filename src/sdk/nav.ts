@@ -48,15 +48,12 @@ const INDOOR_CORRIDOR_CHUNK = 40;
 /** Native h3d `follow-path` supports 1..=128 waypoints; send full drop-bounded segments to avoid mid-run halts. */
 const MAX_FOLLOW_PATH_WAYPOINTS = 128;
 const OUTDOOR_MIN_SLOPE_Z = 0.76;
-const OUTDOOR_RELAXED_SLOPE_Z = 0.68;
-const OUTDOOR_SLOPE_TIERS: readonly (number | null)[] = [
-  OUTDOOR_MIN_SLOPE_Z,
-  OUTDOOR_RELAXED_SLOPE_Z,
-  null,
-];
+const OUTDOOR_RELAXED_SLOPE_Z = 0.7;
+const OUTDOOR_SLOPE_TIERS: readonly number[] = [OUTDOOR_MIN_SLOPE_Z, OUTDOOR_RELAXED_SLOPE_Z];
 const MAX_OUTDOOR_ARRIVAL_RADIUS_M = 16.0;
 const OUTDOOR_PORTAL_AVOID_RADIUS = 5.0;
-const OUTDOOR_STEEP_AVOID_RADIUS = 14.0;
+/** Slightly wider than one 24m AC terrain quad so replans route around the entire steep face. */
+const OUTDOOR_STEEP_AVOID_RADIUS = 26.0;
 const MAX_AVOID_OUTDOOR_POSITIONS = 16;
 const HORIZON_PREPLAN_DISTANCE_M = 14;
 const OUTDOOR_HORIZON_PREPLAN_DISTANCE_M = 30;
@@ -582,6 +579,7 @@ async function planLeg(
     );
 
   let preview: Awaited<ReturnType<typeof queryOutdoorPath>> | null = null;
+  let safeFrontier: LiveApiSchemas["WorldPosition"][] | null = null;
   for (const slopeZ of OUTDOOR_SLOPE_TIERS) {
     preview = await queryOutdoorPath(slopeZ);
     if (
@@ -591,6 +589,11 @@ async function planLeg(
     ) {
       break;
     }
+    // Preserve the strictest tier's closest-frontier prefix so unreachable goals don't
+    // march into steeper terrain on a relaxed fallback.
+    if (safeFrontier === null && preview.waypoints.length > 0) {
+      safeFrontier = preview.waypoints;
+    }
   }
   if (preview?.kind !== "outdoor-path") {
     return { kind: "unreachable", reason: "no-path" };
@@ -599,11 +602,13 @@ async function planLeg(
     if (preview.blockedByDoor !== null && preview.blockedByDoor !== undefined) {
       return { kind: "door", doorGuid: preview.blockedByDoor, approach: preview.waypoints };
     }
+    const frontierApproach =
+      safeFrontier ?? (preview.waypoints.length > 0 ? preview.waypoints : null);
     return {
       kind: "unreachable",
       reason: "no-path",
       ...(preview.failureReason ? { engineFailureReason: preview.failureReason } : {}),
-      ...(preview.waypoints.length > 0 ? { frontierApproach: preview.waypoints } : {}),
+      ...(frontierApproach ? { frontierApproach } : {}),
     };
   }
   return {
@@ -1436,12 +1441,28 @@ export async function navigateToPosition(
           (c) => toUint32(c.cellId) === toUint32(self.position?.landblockId ?? 0),
         );
         if (curCell) {
+          // If the current cell itself has no walkable floorPoint (e.g. strafed onto a
+          // floorless edge/ledge cell), nudge toward an adjacent cell that has a valid floor.
+          let recoveryCell = curCell;
+          if (!curCell.floorPoint) {
+            for (const portal of curCell.portals) {
+              if (portal.otherCellId == null) continue;
+              const targetId = toUint32(portal.otherCellId);
+              const neighbor = state.cfg.topology.cells.find(
+                (c) => toUint32(c.cellId) === targetId && c.floorPoint != null,
+              );
+              if (neighbor) {
+                recoveryCell = neighbor;
+                break;
+              }
+            }
+          }
           state.runtime.offMeshRecoveryUsed = true;
           await runSteer(
             ctx,
             {
               kind: "move-to",
-              destination: resolveCellFloorPosition(curCell),
+              destination: resolveCellFloorPosition(recoveryCell),
               arrivalDistance: 1.0,
               finalHeading: null,
               gait: state.cfg.gait,

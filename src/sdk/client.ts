@@ -406,6 +406,13 @@ export class LiveApiClient {
     return this.command({ kind: "hud-clear-markers", namespace }, { until: "accepted" }, signal);
   }
 
+  hudSetWaypoint(
+    waypoint: LiveApiSchemas["HudWaypointInput"] | null,
+    signal?: AbortSignal,
+  ): Promise<LiveApiSchemas["CommandResponse"]> {
+    return this.command({ kind: "hud-set-waypoint", waypoint }, { until: "accepted" }, signal);
+  }
+
   hudPlayCue(
     cue: LiveApiSchemas["HudAudioCue"],
     signal?: AbortSignal,
