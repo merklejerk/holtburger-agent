@@ -2120,6 +2120,13 @@ export interface components {
              */
             avoidCellIds: components["schemas"]["Guid"][] | null;
             /**
+             * @description When `true` (default), avoids currently visible/retained non-target world portal
+             *      trigger zones in the same dungeon landblock (portals containing `to` are automatically
+             *      exempted so routing into an intended portal alcove still succeeds).
+             * @default true
+             */
+            avoidPortals: boolean;
+            /**
              * Format: float
              * @description Horizontal capsule clearance radius in meters from walls, pillars, and balustrades
              *      (default `0.45`; finite in `[0.25, 1.0]`).

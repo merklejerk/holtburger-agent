@@ -8,6 +8,7 @@ import {
   type LoadoutSwapSession,
   resolveEffectiveCombatLoadout,
 } from "./loadout.js";
+import { navigateToEntity } from "./nav.js";
 import {
   IDENTITY_ROTATION,
   makePathGoal,
@@ -92,13 +93,19 @@ interface HostileSelectionOptions {
 }
 
 /** Return alive hostile candidates filtered and ordered from highest to lowest priority. */
-function rankHostileCandidates(
+export function rankHostileCandidates(
   entities: LiveApiSchemas["EntitySummary"][],
   options: HostileSelectionOptions,
 ): LiveApiSchemas["EntitySummary"][] {
   const now = Date.now();
   const isAttacker = (e: LiveApiSchemas["EntitySummary"]): boolean =>
     e.isTargetingSelf || Boolean(options.recentAttackers?.has(e.guid));
+  const preferredNameLower = options.preferredName?.toLowerCase() ?? null;
+  const isExplicitTarget = (e: LiveApiSchemas["EntitySummary"]): boolean =>
+    (options.preferredGuid !== undefined &&
+      options.preferredGuid !== null &&
+      e.guid === options.preferredGuid) ||
+    (preferredNameLower !== null && e.name.toLowerCase().includes(preferredNameLower));
 
   const candidates = entities.filter((e) => {
     if (e.guid === options.selfGuid || e.container !== null || e.wielder !== null) {
@@ -107,7 +114,7 @@ function rankHostileCandidates(
     if (e.isDead || !e.isHostile) {
       return false;
     }
-    if (options.defensiveOnly && !isAttacker(e)) {
+    if (options.defensiveOnly && !isAttacker(e) && !isExplicitTarget(e)) {
       return false;
     }
     if (
@@ -297,6 +304,28 @@ export interface EngageCombatResult {
 const DIRECT_SPELL_FORM_RE = /\b(bolt|wave|streak)\b/i;
 const ANY_OFFENSIVE_FORM_RE =
   /\b(arc|blast|bolt|wave|streak|nether|corrupting|destructive|blight|whirling|shock)\b/i;
+
+/**
+ * Minimum remaining target HP fraction after the opening nuke to justify casting Elemental
+ * Vulnerability (if one nuke already stripped >=35% HP, direct nukes finish the mob faster).
+ */
+export const VULN_MIN_HP_FRACTION = 0.65;
+
+/**
+ * Return true when an already-probed target still has enough HP (`> VULN_MIN_HP_FRACTION`)
+ * that casting Elemental Vulnerability will speed up the remaining kill.
+ */
+export function shouldCastVulnAfterOpeningHit(
+  hasProbedTarget: boolean,
+  healthFraction: number | null | undefined,
+): boolean {
+  if (!hasProbedTarget) {
+    return false;
+  }
+  return (
+    healthFraction !== null && healthFraction !== undefined && healthFraction > VULN_MIN_HP_FRACTION
+  );
+}
 
 function selectVulnSpellForAttack(
   knownSpells: LiveApiSchemas["SpellDefinitionView"][],
@@ -774,6 +803,7 @@ async function issueCombatSteer(
           spacing: null,
           clearanceRadius: null,
           includeDynamicDoors: true,
+          avoidPortals: true,
         },
         ctx.signal,
       )
@@ -866,6 +896,8 @@ interface CombatSessionState {
   obstructedCooldowns: Map<number, number>;
   losMissStreaks: Map<number, number>;
   engagedGuids: Set<number>;
+  /** Target GUIDs that have already received at least one opening nuke (for empirical vuln gating). */
+  probedGuids: Set<number>;
   vulnedGuids: Set<number>;
   ineffectiveKindsByTarget: Map<string, Set<DamageElement | "nether">>;
   intelByGuid: Map<number, ResolvedCreatureIntel | null>;
@@ -1017,16 +1049,32 @@ async function selectCombatTarget(
     return null;
   }
 
-  if (
-    (cfg.style === "magic" || cfg.style === "missile") &&
-    !cfg.explicitName &&
-    cfg.explicitGuid === null
-  ) {
+  // For ranged/magic styles, verify chest-height LoS (including closed doors) even on explicit
+  // targets so we never waste mana/ammo casting into walls or closed doors. For explicit targets
+  // behind a door/corner, navigate into LoS (opening doors) instead of silently dropping them.
+  if (cfg.style === "magic" || cfg.style === "missile") {
     const batch = ranked.slice(0, 16);
     const losMap = await checkTargetsLineOfSight(ctx, batch);
     if (losMap.get(primary.guid) !== false) {
       state.losMissStreaks.delete(primary.guid);
       return primary;
+    }
+
+    const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
+    if (isExplicit) {
+      const nav = await navigateToEntity(ctx, primary.guid, {
+        arrivalDistance: 4.5,
+        maxSteps: 6,
+        doorPolicy: "open-only",
+        survivalConfig: cfg.survivalConfig,
+      }).catch(() => null);
+      if (nav?.reached) {
+        state.losMissStreaks.delete(primary.guid);
+        return primary;
+      }
+      state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+      state.currentTargetGuid = null;
+      return null;
     }
 
     const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
@@ -1267,7 +1315,7 @@ function resolveMagicSpell(
   return chosen;
 }
 
-/** Dispatch a magic attack (closing if `> 24m`, opening with matching Elemental Vulnerability). */
+/** Dispatch a magic attack (closing if `> 24m`, probing with a direct nuke before optional Elemental Vulnerability). */
 async function stepMagicAttack(
   ctx: TaskContext,
   self: LiveApiSchemas["SelfView"],
@@ -1307,17 +1355,21 @@ async function stepMagicAttack(
     ctx.signal,
   );
 
-  // Open with matching Elemental Vulnerability once per target unless target is immune to non-projectile magic.
+  // Fire an opening nuke first; only cast Elemental Vulnerability on cast #2 if the target is
+  // still tanky (>65% HP left) so low-level/1-2 shot mobs never waste a cast cycle on vuln.
   let castSpellToFire = chosenSpell;
   let isVulnCast = false;
-  if (!state.vulnedGuids.has(target.guid)) {
-    state.vulnedGuids.add(target.guid);
-    if (!targetIntel?.nonProjectileMagicImmune) {
-      const vulnSpell = selectVulnSpellForAttack(cfg.knownSpells, chosenSpell, cfg.skillLevels);
-      if (vulnSpell && self.mana >= vulnSpell.baseMana) {
-        castSpellToFire = vulnSpell;
-        isVulnCast = true;
-      }
+  const hasProbedTarget = state.probedGuids.has(target.guid);
+  const evaluatingVuln = hasProbedTarget && !state.vulnedGuids.has(target.guid);
+  if (
+    evaluatingVuln &&
+    !targetIntel?.nonProjectileMagicImmune &&
+    shouldCastVulnAfterOpeningHit(hasProbedTarget, target.healthFraction)
+  ) {
+    const vulnSpell = selectVulnSpellForAttack(cfg.knownSpells, chosenSpell, cfg.skillLevels);
+    if (vulnSpell && self.mana >= vulnSpell.baseMana) {
+      castSpellToFire = vulnSpell;
+      isVulnCast = true;
     }
   }
 
@@ -1340,6 +1392,12 @@ async function stepMagicAttack(
       state.currentTargetGuid = null;
     }
     return;
+  }
+
+  if (!hasProbedTarget) {
+    state.probedGuids.add(target.guid);
+  } else if (evaluatingVuln) {
+    state.vulnedGuids.add(target.guid);
   }
 
   if (tactic === "pull" && cfg.anchorPos && self.position) {
@@ -1474,6 +1532,7 @@ export async function engageCombat(
     obstructedCooldowns: new Map(),
     losMissStreaks: new Map(),
     engagedGuids: new Set(),
+    probedGuids: new Set(),
     vulnedGuids: new Set(),
     ineffectiveKindsByTarget: new Map(),
     intelByGuid: new Map(),

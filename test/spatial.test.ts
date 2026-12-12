@@ -3,10 +3,12 @@ import {
   distance2d,
   distance3d,
   formatEntityTag,
+  formatHexId,
   formatOutdoorCoords,
   isIndoorLandblock,
   landblockBlock,
   landblockCell,
+  parseUint32Id,
   toUint32,
   worldDistance,
 } from "../src/sdk/spatial.js";
@@ -39,8 +41,21 @@ describe("spatial helpers", () => {
     expect(worldDistance(indoorA, indoorB)).toBeNull();
   });
 
-  it("formats clickable h3d entity tags and outdoor coordinates", () => {
+  it("formats clickable h3d entity tags, 4-byte hex IDs, and outdoor coordinates", () => {
+    expect(formatHexId(0x00070143)).toBe("0x00070143");
+    expect(formatHexId(0x01ae0221)).toBe("0x01AE0221");
+    expect(formatHexId(0x80000001)).toBe("0x80000001");
+    expect(formatHexId(-1)).toBe("0xFFFFFFFF");
+
+    expect(parseUint32Id("0x701F83F3")).toBe(0x701f83f3);
+    expect(parseUint32Id("0x01ae0221")).toBe(0x01ae0221);
+    expect(parseUint32Id("1881113587")).toBe(0x701f83f3);
+    expect(parseUint32Id("not-an-id")).toBeNull();
+    expect(parseUint32Id("-5")).toBeNull();
+    expect(parseUint32Id("0x100000000")).toBeNull();
+
     expect(formatEntityTag("Tusker Guard", 0x50000007)).toBe("[Tusker Guard](0x50000007)");
+    expect(formatEntityTag("Low Cell", 0x00070143)).toBe("[Low Cell](0x00070143)");
     expect(formatEntityTag("High [Bit]", 0x80000001)).toBe("[High Bit](0x80000001)");
     expect(formatEntityTag("None", 0)).toBe("None");
 

@@ -114,7 +114,8 @@ export interface CompactSelfSummary {
   manaMax: number;
   combatMode: string;
   outdoorCoords: LiveApiSchemas["OutdoorCoordsView"] | null;
-  landblockId: number | null;
+  /** Zero-padded 4-byte hex landblock/cell ID (`0xXXXXXXXX`), or `null` when unknown. */
+  landblockId: string | null;
   burden: number | null;
 }
 

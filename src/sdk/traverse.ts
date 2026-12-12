@@ -19,7 +19,7 @@ import {
   SPRINT_SURVIVAL_CONFIG,
   type SurvivalConfig,
 } from "./reflex.js";
-import { formatOutdoorCoords, isIndoorLandblock, toUint32 } from "./spatial.js";
+import { formatHexId, formatOutdoorCoords, isIndoorLandblock, toUint32 } from "./spatial.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 
 /** Combat avoidance vs. engagement posture during traversal. */
@@ -174,27 +174,36 @@ async function collectNearbyPois(
   ctx: TaskContext,
   selfGuid: number,
 ): Promise<NonNullable<EscalationPayload["nearbyPointsOfInterest"]>> {
-  const entities = await ctx.client
-    .getEntities({ maxDistance: 25, limit: 32, worldOnly: true }, ctx.signal)
-    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
-  return entities
-    .filter(
-      (e) =>
-        e.guid !== selfGuid &&
-        !e.isDead &&
-        (e.category === "door" ||
-          e.category === "portal" ||
-          e.category === "npc" ||
-          e.category === "chest" ||
-          /lever|switch|button|gate/i.test(e.name)),
-    )
-    .slice(0, 6)
-    .map((e) => ({
-      guid: e.guid,
-      name: e.name,
-      category: e.category,
-      distance: Number((e.distanceToSelf ?? 0).toFixed(1)),
-    }));
+  const [entities, widePortals] = await Promise.all([
+    ctx.client
+      .getEntities({ maxDistance: 25, limit: 32, worldOnly: true }, ctx.signal)
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+    // Include wider-range portals (up to 90m) so walled fort/compound entrances surface on goal-unreachable.
+    ctx.client
+      .getEntities({ category: "portal", maxDistance: 90, limit: 6, worldOnly: true }, ctx.signal)
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+  ]);
+  const seen = new Set<number>();
+  const combined: LiveApiSchemas["EntitySummary"][] = [];
+  for (const e of [...entities, ...widePortals]) {
+    if (e.guid === selfGuid || e.isDead || seen.has(e.guid)) continue;
+    if (
+      e.category === "door" ||
+      e.category === "portal" ||
+      e.category === "npc" ||
+      e.category === "chest" ||
+      /lever|switch|button|gate/i.test(e.name)
+    ) {
+      seen.add(e.guid);
+      combined.push(e);
+    }
+  }
+  return combined.slice(0, 8).map((e) => ({
+    guid: e.guid,
+    name: e.name,
+    category: e.category,
+    distance: Number((e.distanceToSelf ?? 0).toFixed(1)),
+  }));
 }
 
 /**
@@ -385,6 +394,7 @@ async function buildAndEmitEscalation(
   survivalConfig: SurvivalConfig,
   totalSteps: number,
   allIncidents: NavIncident[],
+  remainingDests: readonly LiveApiSchemas["WorldPosition"][],
   watchFailureCode?: EscalationCode,
 ): Promise<EscalationPayload> {
   const self = await ctx.client.getSelf(ctx.signal).catch(() => null);
@@ -394,12 +404,18 @@ async function buildAndEmitEscalation(
   const pois = self ? await collectNearbyPois(ctx, self.guid) : [];
   const shouldHold = policy.holdOnEscalate ?? indoor;
 
+  const failingDest = remainingDests[0];
+  const effectiveGoalLabel =
+    failingDest && remainingDests.length > 1
+      ? `${isIndoorLandblock(failingDest.landblockId) ? "indoor cell" : "waypoint"} ${formatHexId(failingDest.landblockId)} (en route to ${options.goalLabel})`
+      : options.goalLabel;
+
   const payload: EscalationPayload = {
     code: watchFailureCode ?? escalationCodeForNav(nav),
     state: shouldHold ? "holding" : "exited",
     ...(nav.engineFailureReason ? { engineReason: nav.engineFailureReason } : {}),
     position: { cellId, outdoorCoords },
-    remainingGoal: options.goalLabel,
+    remainingGoal: effectiveGoalLabel,
     ...(nav.blockingDoorGuid !== undefined ? { blockingDoorGuid: nav.blockingDoorGuid } : {}),
     ...(nav.blockingGuids?.length ? { blockingHostileGuids: nav.blockingGuids } : {}),
     ...(pois.length > 0 ? { nearbyPointsOfInterest: pois } : {}),
@@ -407,11 +423,12 @@ async function buildAndEmitEscalation(
   };
 
   const engineSuffix = nav.engineFailureReason ? `:${nav.engineFailureReason}` : "";
-  const doorSuffix = nav.blockingDoorGuid !== undefined ? ` [door: ${nav.blockingDoorGuid}]` : "";
+  const doorSuffix =
+    nav.blockingDoorGuid !== undefined ? ` [door: ${formatHexId(nav.blockingDoorGuid)}]` : "";
   const hostilesSuffix = nav.blockingGuids?.length
-    ? ` [hostiles: ${nav.blockingGuids.join(", ")}]`
+    ? ` [hostiles: ${nav.blockingGuids.map(formatHexId).join(", ")}]`
     : "";
-  const reasonText = `Failed to reach ${options.goalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${doorSuffix}${hostilesSuffix}`;
+  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${doorSuffix}${hostilesSuffix}`;
 
   await escalateWithPayload(
     ctx,
@@ -631,6 +648,7 @@ export async function traverse(
       survivalConfig,
       totalSteps,
       allIncidents,
+      remainingDests,
       watchFailureCode,
     );
 

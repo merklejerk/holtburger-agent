@@ -7,8 +7,11 @@ import {
   engageCombat,
   findLoSCoverDestination,
   inferCombatStyle,
+  rankHostileCandidates,
   resolveCombatTactic,
   selectOffensiveSpell,
+  shouldCastVulnAfterOpeningHit,
+  VULN_MIN_HP_FRACTION,
 } from "../src/sdk/combat.js";
 import { distance2d } from "../src/sdk/spatial.js";
 import type { ResolvedCreatureIntel } from "../src/sdk/weaknesses.js";
@@ -28,6 +31,39 @@ describe("dynamic combat positioning", () => {
     expect(resolveCombatTactic("magic", "auto", 5, false)).toBe("kite");
     expect(resolveCombatTactic("magic", "stand", 5, true)).toBe("stand");
     expect(resolveCombatTactic("missile", "pull", 1, false)).toBe("pull");
+  });
+
+  it("retains an explicit --target even when defensiveOnly is enabled", () => {
+    const boss = makeEntity({
+      guid: 9001,
+      name: "Apostate Nexus Master",
+      isHostile: true,
+      isTargetingSelf: false,
+      distanceToSelf: 12,
+    });
+    const bystander = makeEntity({
+      guid: 9002,
+      name: "Apostate Servant",
+      isHostile: true,
+      isTargetingSelf: false,
+      distanceToSelf: 8,
+    });
+
+    const byGuid = rankHostileCandidates([boss, bystander], {
+      selfGuid: 1,
+      preferredGuid: 9001,
+      maxDistance: 30,
+      defensiveOnly: true,
+    });
+    expect(byGuid.map((e) => e.guid)).toEqual([9001]);
+
+    const byName = rankHostileCandidates([boss, bystander], {
+      selfGuid: 1,
+      preferredName: "Nexus Master",
+      maxDistance: 30,
+      defensiveOnly: true,
+    });
+    expect(byName.map((e) => e.guid)).toEqual([9001]);
   });
 
   it("restricts indoor safe candidates to visited cells and empty 1-hop neighbors", () => {
@@ -296,7 +332,13 @@ describe("dynamic combat positioning", () => {
         getSelfSheet: vi.fn(async () => null),
         getSelection: vi.fn(async () => ({ guid: null })),
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
-        getEntities: vi.fn(async () => (++scanCount === 1 ? [flaggedTarget] : [])),
+        getEntities: vi.fn(async () => {
+          scanCount++;
+          if (scanCount === 1) return [flaggedTarget];
+          // Keep mob alive and tanky (>65% HP) on scan 2 so cast #2 would normally trigger Vulnerability.
+          if (scanCount === 2) return [{ ...flaggedTarget, healthFraction: 0.9 }];
+          return [];
+        }),
         getEntityDetail: vi.fn(async () => ({
           ...flaggedTarget,
           isDead: true,
@@ -316,8 +358,8 @@ describe("dynamic combat positioning", () => {
     });
 
     await engageCombat(ctx, { singleOnly: true, tactic: "stand", maxRange: 30 });
-    // First cast must be the offensive spell (301), NOT Vulnerability (302).
-    expect(castIds).toEqual([301]);
+    // Both opening cast and post-probe cast #2 must stay on the offensive spell (301), never Vulnerability (302).
+    expect(castIds).toEqual([301, 301]);
   });
 
   it("never picks Blade Vulnerability Other as an offensive spell and never casts into known immunity", () => {
@@ -484,5 +526,19 @@ describe("dynamic combat positioning", () => {
     });
     expect(res.kills).toBe(1);
     expect(castTargets).toEqual([911]);
+  });
+
+  it("gates Elemental Vulnerability on remaining target HP after the opening nuke", () => {
+    // Opening cast (unprobed) always fires a direct nuke first.
+    expect(shouldCastVulnAfterOpeningHit(false, 1.0)).toBe(false);
+    expect(shouldCastVulnAfterOpeningHit(false, null)).toBe(false);
+
+    // Probed target still tanky (> VULN_MIN_HP_FRACTION) -> cast Vulnerability on cast #2.
+    expect(shouldCastVulnAfterOpeningHit(true, VULN_MIN_HP_FRACTION + 0.05)).toBe(true);
+
+    // Probed target chunked to/below threshold (low-level / 1-2 shot mob) or unknown HP -> skip Vulnerability.
+    expect(shouldCastVulnAfterOpeningHit(true, VULN_MIN_HP_FRACTION)).toBe(false);
+    expect(shouldCastVulnAfterOpeningHit(true, 0.25)).toBe(false);
+    expect(shouldCastVulnAfterOpeningHit(true, null)).toBe(false);
   });
 });

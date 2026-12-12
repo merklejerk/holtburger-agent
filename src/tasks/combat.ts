@@ -4,7 +4,7 @@ import {
   engageCombat,
   formatEntityTag,
   parseNumberArg,
-  toUint32,
+  parseUint32Id,
 } from "../sdk/index.js";
 
 function parseTacticArg(value: string | boolean | undefined): CombatTactic {
@@ -20,7 +20,7 @@ export default defineTask({
     "Fight selected target or nearby hostiles with concurrent move-while-casting (--mode melee|missile|magic --tactic auto|kite|pull|stand --target <name|guid> --range 30 --spell <name> --single --defensive --no-swap --no-summon)",
   async run(ctx, args) {
     const targetArg = typeof args.target === "string" ? args.target : null;
-    const explicitGuid = targetArg && /^\d+$/.test(targetArg) ? toUint32(Number(targetArg)) : null;
+    const explicitGuid = targetArg ? parseUint32Id(targetArg) : null;
     const explicitName = targetArg && explicitGuid === null ? targetArg : null;
 
     const result = await engageCombat(ctx, {

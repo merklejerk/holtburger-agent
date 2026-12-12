@@ -20,6 +20,7 @@ import {
   upsertLoadoutItem,
   whitelistEquippedLoadout,
 } from "../sdk/loadout.js";
+import { formatHexId, parseUint32Id } from "../sdk/spatial.js";
 import {
   createStateStore,
   resolveStateIdentity,
@@ -405,10 +406,11 @@ function parseStateScope(raw: string | boolean | undefined, fallback: StateScope
 }
 
 function parseNumericId(raw: string | undefined, label: string): number {
-  if (!raw || !/^(?:0x[0-9a-f]+|\d+)$/i.test(raw.trim())) {
+  const parsed = raw !== undefined ? parseUint32Id(raw) : null;
+  if (parsed === null) {
     throw new Error(`Expected numeric ${label} (decimal or 0xHEX), got "${raw ?? ""}".`);
   }
-  return Number(raw.trim()) >>> 0;
+  return parsed;
 }
 
 async function cmdWeakness(
@@ -559,7 +561,7 @@ async function cmdLoadout(
       const inspected = await inspectItemForLoadout(client, guid, { preferred });
       if (!inspected) {
         throw new Error(
-          `Item ${guid} could not be classified as a weapon, ammo stack, shield, or summoning essence.`,
+          `Item ${formatHexId(guid)} could not be classified as a weapon, ammo stack, shield, or summoning essence.`,
         );
       }
       const next = upsertLoadoutItem(loadCharacterLoadout(state), inspected);

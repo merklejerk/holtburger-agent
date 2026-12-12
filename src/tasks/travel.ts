@@ -7,12 +7,15 @@ import {
   ensureCombatMode,
   enterPortal,
   formatEntityTag,
+  formatHexId,
   formatOutdoorCoords,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
+  navigateToEntity,
   PausedInterruptedError,
   parseNumberArg,
+  parseUint32Id,
   resolveCellFloorPosition,
   resolveOutdoorCoords,
   runSteer,
@@ -31,7 +34,10 @@ function formatNavIncidents(incidents?: NavIncident[]): string {
   if (!incidents || incidents.length === 0) return "";
   const preview = incidents
     .slice(0, 4)
-    .map((inc) => `${inc.kind}(${inc.detail})@${inc.cellId} ${(inc.elapsedMs / 1000).toFixed(1)}s`)
+    .map(
+      (inc) =>
+        `${inc.kind}(${inc.detail})@${formatHexId(inc.cellId)} ${(inc.elapsedMs / 1000).toFixed(1)}s`,
+    )
     .join(", ");
   const more = incidents.length > 4 ? ` +${incidents.length - 4} more` : "";
   return ` [${incidents.length} nav issues: ${preview}${more}]`;
@@ -216,13 +222,11 @@ export default defineTask({
     const cellIds = rawCellsArg
       ? rawCellsArg
           .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map((part) => toUint32(Number(part)))
-          .filter((id) => Number.isFinite(id) && id > 0)
+          .map((part) => parseUint32Id(part))
+          .filter((id): id is number => id !== null && id > 0)
       : [];
     const useFirstArg = typeof args["use-first"] === "string" ? args["use-first"].trim() : "";
-    const useFirstGuid = /^\d+$/.test(useFirstArg) ? toUint32(Number(useFirstArg)) : null;
+    const useFirstGuid = useFirstArg ? parseUint32Id(useFirstArg) : null;
 
     const combat = parseCombatPosture(args.combat);
     const doors = parseDoorPolicy(args.doors);
@@ -259,10 +263,43 @@ export default defineTask({
 
       try {
         // Optional atomic pre-travel interaction (e.g. pulling a timed lever immediately before sprinting).
+        // Navigate into the target's room first so AC's raw use-entity never walks straight into a wall.
         if (useFirstGuid !== null && !usedFirst) {
-          ctx.hud.setProgress([`- [ ] Using entity **${useFirstGuid}** before travel...`]);
-          const self = await ctx.client.getSelf(ctx.signal);
-          await ensureCombatMode(ctx, self.combatMode, "peace", 3_000);
+          const useFirstHex = formatHexId(useFirstGuid);
+          ctx.hud.setProgress([
+            `- [ ] Moving to & using entity **${useFirstHex}** before travel...`,
+          ]);
+          const [self, entities] = await Promise.all([
+            ctx.client.getSelf(ctx.signal),
+            ctx.client.getEntities({ limit: 200, worldOnly: true }, ctx.signal).catch(() => []),
+          ]);
+          const targetEntity = entities.find((e) => toUint32(e.guid) === useFirstGuid) ?? null;
+          if (!targetEntity) {
+            ctx.escalate(`Cannot use entity ${useFirstHex}: not visible in current PVS.`);
+            return { summary: `Entity ${useFirstHex} not found in PVS` };
+          }
+          const sameCell =
+            self.position &&
+            targetEntity.position &&
+            toUint32(self.position.landblockId) === toUint32(targetEntity.position.landblockId);
+          const dist = targetEntity.distanceToSelf ?? 999;
+          if (dist > 3.5 || !sameCell) {
+            const navRes = await navigateToEntity(ctx, useFirstGuid, {
+              arrivalDistance: 2.5,
+              maxSteps: 20,
+              doorPolicy: doors,
+              maxDropHeight,
+              gait,
+            });
+            if (!navRes.reached) {
+              ctx.escalate(
+                `Failed to reach --use-first entity ${targetEntity.name} (${navRes.reason}).`,
+              );
+              return { summary: `Failed to reach ${targetEntity.name} (${navRes.reason})` };
+            }
+          }
+          const freshSelf = await ctx.client.getSelf(ctx.signal);
+          await ensureCombatMode(ctx, freshSelf.combatMode, "peace", 3_000);
           for (let attempt = 0; attempt < 2; attempt++) {
             const res = await ctx.client
               .command(
@@ -286,12 +323,14 @@ export default defineTask({
           for (const id of cellIds) {
             const cell = topology.cells.find((c) => toUint32(c.cellId) === id);
             if (!cell) {
-              ctx.escalate(`Indoor cell ${id} not found in current landblock.`);
-              return { summary: `Cell ${id} not found` };
+              ctx.escalate(`Indoor cell ${formatHexId(id)} not found in current landblock.`);
+              return { summary: `Cell ${formatHexId(id)} not found` };
             }
             destinations.push(resolveCellFloorPosition(cell));
           }
-          const label = `indoor cell ${cellIds[cellIds.length - 1]}`;
+          const lastCellId = cellIds[cellIds.length - 1];
+          const label =
+            lastCellId !== undefined ? `indoor cell ${formatHexId(lastCellId)}` : "indoor cell";
           return runTraverseAndFinalize(ctx, destinations, {
             goalLabel: label,
             policy,
@@ -333,7 +372,7 @@ export default defineTask({
             { maxDistance: 200, limit: 200, worldOnly: true },
             ctx.signal,
           );
-          const numericGuid = /^\d+$/.test(entityArg) ? toUint32(Number(entityArg)) : null;
+          const numericGuid = parseUint32Id(entityArg);
           const target =
             numericGuid !== null
               ? entities.find((e) => toUint32(e.guid) === numericGuid)

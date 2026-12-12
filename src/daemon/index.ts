@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiClient } from "../sdk/client.js";
 import { hasSameFloorHostile } from "../sdk/combat.js";
+import { createStateStore } from "../sdk/state.js";
 import { HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
@@ -38,6 +39,58 @@ function removeDaemonRecordIfOwned(rootDir: string): void {
   }
 }
 
+const STREAM_EMOTE_COOLDOWN_MS = 45_000;
+const STREAM_EMOTE_TOKENS = ["cheer", "ymca"] as const;
+
+function isStreamModeEnabled(bridge: LiveApiBridge | null): boolean {
+  const store = createStateStore({
+    identity: {
+      worldName: bridge?.info?.worldName ?? null,
+      characterName: bridge?.self?.name ?? null,
+      characterGuid: bridge?.self?.guid ?? null,
+    },
+  });
+  const charPrefs = store.hasScope("character")
+    ? store.get<{ streamMode?: boolean }>("character", "prefs")
+    : null;
+  if (typeof charPrefs?.streamMode === "boolean") {
+    return charPrefs.streamMode;
+  }
+  return store.get<{ streamMode?: boolean }>("global", "prefs")?.streamMode === true;
+}
+
+/**
+ * Create a rate-limited post-task celebration hook for stream mode.
+ * Fires a verified one-shot soul-emote only when idle in peace mode after notable milestones.
+ */
+function createStreamMilestoneCelebrator(deps: {
+  client: LiveApiClient;
+  getBridge: () => LiveApiBridge | null;
+  isIdle: () => boolean;
+}): (taskName: string, data?: Record<string, unknown>) => Promise<void> {
+  let lastEmoteAt = 0;
+  let emoteIndex = 0;
+  return async (taskName, data) => {
+    const bridge = deps.getBridge();
+    if (!isStreamModeEnabled(bridge)) return;
+    const now = Date.now();
+    if (now - lastEmoteAt < STREAM_EMOTE_COOLDOWN_MS) return;
+    if (!deps.isIdle()) return;
+    if (bridge?.info?.lifecycle !== "in-world" || bridge.self?.combatMode !== "peace") {
+      return;
+    }
+    const bigCombatWin = taskName === "combat" && Number(data?.kills ?? 0) >= 3;
+    const rareLootWin =
+      taskName === "loot" && Array.isArray(data?.raresLooted) && data.raresLooted.length > 0;
+    if (!bigCombatWin && !rareLootWin) return;
+    lastEmoteAt = now;
+    const token = STREAM_EMOTE_TOKENS[emoteIndex++ % STREAM_EMOTE_TOKENS.length] ?? "cheer";
+    await deps.client
+      .command({ kind: "chat", action: { kind: "soul-emote", token } }, { until: "accepted" })
+      .catch(() => {});
+  };
+}
+
 async function main(): Promise<void> {
   const rootDir = getRootDir();
   const rawUrl = process.env.HOLTBURGER_URL?.trim();
@@ -62,11 +115,17 @@ async function main(): Promise<void> {
     ]);
   };
 
-  const supervisor = new TaskSupervisor({
+  let bridge: LiveApiBridge | null = null;
+  const supervisor: TaskSupervisor = new TaskSupervisor({
     rootDir,
     inbox,
     hud,
     stopInGame,
+    onTaskCompleted: createStreamMilestoneCelebrator({
+      client,
+      getBridge: () => bridge,
+      isIdle: () => supervisor.mode === "standby" && !supervisor.isPaused(),
+    }),
   });
 
   if (initialMultiplayer) {
@@ -81,7 +140,7 @@ async function main(): Promise<void> {
     inFlight: false,
   };
 
-  const bridge = new LiveApiBridge(apiUrl, client, {
+  const liveBridge = new LiveApiBridge(apiUrl, client, {
     onConnected: (info) => {
       hud.setCapabilities(info.capabilities);
       void (async () => {
@@ -101,15 +160,16 @@ async function main(): Promise<void> {
       // Auto-reconnect runs inside LiveApiBridge.
     },
     onEvent: (envelope) => {
-      void handleLiveApiEvent(envelope, client, bridge, inbox, supervisor, hud, standbyDefense);
+      void handleLiveApiEvent(envelope, client, liveBridge, inbox, supervisor, hud, standbyDefense);
     },
   });
+  bridge = liveBridge;
 
   const { server, listen } = createDaemonServer({
     apiUrl,
     startedAt,
     client,
-    bridge,
+    bridge: liveBridge,
     inbox,
     supervisor,
     onShutdown: async () => {
@@ -127,7 +187,7 @@ async function main(): Promise<void> {
     await hud.clearMarkers(null);
     await hud.clearStatus();
     await hud.printLocal("holtburger-agent detached.");
-    bridge.stop();
+    liveBridge.stop();
     removeDaemonRecordIfOwned(rootDir);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     process.exit(0);
@@ -146,7 +206,7 @@ async function main(): Promise<void> {
     startedAt,
   });
 
-  await bridge.start();
+  await liveBridge.start();
 }
 
 interface StandbyDefenseState {
@@ -247,7 +307,7 @@ async function handleLiveApiEvent(
 
     case "vitals-updated": {
       // Automatic standby self-defense: when idle (not paused, no active task) and actively
-      // taking damage from a same-floor hostile (or critically low HP), launch single-target
+      // taking damage (or low HP) with a reachable same-floor hostile, launch single-target
       // defensive combat. Avoid hijacking chained commands right after a task finishes.
       const now = Date.now();
       if (
@@ -304,7 +364,7 @@ async function handleLiveApiEvent(
           targetingOnly: true,
           recentAttackers,
         });
-        if (!hasSameFloorAttacker && !criticalHealth) {
+        if (!hasSameFloorAttacker) {
           return;
         }
         standbyDefense.lastTriggeredAt = now;

@@ -14,23 +14,33 @@ import {
   runSurvivalReflex,
 } from "../sdk/index.js";
 
-const FULL_BUFF_SCHOOLS = new Set(["creatureenchantment", "lifemagic", "itemenchantment"]);
+const PLAYER_BUFF_SCHOOLS = new Set(["creatureenchantment", "lifemagic"]);
 
 const BASIC_BUFF_PATTERNS = [
-  /strength/i,
-  /endurance/i,
-  /coordination/i,
-  /quickness/i,
-  /focus/i,
-  /willpower|self/i,
-  /armor/i,
-  /impervious/i,
-  /regeneration/i,
-  /rejuvenation/i,
-  /mana renewal/i,
+  /\bstrength\b/i,
+  /\bendurance\b/i,
+  /\bcoordination\b/i,
+  /\bquickness\b/i,
+  /\bfocus\b/i,
+  /\bwillpower\b/i,
+  /\barmor\s+(self|other)\b/i,
+  /\bregeneration\b/i,
+  /\brejuvenation\b/i,
+  /\bmana renewal\b/i,
 ];
 
-function selectCandidateBuffs(
+const FULL_BUFF_PATTERNS = [
+  ...BASIC_BUFF_PATTERNS,
+  /\b(acid|bludgeoning|cold|fire|lightning|piercing|slashing) protection\b/i,
+  /\binvulnerability\b/i,
+  /\bimpregnability\b/i,
+  /\bmagic resistance\b/i,
+  /\b(war magic|void magic|life magic|creature enchantment|item enchantment|mana conversion) mastery\b/i,
+  /\barcane enlightenment\b/i,
+  /\bsummoning mastery\b/i,
+];
+
+export function selectCandidateBuffs(
   knownSpells: LiveApiSchemas["SpellDefinitionView"][],
   options: {
     isOtherTarget: boolean;
@@ -53,10 +63,11 @@ function selectCandidateBuffs(
       const lower = spell.name.toLowerCase();
       return options.explicitTerms.some((term) => lower.includes(term));
     }
-    if (options.profile === "full") {
-      return FULL_BUFF_SCHOOLS.has(normalizeSchoolKey(spell.school));
+    if (!PLAYER_BUFF_SCHOOLS.has(normalizeSchoolKey(spell.school))) {
+      return false;
     }
-    return BASIC_BUFF_PATTERNS.some((pat) => pat.test(spell.name));
+    const patterns = options.profile === "full" ? FULL_BUFF_PATTERNS : BASIC_BUFF_PATTERNS;
+    return patterns.some((pat) => pat.test(spell.name));
   });
 
   // Prefer self-target versions when buffing self, highest castable power per spell category.

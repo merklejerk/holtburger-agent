@@ -32,7 +32,7 @@ export const SUMMON_RECHARGE_THRESHOLD = 2;
 export const SUMMON_DESTROY_GUARD_CHARGES = 1;
 
 /** Maximum target distance (m) for dropping a stationary summon so it spawns inside aggro range. */
-export const SUMMON_MAX_TARGET_DISTANCE_M = 16;
+export const SUMMON_MAX_TARGET_DISTANCE_M = 24;
 
 /** Canonical combat stance / weapon style shared across loadout and combat modules. */
 export type CombatStyle = "melee" | "missile" | "magic";

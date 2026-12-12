@@ -4,6 +4,7 @@ import {
   getOwnedInventoryItems,
   PausedInterruptedError,
   parseNumberArg,
+  parseUint32Id,
   type TaskContext,
 } from "../sdk/index.js";
 
@@ -11,8 +12,8 @@ function findOwnedItem(
   items: LiveApiSchemas["InventoryItemView"][],
   query: string,
 ): LiveApiSchemas["InventoryItemView"] | null {
-  if (/^\d+$/.test(query)) {
-    const guid = Number(query);
+  const guid = parseUint32Id(query);
+  if (guid !== null) {
     return items.find((i) => i.guid === guid) ?? null;
   }
   const needle = query.toLowerCase();

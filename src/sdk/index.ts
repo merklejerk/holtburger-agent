@@ -8,6 +8,8 @@ export {
   hasSameFloorHostile,
   inferCombatStyle,
   selectOffensiveSpell,
+  shouldCastVulnAfterOpeningHit,
+  VULN_MIN_HP_FRACTION,
 } from "./combat.js";
 export {
   type CharacterLoadout,
@@ -58,6 +60,7 @@ export {
 } from "./nav.js";
 export {
   DEFAULT_SURVIVAL_CONFIG,
+  evaluateSurvivalReflex,
   loadSurvivalResources,
   runSurvivalReflex,
   type SurvivalConfig,
@@ -67,9 +70,11 @@ export {
   distance2d,
   distance3d,
   formatEntityTag,
+  formatHexId,
   formatOutdoorCoords,
   isIndoorLandblock,
   landblockBlock,
+  parseUint32Id,
   toUint32,
   worldDistance,
 } from "./spatial.js";

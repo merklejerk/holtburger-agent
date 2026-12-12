@@ -66,14 +66,35 @@ export function worldDistance(
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-/** Format a non-zero decimal GUID as an h3d clickable entity link: `[Label](0xHEX)`. */
+/** Format an unsigned 32-bit AC identifier (landblockId, cellId, or entity GUID) as 4-byte uppercase hex (`0xXXXXXXXX`). */
+export function formatHexId(value: number): string {
+  return `0x${toUint32(value).toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+/**
+ * Parse a decimal (`1881113587`) or 0x-prefixed hex (`0x701F83F3`) unsigned 32-bit AC identifier.
+ * Returns `null` for empty, negative, out-of-range, or non-integer strings.
+ */
+export function parseUint32Id(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^(?:0[xX][0-9a-fA-F]{1,8}|\d+)$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffff_ffff) {
+    return null;
+  }
+  return toUint32(parsed);
+}
+
+/** Format a non-zero decimal GUID as an h3d clickable entity link: `[Label](0xXXXXXXXX)`. */
 export function formatEntityTag(label: string, guid: number): string {
   const unsigned = toUint32(guid);
   if (unsigned === 0) {
     return label;
   }
   const safeLabel = label.replace(/[[\]]/g, "");
-  return `[${safeLabel}](0x${unsigned.toString(16).toUpperCase()})`;
+  return `[${safeLabel}](${formatHexId(unsigned)})`;
 }
 
 /** Format outdoor AC coordinates into a clickable h3d waypoint string (e.g. `42.3N, 15.8E`). */

@@ -7,6 +7,7 @@ import type {
   WaitResponse,
 } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import { formatHexId } from "../sdk/spatial.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
 import type { InboxQueue } from "./inbox.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
@@ -154,7 +155,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
               : null,
           pyreals: self.pyreals ?? null,
           outdoorCoords: self.outdoorCoords ?? null,
-          landblockId: self.position ? `0x${(self.position.landblockId >>> 0).toString(16)}` : null,
+          landblockId: self.position ? formatHexId(self.position.landblockId) : null,
           confirmation: self.confirmation ?? null,
         }
       : null,

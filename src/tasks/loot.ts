@@ -1,12 +1,46 @@
 import {
   BotPausedError,
+  DEFAULT_SURVIVAL_CONFIG,
   defineTask,
   ensureCombatMode,
+  evaluateSurvivalReflex,
   LiveApiError,
+  loadSurvivalResources,
   navigateToEntity,
   PausedInterruptedError,
   parseNumberArg,
+  runSurvivalReflex,
+  type SurvivalResources,
+  type TaskContext,
 } from "../sdk/index.js";
+
+/**
+ * Run survival reflexes if vitals are low while looting a corpse, closing the world container
+ * beforehand (ACE rejects casts with "You're too busy!" while a container is open) and restoring
+ * peace mode + reopening the corpse afterward so pickup continues cleanly.
+ */
+async function healAndReopenCorpseIfNeeded(
+  ctx: TaskContext,
+  resources: SurvivalResources,
+  corpseGuid: number,
+): Promise<void> {
+  const curSelf = await ctx.client.getSelf(ctx.signal);
+  const decision = evaluateSurvivalReflex(curSelf, resources, DEFAULT_SURVIVAL_CONFIG);
+  if (decision.kind === "none") {
+    return;
+  }
+  await ctx.client
+    .command({ kind: "close-container", guid: corpseGuid }, { until: "accepted" }, ctx.signal)
+    .catch(() => {});
+  await runSurvivalReflex(ctx, curSelf, resources, DEFAULT_SURVIVAL_CONFIG);
+  const postSelf = await ctx.client.getSelf(ctx.signal);
+  await ensureCombatMode(ctx, postSelf.combatMode, "peace", 3_000);
+  await ctx.client.command(
+    { kind: "use-entity", guid: corpseGuid, unrestricted: false },
+    { until: "settled", timeoutMs: 5_000 },
+    ctx.signal,
+  );
+}
 
 export default defineTask({
   name: "loot",
@@ -18,7 +52,10 @@ export default defineTask({
     const raresOnly = args.rares === true;
     const ownOnly = args.own === true;
 
-    const self = await ctx.client.getSelf(ctx.signal);
+    const [self, survivalResources] = await Promise.all([
+      ctx.client.getSelf(ctx.signal),
+      loadSurvivalResources(ctx),
+    ]);
     const selfName = (self.name ?? "").toLowerCase();
 
     const entities = await ctx.client.getEntities(
@@ -91,6 +128,7 @@ export default defineTask({
 
         for (const item of toLoot) {
           await ctx.checkpoint();
+          await healAndReopenCorpseIfNeeded(ctx, survivalResources, corpse.guid);
           const pickRes = await ctx.client.command(
             { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
             { until: "settled", timeoutMs: 4_000 },

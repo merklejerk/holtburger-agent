@@ -9,6 +9,7 @@ import {
   getOwnedInventoryItems,
   highestPowerPerCategory,
 } from "../src/sdk/spell-helpers.js";
+import { selectCandidateBuffs } from "../src/tasks/buff.js";
 import { makeInventoryItem, makeSpellDef } from "./helpers.js";
 
 function makeSpell(
@@ -191,5 +192,74 @@ describe("spell-helpers", () => {
     const tooHigh = makeSpellDef({ id: 2, name: "Incantation", school: "LifeMagic", power: 400 });
 
     expect(filterSpellsBySkill([castable, tooHigh], levels).map((s) => s.id)).toEqual([1]);
+  });
+
+  it("filters buff profiles cleanly without queuing ItemEnchantment or obscure augmentation spells", () => {
+    const spells = [
+      makeSpellDef({
+        id: 1,
+        name: "Incantation of Strength Self",
+        school: "CreatureEnchantment",
+        category: 1,
+        power: 400,
+        isBeneficial: true,
+        duration: 5400,
+        castingRoute: "self-target",
+      }),
+      makeSpellDef({
+        id: 2,
+        name: "Incantation of Acid Protection Self",
+        school: "LifeMagic",
+        category: 101,
+        power: 400,
+        isBeneficial: true,
+        duration: 5400,
+        castingRoute: "self-target",
+      }),
+      makeSpellDef({
+        id: 3,
+        name: "Augmented Stamina I",
+        school: "LifeMagic",
+        category: 613,
+        power: 1,
+        isBeneficial: true,
+        duration: 510,
+        castingRoute: "self-target",
+      }),
+      makeSpellDef({
+        id: 4,
+        name: "Incantation of Strengthen Lock",
+        school: "ItemEnchantment",
+        category: 192,
+        power: 400,
+        isBeneficial: true,
+        duration: 300,
+        castingRoute: "selected-target",
+      }),
+      makeSpellDef({
+        id: 5,
+        name: "Incantation of Cooking Mastery Self",
+        school: "CreatureEnchantment",
+        category: 77,
+        power: 400,
+        isBeneficial: true,
+        duration: 5400,
+        castingRoute: "self-target",
+      }),
+    ];
+
+    const basic = selectCandidateBuffs(spells, {
+      isOtherTarget: false,
+      profile: "basic",
+      explicitTerms: [],
+    });
+    expect(basic.map((s) => s.id)).toEqual([1]);
+
+    const full = selectCandidateBuffs(spells, {
+      isOtherTarget: false,
+      profile: "full",
+      explicitTerms: [],
+    });
+    expect(full.map((s) => s.id)).toEqual([2, 1]);
   });
 });

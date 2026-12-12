@@ -452,7 +452,9 @@ async function planLeg(
     excludePortalGuid: number | undefined;
   },
 ): Promise<PlannedLeg> {
-  if (params.indoor) {
+  // Only invoke indoor-path when self is actually inside an indoor EnvCell; if self is
+  // still outdoors approaching an indoor town shop/tower NPC, fall through to outdoor-path.
+  if (params.indoor && isIndoorLandblock(selfPos.landblockId)) {
     const fullCorridor = params.topology
       ? findIndoorCellCorridor(
           params.topology.cells,
@@ -491,6 +493,7 @@ async function planLeg(
         spacing: null,
         clearanceRadius: null,
         includeDynamicDoors: true,
+        avoidPortals: true,
       },
       ctx.signal,
     );
@@ -511,6 +514,7 @@ async function planLeg(
           spacing: null,
           clearanceRadius: null,
           includeDynamicDoors: true,
+          avoidPortals: true,
         },
         ctx.signal,
       );

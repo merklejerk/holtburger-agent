@@ -34,6 +34,7 @@ interface SupervisorDeps {
   hud: HudController;
   stopInGame: () => Promise<void>;
   spawner?: WorkerSpawner;
+  onTaskCompleted?: (taskName: string, data?: Record<string, unknown>) => Promise<void>;
 }
 
 /** Resolve a task name (e.g. `combat` -> `src/tasks/combat.ts`) or direct `.ts` file path. */
@@ -125,6 +126,10 @@ export class TaskSupervisor {
   private readonly hud: HudController;
   private readonly stopInGame: () => Promise<void>;
   private readonly spawner: WorkerSpawner;
+  private readonly onTaskCompleted?: (
+    taskName: string,
+    data?: Record<string, unknown>,
+  ) => Promise<void>;
 
   private readonly pauseReasons = new Set<PauseReason>();
   private _multiplayer = false;
@@ -141,6 +146,9 @@ export class TaskSupervisor {
     this.hud = deps.hud;
     this.stopInGame = deps.stopInGame;
     this.spawner = deps.spawner ?? createNodeTsxSpawner(deps.rootDir);
+    if (deps.onTaskCompleted) {
+      this.onTaskCompleted = deps.onTaskCompleted;
+    }
   }
 
   /** Serialize `runTask` / `stopTask` transitions so concurrent callers can never spawn overlapping workers. */
@@ -474,6 +482,7 @@ export class TaskSupervisor {
         });
         await this.hud.toast(`${state.summary.name}: ${msg.summary}`, "success", "success");
         await this.syncHud();
+        await this.onTaskCompleted?.(state.summary.name, msg.data).catch(() => {});
         break;
     }
   }

@@ -151,4 +151,33 @@ describe("traverse policy coordinator", () => {
     expect(ctx.escalate).toHaveBeenCalledWith("Failed to reach cell 32833828", payload);
     expect(ctx.hud.setProgress).toHaveBeenCalled();
   });
+
+  it("reports the actual failing intermediate cell in 4-byte hex on multi-cell escalations", async () => {
+    const unreachableFirst = makeWorldPos(0x8a020269, 70, 3, 0);
+    const reachableLast = makeWorldPos(0x8a020184, 0, -70, 0.3);
+
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: false,
+      reason: "no-path",
+      engineFailureReason: "goal-unreachable",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: null,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [unreachableFirst, reachableLast], {
+      goalLabel: "indoor cell 0x8A020184",
+      policy: { combat: "rush", doors: "open-only", survival: "sprint", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.escalation?.remainingGoal).toBe(
+      "indoor cell 0x8A020269 (en route to indoor cell 0x8A020184)",
+    );
+    expect(ctx.escalate).toHaveBeenCalledWith(
+      "Failed to reach indoor cell 0x8A020269 (en route to indoor cell 0x8A020184) (path-unreachable:goal-unreachable after 0 legs).",
+      res.escalation,
+    );
+  });
 });

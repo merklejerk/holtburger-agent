@@ -1,5 +1,6 @@
 import type { CompactSelfSummary, LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import { formatHexId } from "../sdk/spatial.js";
 
 const SUBSCRIBED_TOPICS: LiveApiSchemas["ApiEventTopic"][] = [
   "lifecycle",
@@ -82,7 +83,7 @@ export class LiveApiBridge {
       manaMax: this._self.manaMax,
       combatMode: this._self.combatMode,
       outdoorCoords: this._self.outdoorCoords ?? null,
-      landblockId: this._self.position ? this._self.position.landblockId >>> 0 : null,
+      landblockId: this._self.position ? formatHexId(this._self.position.landblockId) : null,
       burden: this._self.burden ?? null,
     };
   }
