@@ -1192,7 +1192,8 @@ async function stepCombatMovement(
       state.orbitSign,
     );
     state.orbitSign = strafe.nextSign;
-    if (strafe.lateral || strafe.canBackpedal) {
+    const wantBackpedal = closestThreatDist < 6.5 && strafe.canBackpedal;
+    if (strafe.lateral || wantBackpedal) {
       await ctx.client
         .command(
           {
@@ -1210,7 +1211,7 @@ async function stepCombatMovement(
           {
             kind: "drive-pulse",
             lateral: strafe.lateral,
-            longitudinal: closestThreatDist < 6.5 && strafe.canBackpedal ? "backward" : null,
+            longitudinal: wantBackpedal ? "backward" : null,
             turning: null,
             durationMs: MAGIC_STRAFE_PULSE_MS,
             gait: "run",
@@ -1220,7 +1221,7 @@ async function stepCombatMovement(
         )
         .catch(() => {});
       state.lastSteerAt = now;
-    } else {
+    } else if (closestThreatDist < 6.5) {
       const escapeDest = pickCornerEscapePoint(
         self.position,
         target.position,
@@ -1233,6 +1234,10 @@ async function stepCombatMovement(
       if (escapeDest && (await issueCombatSteer(ctx, escapeDest, indoor))) {
         state.lastSteerAt = now;
       }
+    } else {
+      // Narrow corridor at safe distance with no lateral clearance: stand-cast cleanly
+      // instead of spamming no-op snap-facing / drive-pulse in place.
+      state.lastSteerAt = now;
     }
     return;
   }

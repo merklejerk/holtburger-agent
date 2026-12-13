@@ -9,6 +9,7 @@ import {
   formatEntityTag,
   formatHexId,
   formatOutdoorCoords,
+  isIndoorLandblock,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
@@ -174,6 +175,33 @@ async function runTraverseAndFinalize(
   return formatTraverseOutcome(res.reached ? successLabel : options.goalLabel, res);
 }
 
+async function getNearbyDoors(ctx: TaskContext): Promise<LiveApiSchemas["EntitySummary"][]> {
+  return ctx.client
+    .getEntities(
+      { category: "door", maxDistance: 30, includeFacts: true, worldOnly: true },
+      ctx.signal,
+    )
+    .catch(() => []);
+}
+
+async function waitForTriggeredDoorOpen(
+  ctx: TaskContext,
+  closedDoorsBefore: ReadonlySet<number>,
+): Promise<void> {
+  if (closedDoorsBefore.size === 0) {
+    await ctx.sleep(1_200);
+    return;
+  }
+  const deadline = Date.now() + 1_500;
+  while (Date.now() < deadline && !ctx.signal.aborted) {
+    await ctx.sleep(150);
+    const doorsNow = await getNearbyDoors(ctx);
+    if (doorsNow.some((d) => closedDoorsBefore.has(toUint32(d.guid)) && d.facts?.isOpen === true)) {
+      return;
+    }
+  }
+}
+
 async function findNearbyPortal(
   ctx: TaskContext,
   query: string,
@@ -301,6 +329,16 @@ export default defineTask({
           }
           const freshSelf = await ctx.client.getSelf(ctx.signal);
           await ensureCombatMode(ctx, freshSelf.combatMode, "peace", 3_000);
+          const indoorUseFirst = Boolean(
+            freshSelf.position && isIndoorLandblock(freshSelf.position.landblockId),
+          );
+          const closedDoorsBefore = indoorUseFirst
+            ? new Set(
+                (await getNearbyDoors(ctx))
+                  .filter((d) => d.facts?.isOpen === false)
+                  .map((d) => toUint32(d.guid)),
+              )
+            : null;
           for (let attempt = 0; attempt < 2; attempt++) {
             const res = await ctx.client
               .command(
@@ -313,6 +351,9 @@ export default defineTask({
               break;
             }
             await ctx.sleep(400);
+          }
+          if (closedDoorsBefore) {
+            await waitForTriggeredDoorOpen(ctx, closedDoorsBefore);
           }
           usedFirst = true;
         }

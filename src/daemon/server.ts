@@ -80,6 +80,7 @@ function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
     activeTask: deps.supervisor.activeTask,
     inboxCursor: deps.inbox.cursor,
     pendingInboxCount: deps.inbox.pendingCount,
+    activeWaiterCount: deps.inbox.activeWaiterCount,
     selfSummary: deps.bridge.getSelfSummary(),
   };
 }
@@ -243,6 +244,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           void deps.supervisor.setThinking(null);
         }
 
+        const concurrentWaiters = deps.inbox.activeWaiterCount;
         const result = await deps.inbox.wait(waitOpts);
         const payload: WaitResponse = {
           cursor: result.cursor,
@@ -252,6 +254,11 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           activeTask: deps.supervisor.activeTask,
           multiplayer: deps.supervisor.multiplayer,
           events: result.events,
+          ...(concurrentWaiters > 0
+            ? {
+                warning: `Another ./bot wait listener (${concurrentWaiters} active) was already attached to this daemon — check for a competing agent session.`,
+              }
+            : {}),
           selfSummary: deps.bridge.getSelfSummary(),
         };
         sendJson(res, 200, payload);

@@ -135,6 +135,7 @@ export interface DaemonStatus {
   activeTask: ActiveTaskSummary | null;
   inboxCursor: number;
   pendingInboxCount: number;
+  activeWaiterCount?: number;
   selfSummary: CompactSelfSummary | null;
 }
 
@@ -147,6 +148,7 @@ export interface WaitResponse {
   activeTask: ActiveTaskSummary | null;
   multiplayer: boolean;
   events: InboxEvent[];
+  warning?: string;
   selfSummary: CompactSelfSummary | null;
 }
 

@@ -18,6 +18,7 @@ import {
   type SteerResult,
   type SteerTickDirective,
   trimLeadingWaypoints,
+  unpinchOutdoorStart,
 } from "./nav-primitives.js";
 import {
   loadSurvivalResources,
@@ -206,6 +207,7 @@ interface NavRuntimeState {
   entityPushRetries: number;
   offMeshRecoveryUsed: boolean;
   frontierApproached: boolean;
+  avoidedDoorGuid: number | undefined;
   lastPreplanAt: number;
   lastWatchCheckAt: number;
   lastDoorCheckAt: number;
@@ -285,13 +287,33 @@ async function bridgeThresholdIfNeeded(
   const { nextDestinations: _omitted, ...bridgeOptions } = options;
   const startIndoor = isIndoorLandblock(startPos.landblockId);
   const goalIndoor = isIndoorLandblock(destination.landblockId);
-  if (startIndoor === goalIndoor) return null;
+  if (!startIndoor && !goalIndoor) return null;
 
   // Query topology for the indoor side so we find resident cave/building mouths across landblock borders.
-  const indoorBlockId = goalIndoor ? destination.landblockId : startPos.landblockId;
+  const indoorBlockId = !startIndoor && goalIndoor ? destination.landblockId : startPos.landblockId;
   const topology = await ctx.client
     .getWorldCells({ landblock: indoorBlockId }, ctx.signal)
     .catch(() => null);
+
+  // Indoor -> Indoor across two separate town buildings (same or different landblocks):
+  // if no indoor corridor connects start to destination, exit the current building first so
+  // outdoor-path can bridge across the street and re-enter the target building.
+  let crossBuildingExit = false;
+  if (startIndoor && goalIndoor) {
+    if (!topology) return null;
+    const sameBlock =
+      landblockBlock(startPos.landblockId) === landblockBlock(destination.landblockId);
+    const connected =
+      sameBlock &&
+      findIndoorCellCorridor(
+        topology.cells,
+        startPos.landblockId,
+        destination.landblockId,
+        maxDropHeight,
+      ) !== null;
+    if (connected) return null;
+    crossBuildingExit = true;
+  }
 
   if (!startIndoor && goalIndoor && (!topology || topology.cells.length === 0)) {
     const blockTarget = makeOutdoorBlockPos(
@@ -335,17 +357,26 @@ async function bridgeThresholdIfNeeded(
     const normal = entrance.portal.inwardNormal ?? null;
     const exteriorPos = makeOutdoorBlockPos(
       destination.landblockId,
-      entrance.portal.floorCenter.x + (normal ? -normal.x * 4.0 : 0),
-      entrance.portal.floorCenter.y + (normal ? -normal.y * 4.0 : 0),
+      entrance.portal.floorCenter.x + (normal ? -normal.x * 2.2 : 0),
+      entrance.portal.floorCenter.y + (normal ? -normal.y * 2.2 : 0),
       entrance.portal.floorCenter.z,
     );
     const approach = await navigateToPosition(ctx, exteriorPos, {
       ...bridgeOptions,
-      arrivalDistance: 1.5,
+      arrivalDistance: 1.0,
     });
     if (!approach.reached) return approach;
 
-    await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY);
+    const doorPolicy = options.doorPolicy ?? DEFAULT_DOOR_POLICY;
+    const entrancePortalPos: LiveApiSchemas["WorldPosition"] = {
+      landblockId: entrance.cell.cellId,
+      coords: entrance.portal.floorCenter,
+      rotation: IDENTITY_ROTATION,
+    };
+    await openNearbyClosedDoors(ctx, 4.5, doorPolicy, {
+      pos: entrancePortalPos,
+      maxDistance: 2.2,
+    });
     const insideCoords = normal
       ? {
           x: entrance.portal.floorCenter.x + normal.x * 2.5,
@@ -353,22 +384,28 @@ async function bridgeThresholdIfNeeded(
           z: entrance.portal.floorCenter.z,
         }
       : resolveCellFloorPosition(entrance.cell).coords;
-    await runSteer(
-      ctx,
-      {
-        kind: "move-to",
-        destination: {
-          landblockId: entrance.cell.cellId,
-          coords: insideCoords,
-          rotation: IDENTITY_ROTATION,
-        },
-        arrivalDistance: 1.0,
-        finalHeading: null,
-        gait,
+    const stepInsideGoal = {
+      kind: "move-to" as const,
+      destination: {
+        landblockId: entrance.cell.cellId,
+        coords: insideCoords,
+        rotation: IDENTITY_ROTATION,
       },
-      stuckTimeoutMs,
-      10_000,
-    );
+      arrivalDistance: 1.0,
+      finalHeading: null,
+      gait,
+    };
+    const stepRes = await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
+    if (
+      stepRes.outcome !== "arrived" &&
+      stepRes.stuckDetail?.reason === "closed-door" &&
+      stepRes.stuckDetail.blockingEntity
+    ) {
+      const opened = await openOrPickDoor(ctx, stepRes.stuckDetail.blockingEntity, doorPolicy);
+      if (opened) {
+        await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
+      }
+    }
     const afterSelf = await ctx.client.getSelf(ctx.signal);
     return afterSelf.position && isIndoorLandblock(afterSelf.position.landblockId)
       ? navigateToPosition(ctx, destination, options)
@@ -406,7 +443,15 @@ async function bridgeThresholdIfNeeded(
     if (!toExit.reached) return toExit;
   }
 
-  await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY);
+  const exitPortalPos: LiveApiSchemas["WorldPosition"] = {
+    landblockId: exit.cell.cellId,
+    coords: exit.portal.floorCenter,
+    rotation: IDENTITY_ROTATION,
+  };
+  await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY, {
+    pos: exitPortalPos,
+    maxDistance: 2.2,
+  });
   const normal = exit.portal.inwardNormal ?? null;
   let outDx = normal ? -normal.x * 4.0 : 0;
   let outDy = normal ? -normal.y * 4.0 : 0;
@@ -431,6 +476,12 @@ async function bridgeThresholdIfNeeded(
     stuckTimeoutMs,
     8_000,
   );
+  if (crossBuildingExit) {
+    const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+    if (afterSelf?.position && !isIndoorLandblock(afterSelf.position.landblockId)) {
+      return navigateToPosition(ctx, destination, options);
+    }
+  }
   return null;
 }
 
@@ -452,8 +503,11 @@ async function planLeg(
     excludePortalGuid: number | undefined;
   },
 ): Promise<PlannedLeg> {
-  // Only invoke indoor-path when self is actually inside an indoor EnvCell; if self is
-  // still outdoors approaching an indoor town shop/tower NPC, fall through to outdoor-path.
+  // Indoor destination while still outdoors (e.g. bridgeThresholdIfNeeded found no doorway):
+  // never pass an indoor WorldPosition to outdoor-path (h3d rejects it with 400).
+  if (params.indoor && !isIndoorLandblock(selfPos.landblockId)) {
+    return { kind: "unreachable", reason: "no-path", engineFailureReason: "goal-unreachable" };
+  }
   if (params.indoor && isIndoorLandblock(selfPos.landblockId)) {
     const fullCorridor = params.topology
       ? findIndoorCellCorridor(
@@ -742,6 +796,7 @@ function advanceDestinationQueue(state: NavRunState): boolean {
   state.route.destination =
     state.route.remainingDestinations.shift() as LiveApiSchemas["WorldPosition"];
   state.route.indoor = isIndoorLandblock(state.route.destination.landblockId);
+  state.runtime.avoidedDoorGuid = undefined;
   return true;
 }
 
@@ -777,6 +832,7 @@ async function handleDoorLeg(
         state.route.avoidCells,
       )
     ) {
+      state.runtime.avoidedDoorGuid = leg.doorGuid;
       return "replan";
     }
     return finalizeResult(state, {
@@ -1421,6 +1477,7 @@ export async function navigateToPosition(
       entityPushRetries: 0,
       offMeshRecoveryUsed: false,
       frontierApproached: false,
+      avoidedDoorGuid: undefined,
       lastPreplanAt: 0,
       lastWatchCheckAt: Date.now(),
       lastDoorCheckAt: 0,
@@ -1514,8 +1571,8 @@ export async function navigateToPosition(
           continue;
         }
       }
-      // One-shot outdoor recovery when starting on an unwalkable steep slope:
-      // step downhill to walkable terrain and retry planning once.
+      // One-shot outdoor recovery when starting on an unwalkable steep slope or flat
+      // pinched pocket (`start-unwalkable`): hop downhill first, then try a short radial step.
       if (
         !state.route.indoor &&
         leg.engineFailureReason === "start-unwalkable" &&
@@ -1523,6 +1580,17 @@ export async function navigateToPosition(
       ) {
         state.runtime.offMeshRecoveryUsed = true;
         if (await escapeSteepSlopeDownhill(ctx, self.position)) {
+          continue;
+        }
+        if (
+          await unpinchOutdoorStart(
+            ctx,
+            self.position,
+            state.route.destination,
+            state.cfg.gait,
+            state.cfg.stuckTimeoutMs,
+          )
+        ) {
           continue;
         }
       }
@@ -1552,6 +1620,14 @@ export async function navigateToPosition(
         }
         return frontierOutcome;
       }
+      if (state.runtime.avoidedDoorGuid !== undefined && leg.doorGuid === undefined) {
+        return finalizeResult(state, {
+          reached: false,
+          reason: "locked-door",
+          finalDistance: distNow,
+          blockingDoorGuid: state.runtime.avoidedDoorGuid,
+        });
+      }
       return finalizeResult(state, {
         reached: false,
         reason: leg.reason,
@@ -1573,6 +1649,7 @@ export async function navigateToPosition(
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
     }
 
+    state.runtime.avoidedDoorGuid = undefined;
     const pathOutcome = await executePathLeg(ctx, leg, self.position, state);
     if (pathOutcome === "replan") continue;
     if (pathOutcome !== "completed") return pathOutcome;
@@ -1748,7 +1825,10 @@ export async function enterPortal(
     return { entered: settled, reason: settled ? "teleported" : "portal-timeout" };
   }
   if (!nav.reached) {
-    return { entered: false, reason: nav.reason };
+    const detail = nav.engineFailureReason
+      ? `${nav.reason}:${nav.engineFailureReason}`
+      : nav.reason;
+    return { entered: false, reason: detail };
   }
 
   const midSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);

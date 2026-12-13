@@ -81,4 +81,21 @@ describe("InboxQueue", () => {
     expect(result.timedOut).toBe(true);
     expect(result.events).toEqual([]);
   });
+
+  it("tracks activeWaiterCount across concurrent waiters and flush", async () => {
+    const inbox = new InboxQueue();
+    expect(inbox.activeWaiterCount).toBe(0);
+
+    const w1 = inbox.wait({ timeoutMs: 500 });
+    const w2 = inbox.wait({ timeoutMs: 500 });
+    expect(inbox.activeWaiterCount).toBe(2);
+
+    inbox.push({
+      kind: "user-message",
+      source: { kind: "owner", channel: "local" },
+      text: "ping",
+    });
+    await Promise.all([w1, w2]);
+    expect(inbox.activeWaiterCount).toBe(0);
+  });
 });

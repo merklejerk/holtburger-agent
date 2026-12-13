@@ -634,6 +634,7 @@ export async function openNearbyClosedDoors(
   ctx: TaskContext,
   maxDistance = 4.5,
   doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
+  nearPosition?: { pos: LiveApiSchemas["WorldPosition"]; maxDistance: number },
 ): Promise<{ status: "opened" | "locked" | "none"; lockedDoorGuid?: number }> {
   const doors = await ctx.client
     .getEntities({ category: "door", maxDistance, includeFacts: true, worldOnly: true }, ctx.signal)
@@ -643,6 +644,10 @@ export async function openNearbyClosedDoors(
   let lockedDoorGuid: number | undefined;
   for (const door of doors) {
     if (door.facts?.isOpen !== false) continue;
+    if (nearPosition) {
+      const d = door.position ? worldDistance(door.position, nearPosition.pos) : null;
+      if (d === null || d > nearPosition.maxDistance) continue;
+    }
     if (doorPolicy === "avoid" || door.facts.useCapability === "unsupported") {
       lockedDoorGuid ??= door.guid;
       continue;
@@ -771,6 +776,85 @@ export async function escapeSteepSlopeDownhill(
       )
       .catch(() => null);
     if (res?.outcome?.kind === "jump" && res.outcome.outcome === "landed") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Step a few meters radially away from a wall, pillar, or tight town archway when
+ * `outdoor-path` reports flat `start-unwalkable` from the player's pinched start position.
+ */
+export async function unpinchOutdoorStart(
+  ctx: TaskContext,
+  pos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  gait: LiveApiSchemas["Gait"],
+  stuckTimeoutMs: number,
+): Promise<boolean> {
+  const probeDist = 3.5;
+  const candidates = Array.from({ length: 8 }, (_, i) => {
+    const angle = (i * Math.PI) / 4;
+    const cand = offsetOutdoorPosition(
+      pos,
+      Math.cos(angle) * probeDist,
+      Math.sin(angle) * probeDist,
+      pos.coords.z,
+    );
+    return {
+      pos: cand,
+      distToGoal: worldDistance(cand, destination) ?? Number.POSITIVE_INFINITY,
+    };
+  });
+
+  const raycast = await ctx.client
+    .preview(
+      {
+        kind: "raycast",
+        includeDynamicDoors: true,
+        rays: candidates.map((c) => ({
+          from: { ...pos, coords: { ...pos.coords, z: pos.coords.z + 0.9 } },
+          to: { ...c.pos, coords: { ...c.pos.coords, z: c.pos.coords.z + 0.9 } },
+        })),
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  const results = raycast?.kind === "raycast" ? raycast.results : [];
+
+  const clear = candidates
+    .filter((_, i) => !results[i]?.hit)
+    .sort((a, b) => a.distToGoal - b.distToGoal)
+    .slice(0, 4);
+
+  for (const cand of clear) {
+    const probe = await ctx.client
+      .preview(
+        {
+          kind: "outdoor-path",
+          from: cand.pos,
+          to: destination,
+          arrivalRadius: null,
+          avoidPositions: null,
+          clearanceRadius: null,
+          spacing: null,
+          minSlopeNormalZ: null,
+          includeDynamicDoors: true,
+        },
+        ctx.signal,
+      )
+      .catch(() => null);
+    if (
+      probe?.kind === "outdoor-path" &&
+      (probe.reachable || probe.blockedByDoor != null || probe.waypoints.length > 0)
+    ) {
+      await runSteer(
+        ctx,
+        { kind: "move-to", destination: cand.pos, arrivalDistance: 0.8, finalHeading: null, gait },
+        stuckTimeoutMs,
+        6_000,
+      );
       return true;
     }
   }

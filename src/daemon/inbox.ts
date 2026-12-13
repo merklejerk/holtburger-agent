@@ -78,6 +78,10 @@ export class InboxQueue {
     return this.events.filter((e) => e.id > this.deliveredCursor).length;
   }
 
+  get activeWaiterCount(): number {
+    return this.waiters.size;
+  }
+
   push(input: NewInboxEvent): InboxEvent {
     const event = {
       ...input,

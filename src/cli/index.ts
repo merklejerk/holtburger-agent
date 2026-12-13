@@ -20,7 +20,7 @@ import {
   upsertLoadoutItem,
   whitelistEquippedLoadout,
 } from "../sdk/loadout.js";
-import { formatHexId, parseUint32Id } from "../sdk/spatial.js";
+import { formatHexId, isIndoorLandblock, parseUint32Id, toUint32 } from "../sdk/spatial.js";
 import {
   createStateStore,
   resolveStateIdentity,
@@ -616,6 +616,55 @@ async function callDaemonAndPrint(
   printJson(await daemonJson(baseUrl, method, endpoint, body));
 }
 
+const MAX_SAFE_RAW_WORLD_USE_DISTANCE_M = 4.5;
+const MAX_SAFE_CROSS_CELL_USE_DISTANCE_M = 3.5;
+
+/**
+ * Prevent raw `./bot cmd` `use-entity` / `use-item` / `inventory give` from triggering AC's
+ * blind walk-to-use into walls/corners when targeting a distant or cross-room world entity.
+ */
+async function assertSafeWorldUseTarget(
+  client: LiveApiClient,
+  command: LiveApiSchemas["ApiCommand"],
+): Promise<void> {
+  let targetGuid: number | null = null;
+  if (command.kind === "use-entity") {
+    targetGuid = command.guid;
+  } else if (command.kind === "use-item") {
+    targetGuid = command.target ?? command.source;
+  } else if (command.kind === "inventory" && command.target.kind === "give") {
+    targetGuid = command.target.guid;
+  }
+  if (targetGuid === null) return;
+
+  const [self, worldEntities] = await Promise.all([
+    client.getSelf(),
+    client.getEntities({ worldOnly: true, limit: 200 }).catch(() => []),
+  ]);
+  if (!self.position) return;
+  const target = worldEntities.find((e) => toUint32(e.guid) === toUint32(targetGuid));
+  if (!target?.position) return;
+
+  const dist = target.distanceToSelf ?? Number.POSITIVE_INFINITY;
+  const selfCell = toUint32(self.position.landblockId);
+  const targetCell = toUint32(target.position.landblockId);
+  const selfIndoor = isIndoorLandblock(selfCell);
+  const targetIndoor = isIndoorLandblock(targetCell);
+  const outsideToInside = !selfIndoor && targetIndoor;
+  const crossRoomIndoor =
+    selfIndoor &&
+    targetIndoor &&
+    selfCell !== targetCell &&
+    target.category !== "door" &&
+    dist > MAX_SAFE_CROSS_CELL_USE_DISTANCE_M;
+
+  if (dist > MAX_SAFE_RAW_WORLD_USE_DISTANCE_M || outsideToInside || crossRoomIndoor) {
+    throw new Error(
+      `Refusing raw ${command.kind} on world target "${target.name}" (${formatHexId(target.guid)}) from ${dist.toFixed(1)}m away (${formatHexId(selfCell)} -> ${formatHexId(targetCell)}): AC walk-to-use walks blindly into walls/corners. Navigate there first with \`./bot run travel --entity ${formatHexId(target.guid)}\` (or pass --force to override).`,
+    );
+  }
+}
+
 async function main(): Promise<void> {
   const rootDir = getRootDir();
   const [subcommand, ...rest] = process.argv.slice(2);
@@ -772,7 +821,7 @@ async function main(): Promise<void> {
       const rawJson = positional.join(" ").trim();
       if (!rawJson) {
         throw new Error(
-          'Usage: ./bot cmd \'{"kind":"ui-print","message":"hi","style":"info"}\' [--settled | --wait settled] [--timeout <ms>]',
+          'Usage: ./bot cmd \'{"kind":"ui-print","message":"hi","style":"info"}\' [--settled | --wait settled] [--timeout <ms>] [--force]',
         );
       }
       const command = JSON.parse(rawJson) as LiveApiSchemas["ApiCommand"];
@@ -786,6 +835,9 @@ async function main(): Promise<void> {
       const timeoutMs = parsedTimeout > 0 ? Math.round(parsedTimeout) : undefined;
       const { baseUrl } = await requireLiveDaemon(rootDir);
       const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      if (flags.force !== true) {
+        await assertSafeWorldUseTarget(client, command);
+      }
       const waitPolicy: Partial<LiveApiSchemas["WaitPolicy"]> =
         timeoutMs !== undefined ? { until: waitUntil, timeoutMs } : { until: waitUntil };
       const res = await client.command(command, waitPolicy);
