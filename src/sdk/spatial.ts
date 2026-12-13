@@ -35,6 +35,17 @@ export function distance2d(a: LiveApiSchemas["Vector3"], b: LiveApiSchemas["Vect
   return Math.sqrt(dx * dx + dy * dy);
 }
 
+/** Size of one Asheron's Call outdoor landblock along X and Y in meters. */
+export const LANDBLOCK_SIZE_M = 192;
+
+/** Convert an outdoor `WorldPosition` into continuous global 2D `(x, y)` meters across landblock boundaries. */
+export function outdoorGlobalXY(pos: LiveApiSchemas["WorldPosition"]): { x: number; y: number } {
+  const block = landblockBlock(pos.landblockId);
+  const bx = (block >>> 24) & 0xff;
+  const by = (block >>> 16) & 0xff;
+  return { x: bx * LANDBLOCK_SIZE_M + pos.coords.x, y: by * LANDBLOCK_SIZE_M + pos.coords.y };
+}
+
 /**
  * Compute approximate distance between two WorldPositions.
  * Converts outdoor landblock offsets (192m per landblock) when both positions are outdoor;
@@ -55,13 +66,10 @@ export function worldDistance(
     return null;
   }
 
-  const bxA = (blockA >>> 24) & 0xff;
-  const byA = (blockA >>> 16) & 0xff;
-  const bxB = (blockB >>> 24) & 0xff;
-  const byB = (blockB >>> 16) & 0xff;
-
-  const dx = (bxA - bxB) * 192 + (a.coords.x - b.coords.x);
-  const dy = (byA - byB) * 192 + (a.coords.y - b.coords.y);
+  const ga = outdoorGlobalXY(a);
+  const gb = outdoorGlobalXY(b);
+  const dx = ga.x - gb.x;
+  const dy = ga.y - gb.y;
   const dz = a.coords.z - b.coords.z;
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }

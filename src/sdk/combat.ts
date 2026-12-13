@@ -834,6 +834,7 @@ async function issueCombatSteer(
         from: null,
         to: destination,
         arrivalRadius: 2.0,
+        avoidPortals: true,
         avoidPositions: null,
         clearanceRadius: null,
         spacing: null,

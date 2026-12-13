@@ -1,3 +1,4 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   BotPausedError,
   DEFAULT_SURVIVAL_CONFIG,
@@ -16,6 +17,50 @@ import {
 
 /** Minimum time a corpse loot window stays open so viewers can see it without delaying multi-item loots. */
 const MIN_LOOT_WINDOW_VISIBLE_MS = 450;
+/**
+ * Grace window to wait for a freshly killed mob's death animation to spawn its corpse entity
+ * when `loot` is invoked immediately after `combat` finishes. Zero delay when a corpse is already present.
+ */
+export const CORPSE_SPAWN_GRACE_MS = 1_500;
+/** Poll cadence during `CORPSE_SPAWN_GRACE_MS`. */
+export const CORPSE_SPAWN_POLL_INTERVAL_MS = 250;
+
+/** Scan nearby corpses, polling briefly if none are present yet so post-combat death animations can settle. */
+export async function findNearbyCorpses(
+  ctx: TaskContext,
+  options: {
+    maxRange: number;
+    ownOnly: boolean;
+    selfName: string;
+    graceMs?: number;
+    pollIntervalMs?: number;
+  },
+): Promise<LiveApiSchemas["EntitySummary"][]> {
+  const graceMs = options.graceMs ?? CORPSE_SPAWN_GRACE_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? CORPSE_SPAWN_POLL_INTERVAL_MS;
+  const deadline = Date.now() + Math.max(0, graceMs);
+
+  while (!ctx.signal.aborted) {
+    await ctx.checkpoint();
+    const entities = await ctx.client.getEntities(
+      { maxDistance: options.maxRange, limit: 60, includeFacts: true, worldOnly: true },
+      ctx.signal,
+    );
+    const corpses = entities.filter((e) => {
+      if (!e.facts?.isCorpse) return false;
+      if (options.ownOnly && options.selfName) {
+        return e.name.toLowerCase().includes(options.selfName);
+      }
+      return true;
+    });
+    if (corpses.length > 0) return corpses;
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return [];
+    await ctx.sleep(Math.min(pollIntervalMs, remainingMs));
+  }
+  return [];
+}
 
 /**
  * Run survival reflexes if vitals are low while looting a corpse, closing the world container
@@ -61,18 +106,7 @@ export default defineTask({
     ]);
     const selfName = (self.name ?? "").toLowerCase();
 
-    const entities = await ctx.client.getEntities(
-      { maxDistance: maxRange, limit: 60, includeFacts: true, worldOnly: true },
-      ctx.signal,
-    );
-
-    const corpses = entities.filter((e) => {
-      if (!e.facts?.isCorpse) return false;
-      if (ownOnly && selfName) {
-        return e.name.toLowerCase().includes(selfName);
-      }
-      return true;
-    });
+    const corpses = await findNearbyCorpses(ctx, { maxRange, ownOnly, selfName });
 
     if (corpses.length === 0) {
       const msg = `No corpses found within ${maxRange}m.`;

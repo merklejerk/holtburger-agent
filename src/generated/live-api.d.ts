@@ -2072,6 +2072,13 @@ export interface components {
              */
             arrivalRadius: number | null;
             /**
+             * @description When `true` (default), avoids currently visible/retained non-target outdoor world
+             *      portal trigger zones (portals containing `to` are automatically exempted so routing
+             *      into an intended outdoor portal still succeeds).
+             * @default true
+             */
+            avoidPortals: boolean;
+            /**
              * @description Optional circular hazard/mob avoidance zones (`0..=64`) honored by the resident solver.
              * @default null
              */

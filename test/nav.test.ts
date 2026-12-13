@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
-import { navigateToEntity } from "../src/sdk/nav.js";
+import {
+  DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
+  enterPortal,
+  isOutdoorPointNearPath,
+  MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M,
+  navigateToEntity,
+  navigateToPosition,
+  OUTDOOR_PORTAL_AVOID_RADIUS,
+  TARGET_PORTAL_TELEPORT_RADIUS_M,
+} from "../src/sdk/nav.js";
 import {
   findIndoorCellCorridor,
   matchPortalEntity,
@@ -662,5 +671,406 @@ describe("nav helpers", () => {
     expect(indoorResult.reason).toBe("arrived");
     expect(preview.mock.calls.filter((c) => c[0].kind === "outdoor-path").length).toBe(1);
     expect(steerGoals.some((g) => g.kind === "approach")).toBe(false);
+  });
+
+  function createNavHarness(opts: {
+    startPos: LiveApiSchemas["WorldPosition"];
+    cells?: LiveApiSchemas["CellTopologyView"][];
+    entities?: (params?: { category?: string }) => LiveApiSchemas["EntitySummary"][];
+    preview: (
+      req: LiveApiSchemas["ApiPreviewRequest"],
+      selfPos: LiveApiSchemas["WorldPosition"],
+    ) => unknown;
+    onSteer?: (
+      goal: LiveApiSchemas["LocalSteeringGoal"],
+      corrId: number,
+      setPos: (p: LiveApiSchemas["WorldPosition"]) => void,
+    ) => void;
+    onPollEvents?: (
+      pollIndex: number,
+      corrId: number,
+      seq: number,
+      setPos: (p: LiveApiSchemas["WorldPosition"]) => void,
+    ) => { latestSeq: number; events: unknown[] } | null;
+  }) {
+    let selfPos = opts.startPos;
+    const steerGoals: LiveApiSchemas["LocalSteeringGoal"][] = [];
+    let corrId = 1;
+    let seq = 1;
+    let pollIndex = 0;
+    const setPos = (p: LiveApiSchemas["WorldPosition"]) => {
+      selfPos = p;
+    };
+
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) =>
+      opts.preview(req, selfPos),
+    );
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "steer") {
+        steerGoals.push(cmd.goal);
+        if (opts.onSteer) {
+          opts.onSteer(cmd.goal, corrId, setPos);
+        } else if (cmd.goal.kind === "follow-path") {
+          const last = cmd.goal.waypoints[cmd.goal.waypoints.length - 1];
+          if (last) selfPos = last;
+        } else if (cmd.goal.kind === "move-to") {
+          selfPos = cmd.goal.destination;
+        }
+        return {
+          accepted: true,
+          correlationId: corrId++,
+          settled: false,
+          timedOut: false,
+          latestEventSeq: seq,
+        };
+      }
+      return {
+        accepted: true,
+        correlationId: null,
+        settled: true,
+        timedOut: false,
+        latestEventSeq: seq,
+      };
+    });
+    const getEvents = vi.fn(async () => {
+      pollIndex++;
+      const custom = opts.onPollEvents?.(pollIndex, corrId - 1, ++seq, setPos);
+      if (custom) return custom;
+      return {
+        latestSeq: seq,
+        events: [
+          {
+            seq,
+            timestampMs: Date.now(),
+            topic: "movement" as const,
+            event: {
+              kind: "navigation-finished" as const,
+              finished: { correlationId: corrId - 1, outcome: "arrived" as const },
+            },
+          },
+        ],
+      };
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getInfo: vi.fn(async () => ({ lifecycle: "in-world" as const, characterName: "Bot" })),
+        getSelf: vi.fn(async () => ({
+          guid: 1,
+          name: "Bot",
+          lifecycle: "in-world" as const,
+          position: selfPos,
+          combatMode: "peace" as const,
+          vitals: {
+            health: 300,
+            healthMax: 300,
+            stamina: 300,
+            staminaMax: 300,
+            mana: 300,
+            manaMax: 300,
+          },
+        })),
+        getEntities: vi.fn(async (p?: { category?: string }) => opts.entities?.(p) ?? []),
+        getWorldCells: vi.fn(async () => ({ cells: opts.cells ?? [] })),
+        preview,
+        command,
+        getEvents,
+        getSpells: vi.fn(async () => []),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [],
+          equipped: [],
+        })),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => ({ skills: [] })),
+      },
+    });
+    return { ctx, preview, steerGoals };
+  }
+
+  it("widens arrivalRadius to MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M for deep indoor shop counters", async () => {
+    const customerCellId = 0xa9b40143;
+    const counterVendorCellId = 0xa9b40141;
+    const vendorGuid = 0x7a9b4021;
+    const vendorPos = makeWorldPos(counterVendorCellId, 139.2, 18.3, 94.0);
+    const counterFrontPos = makeWorldPos(customerCellId, 138.4, 11.9, 94.0);
+    const indoorArrivalRadii: Array<number | null | undefined> = [];
+
+    const { ctx, steerGoals } = createNavHarness({
+      startPos: makeWorldPos(0xa9b4013f, 132.5, 14.5, 94.0),
+      cells: [
+        makeCell(0xa9b4013f, 130.5, 11.5, 94.0, [
+          { otherCellId: customerCellId, fx: 136.3, fy: 11.5, fz: 94.0, traversal: "walk" },
+        ]),
+        makeCell(customerCellId, 138.4, 11.9, 94.0, [
+          { otherCellId: 0xa9b4013f, fx: 136.3, fy: 11.5, fz: 94.0, traversal: "walk" },
+        ]),
+        makeCell(counterVendorCellId, 139.2, 18.3, 94.0, []),
+      ],
+      entities: () => [
+        makeEntity({
+          guid: vendorGuid,
+          name: "Shopkeeper Renald the Elder",
+          category: "vendor",
+          isVendor: true,
+          position: vendorPos,
+          distanceToSelf: 7.2,
+        }),
+      ],
+      preview: (req, selfPos) => {
+        if (req.kind !== "indoor-path") return { kind: "raycast" as const, results: [] };
+        indoorArrivalRadii.push(req.arrivalRadius);
+        if ((req.arrivalRadius ?? 0) < 6.4) {
+          return {
+            kind: "indoor-path" as const,
+            reachable: false,
+            failureReason: "goal-unreachable" as const,
+            waypoints: [],
+            cellIds: [],
+            totalDistance: 0,
+          };
+        }
+        return {
+          kind: "indoor-path" as const,
+          reachable: true,
+          waypoints: [selfPos, counterFrontPos],
+          cellIds: [0xa9b4013f, customerCellId],
+          totalDistance: 6.5,
+        };
+      },
+    });
+
+    const result = await navigateToEntity(ctx, vendorGuid);
+    expect(result.reached).toBe(true);
+    expect(result.reason).toBe("arrived");
+    expect(indoorArrivalRadii).toContain(DEFAULT_VENDOR_ARRIVAL_DISTANCE_M);
+    expect(indoorArrivalRadii).toContain(MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M);
+    expect(result.finalDistance ?? 99).toBeLessThanOrEqual(MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M);
+    expect(steerGoals.some((g) => g.kind === "approach")).toBe(false);
+  });
+
+  it("detects outdoor points near a waypoint polyline across landblock boundaries", () => {
+    const start = makeWorldPos(0x7f900039, 185, 100, 144);
+    const end = makeWorldPos(0x80900001, 15, 100, 144);
+    const onChord = makeWorldPos(0x7f900039, 191, 100 + OUTDOOR_PORTAL_AVOID_RADIUS - 1, 144);
+    const farOff = makeWorldPos(0x7f900039, 191, 100 + OUTDOOR_PORTAL_AVOID_RADIUS + 5, 144);
+    const highAbove = makeWorldPos(0x7f900039, 191, 100, 165);
+
+    expect(isOutdoorPointNearPath(onChord, [start, end], OUTDOOR_PORTAL_AVOID_RADIUS)).toBe(true);
+    expect(isOutdoorPointNearPath(farOff, [start, end], OUTDOOR_PORTAL_AVOID_RADIUS)).toBe(false);
+    expect(isOutdoorPointNearPath(highAbove, [start, end], OUTDOOR_PORTAL_AVOID_RADIUS)).toBe(
+      false,
+    );
+  });
+
+  it("hot-swaps an outdoor detour via native avoidPortals when a non-target portal replicates mid-leg", async () => {
+    const startPos = makeWorldPos(0x7f900026, 100, 140, 144);
+    const goalPos = makeWorldPos(0x7f900026, 100, 40, 144);
+    const strayPortalGuid = 0x77f900aa;
+    let portalSpawned = false;
+    const avoidPortalsFlags: boolean[] = [];
+
+    const { ctx } = createNavHarness({
+      startPos,
+      entities: (params) =>
+        params?.category === "portal" && portalSpawned
+          ? [
+              makeEntity({
+                guid: strayPortalGuid,
+                name: "Sanctum Residential Halls",
+                category: "portal",
+                position: makeWorldPos(0x7f900026, 102, 90, 144),
+                distanceToSelf: 30,
+              }),
+            ]
+          : [],
+      preview: (req, selfPos) => {
+        if (req.kind !== "outdoor-path") return { kind: "raycast" as const, results: [] };
+        avoidPortalsFlags.push(req.avoidPortals);
+        const detour = portalSpawned && req.avoidPortals;
+        return {
+          kind: "outdoor-path" as const,
+          reachable: true,
+          reachedGoal: true,
+          waypoints: detour
+            ? [selfPos, makeWorldPos(0x7f900026, 118, 90, 144), goalPos]
+            : [startPos, makeWorldPos(0x7f900026, 100, 90, 144), goalPos],
+          totalDistance: detour ? 108 : 100,
+        };
+      },
+      onSteer: (goal, corrId, setPos) => {
+        if (goal.kind === "follow-path" && corrId >= 2) {
+          const last = goal.waypoints[goal.waypoints.length - 1];
+          if (last) setPos(last);
+        }
+      },
+      onPollEvents: (pollIndex, _corrId, seq, setPos) => {
+        if (pollIndex !== 1) return null;
+        portalSpawned = true;
+        setPos(makeWorldPos(0x7f900026, 100, 120, 144));
+        return {
+          latestSeq: seq,
+          events: [
+            {
+              seq,
+              timestampMs: Date.now(),
+              topic: "entities_lifecycle" as const,
+              event: { kind: "entity-spawned" as const, guid: strayPortalGuid },
+            },
+          ],
+        };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, goalPos);
+    expect(result.reached).toBe(true);
+    expect(avoidPortalsFlags.length).toBeGreaterThanOrEqual(2);
+    expect(avoidPortalsFlags.every((flag) => flag === true)).toBe(true);
+    expect(result.timing?.hotSwaps).toBeGreaterThanOrEqual(1);
+  });
+
+  it("exits thin indoor doorway vestibules using interior doorway threshold instead of exterior portal boundary", async () => {
+    const shopCellId = 0xa9b40143;
+    const vestibuleCellId = 0xa9b40145;
+    const interiorThresholdCoords = { x: 136.29, y: 6.0, z: 94.0 };
+    const exteriorPortalCoords = { x: 136.29, y: 5.15, z: 94.0 };
+    const vestibuleFloorPoint = { x: 136.29, y: 5.55, z: 94.0 };
+    const outdoorGoal = makeWorldPos(0xa9b40003, 14.4, 55.6, 78.2);
+
+    const { ctx, preview } = createNavHarness({
+      startPos: makeWorldPos(shopCellId, 138.4, 11.9, 94.0),
+      cells: [
+        makeCell(shopCellId, 138.4, 11.9, 94.0, [
+          { otherCellId: vestibuleCellId, fx: 136.29, fy: 6.0, fz: 94.0, traversal: "walk" },
+        ]),
+        makeCell(
+          vestibuleCellId,
+          136.29,
+          5.35,
+          94.0,
+          [
+            { otherCellId: shopCellId, fx: 136.29, fy: 6.0, fz: 94.0, traversal: "walk" },
+            {
+              otherCellId: null,
+              fx: exteriorPortalCoords.x,
+              fy: exteriorPortalCoords.y,
+              fz: exteriorPortalCoords.z,
+              isOutdoor: true,
+              inwardNormal: { x: 0, y: 1, z: 0 },
+              traversal: "walk",
+            },
+          ],
+          vestibuleFloorPoint,
+        ),
+      ],
+      preview: (req, selfPos) => {
+        if (req.kind === "indoor-path") {
+          if (Math.abs(req.to.coords.y - exteriorPortalCoords.y) < 0.1) {
+            return {
+              kind: "indoor-path" as const,
+              reachable: false,
+              failureReason: "goal-off-mesh" as const,
+              waypoints: [],
+              cellIds: [],
+              totalDistance: 0,
+            };
+          }
+          return {
+            kind: "indoor-path" as const,
+            reachable: true,
+            waypoints: [
+              selfPos,
+              makeWorldPos(
+                vestibuleCellId,
+                vestibuleFloorPoint.x,
+                vestibuleFloorPoint.y,
+                vestibuleFloorPoint.z,
+              ),
+            ],
+            cellIds: [shopCellId, vestibuleCellId],
+            totalDistance: 6.5,
+          };
+        }
+        return {
+          kind: "outdoor-path" as const,
+          reachable: true,
+          reachedGoal: true,
+          waypoints: [selfPos, outdoorGoal],
+          totalDistance: 120,
+        };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, outdoorGoal);
+    expect(result.reached).toBe(true);
+    expect(result.reason).toBe("arrived");
+    const indoorTargets = preview.mock.calls
+      .map((c) => c[0])
+      .filter(
+        (r): r is Extract<LiveApiSchemas["ApiPreviewRequest"], { kind: "indoor-path" }> =>
+          r.kind === "indoor-path",
+      );
+    expect(indoorTargets[0]?.to.coords).toEqual(interiorThresholdCoords);
+  });
+
+  it("enterPortal rejects stray mid-walk teleports far from the target portal as unexpected-teleport", async () => {
+    const startCellId = 0x00070143;
+    const portalCellId = 0x00070118;
+    const targetPortalGuid = 0x70007099;
+    const targetPortalPos = makeWorldPos(portalCellId, 0, -60, 0);
+
+    const runScenario = async (preTeleportDistFromPortal: number) => {
+      const { ctx } = createNavHarness({
+        startPos: makeWorldPos(startCellId, preTeleportDistFromPortal, -60, 0),
+        cells: [
+          makeCell(startCellId, preTeleportDistFromPortal, -60, 0, [
+            { otherCellId: portalCellId, fx: 5, fy: -60, fz: 0, traversal: "walk" },
+          ]),
+          makeCell(portalCellId, 0, -60, 0, [
+            { otherCellId: startCellId, fx: 5, fy: -60, fz: 0, traversal: "walk" },
+          ]),
+        ],
+        entities: () => [
+          makeEntity({
+            guid: targetPortalGuid,
+            name: "Portal to Zaikhal",
+            category: "portal",
+            position: targetPortalPos,
+          }),
+        ],
+        preview: (_req, selfPos) => ({
+          kind: "indoor-path" as const,
+          reachable: true,
+          waypoints: [selfPos, targetPortalPos],
+          cellIds: [startCellId, portalCellId],
+          totalDistance: preTeleportDistFromPortal,
+        }),
+        onSteer: (_goal, _corrId, setPos) => setPos(makeWorldPos(0x934b0021, 10, 10, 18)),
+        onPollEvents: (_pollIndex, corrId, seq) => ({
+          latestSeq: seq,
+          events: [
+            {
+              seq,
+              timestampMs: Date.now(),
+              topic: "movement" as const,
+              event: {
+                kind: "navigation-finished" as const,
+                finished: { correlationId: corrId, outcome: "teleported" as const },
+              },
+            },
+          ],
+        }),
+      });
+      return enterPortal(ctx, targetPortalGuid);
+    };
+
+    expect(await runScenario(TARGET_PORTAL_TELEPORT_RADIUS_M + 12)).toEqual({
+      entered: false,
+      reason: "unexpected-teleport",
+    });
+    expect(await runScenario(TARGET_PORTAL_TELEPORT_RADIUS_M - 3)).toEqual({
+      entered: true,
+      reason: "teleported",
+    });
   });
 });

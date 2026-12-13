@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { parseFlags } from "../src/cli/index.js";
+import {
+  isSafeWorldUseTarget,
+  MAX_SAFE_CROSS_CELL_USE_DISTANCE_M,
+  MAX_SAFE_RAW_WORLD_USE_DISTANCE_M,
+  parseFlags,
+} from "../src/cli/index.js";
+import { MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../src/sdk/nav.js";
+import { makeWorldPos } from "./helpers.js";
 
 describe("CLI parseFlags", () => {
   it("does not swallow positional messages after declared boolean flags", () => {
@@ -25,5 +32,63 @@ describe("CLI parseFlags", () => {
     const res = parseFlags(["--local", "--", "--not-a-flag"], new Set(["local"]));
     expect(res.flags).toEqual({ local: true });
     expect(res.positional).toEqual(["--not-a-flag"]);
+  });
+});
+
+describe("CLI isSafeWorldUseTarget", () => {
+  it("allows same-building indoor vendor use-entity across deep shop counters", () => {
+    const vendor = {
+      category: "vendor" as const,
+      isVendor: true,
+      position: makeWorldPos(0xa9b40141, 139.2, 18.3, 94.0),
+    };
+    expect(
+      isSafeWorldUseTarget(
+        "use-entity",
+        0xa9b40143,
+        vendor,
+        MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M - 0.5,
+      ),
+    ).toBe(true);
+    // Reject when standing outdoors trying to reach an indoor vendor, or beyond counter range.
+    expect(isSafeWorldUseTarget("use-entity", 0xa9b40029, vendor, 3.0)).toBe(false);
+    expect(
+      isSafeWorldUseTarget(
+        "use-entity",
+        0xa9b40143,
+        vendor,
+        MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M + 0.5,
+      ),
+    ).toBe(false);
+    // Reject cross-landblock indoor vendor.
+    expect(isSafeWorldUseTarget("use-entity", 0xa9b50143, vendor, 4.0)).toBe(false);
+  });
+
+  it("still guards non-vendor cross-cell indoor targets and distant outdoor targets", () => {
+    const npc = {
+      category: "npc" as const,
+      isVendor: false,
+      position: makeWorldPos(0xa9b40141, 139.2, 18.3, 94.0),
+    };
+    expect(
+      isSafeWorldUseTarget("use-entity", 0xa9b40143, npc, MAX_SAFE_CROSS_CELL_USE_DISTANCE_M + 0.5),
+    ).toBe(false);
+    expect(
+      isSafeWorldUseTarget("use-entity", 0xa9b40143, npc, MAX_SAFE_CROSS_CELL_USE_DISTANCE_M - 0.5),
+    ).toBe(true);
+
+    const outdoorTarget = {
+      category: "npc" as const,
+      isVendor: false,
+      position: makeWorldPos(0xa9b40029, 130, 20, 94),
+    };
+    expect(
+      isSafeWorldUseTarget(
+        "use-entity",
+        0xa9b40029,
+        outdoorTarget,
+        MAX_SAFE_RAW_WORLD_USE_DISTANCE_M + 0.5,
+      ),
+    ).toBe(false);
   });
 });

@@ -104,6 +104,7 @@ export interface TraverseOptions
   extends Pick<
     NavigateOptions,
     | "arrivalDistance"
+    | "fallbackArrivalDistance"
     | "gait"
     | "maxSteps"
     | "stuckTimeoutMs"
@@ -491,6 +492,9 @@ export async function traverse(
   };
   const baseNavOpts: NavigateOptions = {
     ...(options.arrivalDistance !== undefined ? { arrivalDistance: options.arrivalDistance } : {}),
+    ...(options.fallbackArrivalDistance !== undefined
+      ? { fallbackArrivalDistance: options.fallbackArrivalDistance }
+      : {}),
     ...(options.gait !== undefined ? { gait: options.gait } : {}),
     ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
     ...(options.stuckTimeoutMs !== undefined ? { stuckTimeoutMs: options.stuckTimeoutMs } : {}),

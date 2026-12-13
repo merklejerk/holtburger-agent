@@ -2,7 +2,6 @@ import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   type CombatPosture,
   DEFAULT_DOOR_POLICY,
-  DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
   defineTask,
   ensureCombatMode,
@@ -19,6 +18,7 @@ import {
   parseNumberArg,
   parseUint32Id,
   resolveCellFloorPosition,
+  resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,
   type SurvivalPosture,
@@ -30,6 +30,7 @@ import {
   type TraverseWatchPolicy,
   toUint32,
   traverse,
+  worldDistance,
 } from "../sdk/index.js";
 
 function formatNavIncidents(incidents?: NavIncident[]): string {
@@ -449,23 +450,34 @@ export default defineTask({
             },
           ]);
 
-          const entityArrival =
-            explicitDistance ?? (target.isVendor ? DEFAULT_VENDOR_ARRIVAL_DISTANCE_M : 2.0);
+          const {
+            arrivalDistance: entityArrival,
+            fallbackArrivalDistance,
+            maxAcceptableArrival,
+          } = resolveEntityArrivalPlan(target, explicitDistance);
           const res = await traverse(ctx, [target.position], {
             goalLabel: target.name,
             policy,
             arrivalDistance: Math.max(entityArrival, 2.5),
+            ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
             gait,
             maxSteps,
             maxDropHeight,
           });
           if (res.reached && res.reason === "arrived") {
-            await runSteer(
-              ctx,
-              { kind: "approach", target: target.guid, arrivalDistance: entityArrival, gait },
-              2_500,
-              10_000,
-            ).catch(() => {});
+            // Skip trailing `approach` when already within acceptable arrival range (e.g. across a shop counter).
+            const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+            const afterDist = afterSelf?.position
+              ? worldDistance(afterSelf.position, target.position)
+              : null;
+            if (afterDist === null || afterDist > maxAcceptableArrival) {
+              await runSteer(
+                ctx,
+                { kind: "approach", target: target.guid, arrivalDistance: entityArrival, gait },
+                2_500,
+                10_000,
+              ).catch(() => {});
+            }
           }
           await ctx.hud.clearMarkers();
           if (res.reached) {

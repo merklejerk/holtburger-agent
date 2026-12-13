@@ -20,7 +20,14 @@ import {
   upsertLoadoutItem,
   whitelistEquippedLoadout,
 } from "../sdk/loadout.js";
-import { formatHexId, isIndoorLandblock, parseUint32Id, toUint32 } from "../sdk/spatial.js";
+import { MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../sdk/nav.js";
+import {
+  formatHexId,
+  isIndoorLandblock,
+  landblockBlock,
+  parseUint32Id,
+  toUint32,
+} from "../sdk/spatial.js";
 import {
   createStateStore,
   resolveStateIdentity,
@@ -616,8 +623,49 @@ async function callDaemonAndPrint(
   printJson(await daemonJson(baseUrl, method, endpoint, body));
 }
 
-const MAX_SAFE_RAW_WORLD_USE_DISTANCE_M = 4.5;
-const MAX_SAFE_CROSS_CELL_USE_DISTANCE_M = 3.5;
+export const MAX_SAFE_RAW_WORLD_USE_DISTANCE_M = 4.5;
+export const MAX_SAFE_CROSS_CELL_USE_DISTANCE_M = 3.5;
+
+/**
+ * Pure predicate deciding whether a raw CLI world-target interaction is safe from AC's blind
+ * walk-to-use behavior. Allows same-building indoor vendor interactions across deep shop counters
+ * up to `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M`.
+ */
+export function isSafeWorldUseTarget(
+  commandKind: LiveApiSchemas["ApiCommand"]["kind"],
+  selfCell: number,
+  target: Pick<LiveApiSchemas["EntitySummary"], "category" | "isVendor" | "position">,
+  dist: number,
+): boolean {
+  if (!target.position) return true;
+  const selfUnsigned = toUint32(selfCell);
+  const targetCell = toUint32(target.position.landblockId);
+  const selfIndoor = isIndoorLandblock(selfUnsigned);
+  const targetIndoor = isIndoorLandblock(targetCell);
+
+  // Vendors behind deep shop counters live in a separate indoor cell within the same building
+  // landblock and can be opened directly across the counter without walking around walls.
+  if (
+    commandKind === "use-entity" &&
+    target.isVendor &&
+    selfIndoor &&
+    targetIndoor &&
+    landblockBlock(selfUnsigned) === landblockBlock(targetCell) &&
+    dist <= MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M
+  ) {
+    return true;
+  }
+
+  const outsideToInside = !selfIndoor && targetIndoor;
+  const crossRoomIndoor =
+    selfIndoor &&
+    targetIndoor &&
+    selfUnsigned !== targetCell &&
+    target.category !== "door" &&
+    dist > MAX_SAFE_CROSS_CELL_USE_DISTANCE_M;
+
+  return !(dist > MAX_SAFE_RAW_WORLD_USE_DISTANCE_M || outsideToInside || crossRoomIndoor);
+}
 
 /**
  * Prevent raw `./bot cmd` `use-entity` / `use-item` / `inventory give` from triggering AC's
@@ -648,17 +696,8 @@ async function assertSafeWorldUseTarget(
   const dist = target.distanceToSelf ?? Number.POSITIVE_INFINITY;
   const selfCell = toUint32(self.position.landblockId);
   const targetCell = toUint32(target.position.landblockId);
-  const selfIndoor = isIndoorLandblock(selfCell);
-  const targetIndoor = isIndoorLandblock(targetCell);
-  const outsideToInside = !selfIndoor && targetIndoor;
-  const crossRoomIndoor =
-    selfIndoor &&
-    targetIndoor &&
-    selfCell !== targetCell &&
-    target.category !== "door" &&
-    dist > MAX_SAFE_CROSS_CELL_USE_DISTANCE_M;
 
-  if (dist > MAX_SAFE_RAW_WORLD_USE_DISTANCE_M || outsideToInside || crossRoomIndoor) {
+  if (!isSafeWorldUseTarget(command.kind, selfCell, target, dist)) {
     throw new Error(
       `Refusing raw ${command.kind} on world target "${target.name}" (${formatHexId(target.guid)}) from ${dist.toFixed(1)}m away (${formatHexId(selfCell)} -> ${formatHexId(targetCell)}): AC walk-to-use walks blindly into walls/corners. Navigate there first with \`./bot run travel --entity ${formatHexId(target.guid)}\` (or pass --force to override).`,
     );

@@ -61,6 +61,7 @@ export {
   DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
   enterPortal,
+  MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
@@ -69,6 +70,7 @@ export {
   navigateToEntity,
   navigateToPosition,
   resolveCellFloorPosition,
+  resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,
 } from "./nav.js";

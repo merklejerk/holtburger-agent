@@ -836,6 +836,7 @@ export async function unpinchOutdoorStart(
           from: cand.pos,
           to: destination,
           arrivalRadius: null,
+          avoidPortals: true,
           avoidPositions: null,
           clearanceRadius: null,
           spacing: null,
