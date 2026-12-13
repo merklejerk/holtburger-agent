@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import { engageCombat, hasSameFloorHostile } from "./combat.js";
+import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
 import {
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
@@ -59,6 +60,11 @@ export interface TraversalPolicy {
   holdOnEscalate?: boolean;
   /** Maximum duration in milliseconds to hold safely awaiting Brain override (default `60_000`). */
   holdTimeoutMs?: number;
+  /**
+   * When true, falls back to multi-hop `walkable-surfaces` + `jump-to` climbing when grounded
+   * routing returns `no-path` (e.g., vertical jumping puzzles or elevated ledges).
+   */
+  allowJump?: boolean;
 }
 
 export const DEFAULT_TRAVERSAL_POLICY: TraversalPolicy = {
@@ -467,6 +473,7 @@ export async function traverse(
   let totalSteps = 0;
   let totalKills = 0;
   let combatInterrupts = 0;
+  let jumpAttempts = 0;
   let clearWatchSuppressUntil = 0;
   const allIncidents: NavIncident[] = [];
   const timingAccum = { steerMs: 0, planMs: 0, doorMs: 0, combatMs: 0, replans: 0, hotSwaps: 0 };
@@ -635,6 +642,36 @@ export async function traverse(
       totalKills += combat.kills;
       if (combat.kills > 0) {
         // Blocker cleared — resume monotonically from the remaining destinations!
+        continue;
+      }
+    }
+
+    // Optional multi-hop vertical/gap jump climb when grounded routing has no walkable path.
+    if (nav.reason === "no-path" && policy.allowJump === true && jumpAttempts < 2) {
+      jumpAttempts++;
+      const indoorGoal = isIndoorLandblock(primaryDest.landblockId);
+      const topology = indoorGoal
+        ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
+        : null;
+      const jumpGoal: JumpGoal =
+        indoorGoal && topology
+          ? {
+              kind: "cells",
+              cellIds: collectWalkableComponentToCell(topology.cells, primaryDest.landblockId),
+              targetPos: primaryDest,
+            }
+          : {
+              kind: "position",
+              position: primaryDest,
+              radius: Math.max(4.0, options.arrivalDistance ?? 2.0),
+            };
+      const climb = await executeJumpChain(ctx, jumpGoal, {
+        topology,
+        survivalConfig,
+        goalLabel: options.goalLabel,
+      });
+      totalSteps += climb.hopsExecuted;
+      if (climb.reached) {
         continue;
       }
     }

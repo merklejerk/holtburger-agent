@@ -797,6 +797,7 @@ async function issueCombatSteer(
           kind: "indoor-path",
           from: null,
           to: destination,
+          arrivalRadius: null,
           corridorCellIds: null,
           avoidCellIds: null,
           maxDropHeight: 1.5,

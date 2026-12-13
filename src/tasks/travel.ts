@@ -207,7 +207,7 @@ async function tryEnterPortal(
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--allow-jump] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
     const coordsArg = typeof args.coords === "string" ? args.coords.trim() : "";
@@ -238,6 +238,7 @@ export default defineTask({
       survival,
       ...(watch ? { watch } : {}),
       ...(args["no-hold"] === true ? { holdOnEscalate: false } : {}),
+      ...(args["allow-jump"] === true ? { allowJump: true } : {}),
     };
 
     const explicitDistance =

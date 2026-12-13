@@ -14,6 +14,9 @@ import {
   type TaskContext,
 } from "../sdk/index.js";
 
+/** Minimum time a corpse loot window stays open so viewers can see it without delaying multi-item loots. */
+const MIN_LOOT_WINDOW_VISIBLE_MS = 450;
+
 /**
  * Run survival reflexes if vitals are low while looting a corpse, closing the world container
  * beforehand (ACE rejects casts with "You're too busy!" while a container is open) and restoring
@@ -118,6 +121,7 @@ export default defineTask({
         if (inv.openWorldContainer !== corpse.guid) {
           continue;
         }
+        const openedAt = Date.now();
 
         const container = inv.containers.find((c) => c.guid === corpse.guid);
         const toLoot = (container?.items ?? []).filter((item) => {
@@ -141,7 +145,11 @@ export default defineTask({
               await ctx.hud.toast(`Looted RARE: ${item.name}!`, "success", "alert");
             }
           }
-          await ctx.sleep(420);
+        }
+
+        const remainingVisibleMs = MIN_LOOT_WINDOW_VISIBLE_MS - (Date.now() - openedAt);
+        if (remainingVisibleMs > 0) {
+          await ctx.sleep(remainingVisibleMs);
         }
 
         await ctx.client

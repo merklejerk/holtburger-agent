@@ -753,6 +753,7 @@ export async function escapeSteepSlopeDownhill(
       .preview(
         {
           kind: "jump-to",
+          from: null,
           target: candidate,
           normal: null,
           power: null,

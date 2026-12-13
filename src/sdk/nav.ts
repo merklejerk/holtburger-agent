@@ -482,11 +482,16 @@ async function planLeg(
     // Leave corridorCellIds unset by default so h3d's two-pass door-aware indoor-path
     // can route around closed doors instead of being pinned to static BFS cells.
     const avoidCellIds = params.avoidCells.size > 0 ? Array.from(params.avoidCells) : null;
+    const indoorArrivalRadius =
+      !isChunked && params.arrivalRadius !== undefined && params.arrivalRadius > 0
+        ? Math.min(16, params.arrivalRadius)
+        : null;
     let preview = await ctx.client.preview(
       {
         kind: "indoor-path",
         from: null,
         to: planDest,
+        arrivalRadius: indoorArrivalRadius,
         corridorCellIds: null,
         avoidCellIds,
         maxDropHeight: params.maxDropHeight,
@@ -508,6 +513,7 @@ async function planLeg(
           kind: "indoor-path",
           from: null,
           to: planDest,
+          arrivalRadius: indoorArrivalRadius,
           corridorCellIds: chunkCorridor,
           avoidCellIds,
           maxDropHeight: params.maxDropHeight,
@@ -1094,19 +1100,50 @@ async function handleSteerFailure(
 
   const stuckReason = steer.stuckDetail?.reason;
   const isTerrainStuck = stuckReason === "steep-slope" || stuckReason === "edge-drop";
-  const isEntityStuck = stuckReason === "entity" && Boolean(steer.stuckDetail?.blockingEntity);
+  const blockingGuid =
+    stuckReason === "entity" && steer.stuckDetail?.blockingEntity
+      ? steer.stuckDetail.blockingEntity
+      : null;
   const crowd = isTerrainStuck ? [] : await findCrowdBlockers(ctx);
-  if (isEntityStuck || crowd.length > 0) {
-    if (isEntityStuck && state.runtime.entityPushRetries === 0) {
+
+  // Distinguish hostile blockers from non-hostile solid props/NPCs so we detour around signs/NPCs
+  // instead of misreporting them as `blocked-by-hostiles`.
+  let hostileEntityStuck = false;
+  if (blockingGuid !== null) {
+    const blockingDetail = await ctx.client
+      .getEntityDetail(blockingGuid, undefined, ctx.signal)
+      .catch(() => null);
+    if (blockingDetail && !blockingDetail.isHostile) {
+      const obstaclePos = blockingDetail.position;
+      const alreadyAvoided =
+        obstaclePos != null &&
+        state.route.avoidOutdoorPositions.some(
+          (a) =>
+            (worldDistance(a.position, obstaclePos) ?? Number.POSITIVE_INFINITY) <=
+            (a.radius ?? 3.0),
+        );
+      if (
+        !state.route.indoor &&
+        obstaclePos &&
+        !alreadyAvoided &&
+        state.route.avoidOutdoorPositions.length < MAX_AVOID_OUTDOOR_POSITIONS
+      ) {
+        state.route.avoidOutdoorPositions.push({
+          position: obstaclePos,
+          radius: 3.0,
+        });
+      }
+    } else {
+      hostileEntityStuck = true;
+    }
+  }
+
+  if (hostileEntityStuck || crowd.length > 0) {
+    if (hostileEntityStuck && state.runtime.entityPushRetries === 0) {
       state.runtime.entityPushRetries++;
       return "replan";
     }
-    const blockingGuids =
-      crowd.length > 0
-        ? crowd
-        : steer.stuckDetail?.blockingEntity
-          ? [steer.stuckDetail.blockingEntity]
-          : [];
+    const blockingGuids = crowd.length > 0 ? crowd : blockingGuid !== null ? [blockingGuid] : [];
     return finalizeResult(state, {
       reached: false,
       reason: "blocked-by-hostiles",

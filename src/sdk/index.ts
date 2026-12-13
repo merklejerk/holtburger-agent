@@ -12,6 +12,19 @@ export {
   VULN_MIN_HP_FRACTION,
 } from "./combat.js";
 export {
+  clampPointIntoPad,
+  collectWalkableComponentToCell,
+  type ExecuteJumpChainOptions,
+  executeJumpChain,
+  isGoalSurface,
+  type JumpChainPlan,
+  type JumpClimbResult,
+  type JumpGoal,
+  type JumpHop,
+  type PlanJumpChainOptions,
+  planJumpChain,
+} from "./jump-nav.js";
+export {
   type CharacterLoadout,
   classifyEntityForLoadout,
   createEmptyLoadout,

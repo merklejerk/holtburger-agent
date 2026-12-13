@@ -2115,6 +2115,16 @@ export interface components {
             to: components["schemas"]["WorldPosition"];
         } | {
             /**
+             * Format: float
+             * @description Optional planar arrival tolerance in meters around `to` (default `0.0`; finite in
+             *      `[0.0, 16.0]`). When `> 0.0`, succeeds upon reaching any walkable, non-avoid floor
+             *      node on the same level within `arrivalRadius` of `to` without a closed door between
+             *      that node and `to` — useful for targeting solid indoor props, chests, pedestals, or
+             *      NPCs.
+             * @default null
+             */
+            arrivalRadius: number | null;
+            /**
              * @description Optional indoor EnvCell GUIDs (`0..=256`, same landblock) to exclude from routing.
              * @default null
              */
@@ -2185,6 +2195,12 @@ export interface components {
             position: components["schemas"]["WorldPosition"] | null;
         } | {
             /**
+             * @description Optional hypothetical grounded takeoff position (defaults to the local player's live
+             *      pose). Enables verifying multi-hop ledge-to-ledge jump chains before taking the first jump.
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /**
              * @description When `true`, returns sampled `WorldPosition` points along the collision-simulated trajectory.
              * @default false
              */
@@ -2204,6 +2220,67 @@ export interface components {
             power: number | null;
             /** @description Target surface position (outdoor or indoor cell `WorldPosition`). */
             target: components["schemas"]["WorldPosition"];
+        } | {
+            /**
+             * @description Optional indoor EnvCell GUIDs (`1..=64`, same landblock as `center`) to scan directly
+             *      (for example, all cells in a vertical shaft). When omitted, scans resident geometry
+             *      within `radius` around `center`.
+             * @default null
+             */
+            cellIds: components["schemas"]["Guid"][] | null;
+            /**
+             * @description Reference origin for radial/vertical windowing and distance sorting (defaults to the
+             *      local player's current position).
+             * @default null
+             */
+            center: components["schemas"]["WorldPosition"] | null;
+            /**
+             * @description When `true`, pre-filters pads by ballistic jump range and runs the collision-backed
+             *      `jump-to` solver from `from` (defaults to the player's current pose) to populate `jump`.
+             * @default false
+             */
+            checkJumpReachable: boolean;
+            /**
+             * Format: float
+             * @description Horizontal standing clearance radius in meters verified above each pad (default `0.35`;
+             *      finite in `[0.15, 1.0]`).
+             * @default null
+             */
+            clearanceRadius: number | null;
+            /**
+             * @description Optional hypothetical grounded takeoff position used when `checkJumpReachable: true`
+             *      (defaults to the local player's live pose).
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /** @constant */
+            kind: "walkable-surfaces";
+            /**
+             * Format: uint
+             * @description Maximum clustered pads returned, sorted by ascending 3D distance from `center`
+             *      (default `64`; `1..=256`).
+             * @default null
+             */
+            limit: number | null;
+            /**
+             * Format: float
+             * @description Optional maximum Z offset relative to `center.coords.z` (meters).
+             * @default null
+             */
+            maxZOffset: number | null;
+            /**
+             * Format: float
+             * @description Optional minimum Z offset relative to `center.coords.z` (meters).
+             * @default null
+             */
+            minZOffset: number | null;
+            /**
+             * Format: float
+             * @description Planar search radius in meters when `cellIds` is omitted (default `15.0`; finite in
+             *      `[1.0, 48.0]`).
+             * @default null
+             */
+            radius: number | null;
         };
         /** @description Discriminated union of responses returned by `POST /v1/preview` and WS `preview` requests. */
         ApiPreviewResponse: ({
@@ -2238,7 +2315,10 @@ export interface components {
         } & components["schemas"]["OutdoorCoordsPreview"]) | ({
             /** @constant */
             kind: "jump-to";
-        } & components["schemas"]["JumpToPreview"]);
+        } & components["schemas"]["JumpToPreview"]) | ({
+            /** @constant */
+            kind: "walkable-surfaces";
+        } & components["schemas"]["WalkableSurfacesPreview"]);
         /** @description Unified read query enum shared by WebSocket (`WS /v1/ws`) and V8 scripting (`op_query`). */
         ApiQuery: {
             /** @constant */
@@ -5380,6 +5460,50 @@ export interface components {
         };
         /** @enum {string} */
         WaitUntil: "accepted" | "settled";
+        /** @description Jump-reachability summary attached to a `WalkableSurfaceView` when `checkJumpReachable: true`. */
+        WalkableSurfaceJumpView: {
+            /**
+             * Format: float
+             * @description Maximum body Z altitude reached along the simulated arc.
+             */
+            apexZ?: number | null;
+            /** @description Predicted touchdown surface position (when verified or a close miss was simulated). */
+            landedPosition?: components["schemas"]["WorldPosition"] | null;
+            /**
+             * Format: float
+             * @description Lowest verified jump power in `[0.001, 1.0]` when reachable.
+             */
+            power?: number | null;
+            /** @description `true` iff a collision-verified jump arc lands on this pad. */
+            reachable: boolean;
+            /** @description Structured reason when `reachable == false`. */
+            reason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
+        };
+        /** @description One clearance-verified walkable landing pad returned by `ApiPreviewRequest::WalkableSurfaces`. */
+        WalkableSurfaceView: {
+            /**
+             * Format: float
+             * @description Approximate planar (XY) area of the clustered pad in square meters.
+             */
+            area: number;
+            /** @description Maximum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
+            boundsMax: components["schemas"]["Vector3"];
+            /** @description Minimum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
+            boundsMin: components["schemas"]["Vector3"];
+            /** @description Jump reachability from `from` (or current pose), populated when `checkJumpReachable: true`. */
+            jump?: components["schemas"]["WalkableSurfaceJumpView"] | null;
+            /** @description Average unit upward surface normal (`normal.z >= 0.664`, ready for `jump-to`). */
+            normal: components["schemas"]["Vector3"];
+            /** @description Representative clearance-verified standing point on the pad (ready for `jump-to`). */
+            position: components["schemas"]["WorldPosition"];
+        };
+        /** @description Result of `ApiPreviewRequest::WalkableSurfaces`. */
+        WalkableSurfacesPreview: {
+            /** @description Clustered landing pads sorted by ascending 3D distance from `center`. */
+            surfaces: components["schemas"]["WalkableSurfaceView"][];
+            /** @description `true` when more valid pads were discovered than `limit`. */
+            truncated: boolean;
+        };
         /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
         WaypointView: {
             /** @description Active outdoor waypoint, or `null` when no waypoint is set. */
