@@ -9,7 +9,7 @@ function makeCorpse(guid: number, name: string): LiveApiSchemas["EntitySummary"]
     name,
     category: "corpse",
     isHostile: false,
-    facts: { isCorpse: true } as LiveApiSchemas["EntityFactsView"],
+    facts: null,
   });
 }
 
@@ -30,6 +30,10 @@ describe("loot findNearbyCorpses", () => {
 
     expect(found).toEqual([corpse]);
     expect(getEntities).toHaveBeenCalledTimes(1);
+    expect(getEntities).toHaveBeenCalledWith(
+      expect.objectContaining({ category: "corpse", worldOnly: true }),
+      expect.anything(),
+    );
     expect(sleepSpy).not.toHaveBeenCalled();
   });
 

@@ -3,6 +3,7 @@ import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   clampPointIntoPad,
   collectWalkableComponentToCell,
+  DEFAULT_SURFACE_CLEARANCE_M,
   executeJumpChain,
   planJumpChain,
 } from "../src/sdk/jump-nav.js";
@@ -221,5 +222,121 @@ describe("jump-nav vertical surface solver", () => {
     expect(result.reached).toBe(true);
     expect(result.attempts).toBe(2);
     expect(result.hopsExecuted).toBe(2);
+  });
+
+  it("scales surface search radius with vertical climb, tries standoff floor takeoffs, and lands on near edges", async () => {
+    const startPos = makeWorldPos(0x5860013a, 51.0, -56.0, 0.0);
+    const lowLedge = makePad(0x5860013a, 51.4, -55.8, 4.95, 0.5, 1.5);
+    const highGoal = makePad(0x586002cd, 54.4, -70.0, 12.0, 2.0, 2.5);
+    const flatFloorNoise = makePad(0x5860013b, 50.0, -70.0, 0.0, 5.0, 5.0);
+
+    const floorCells: LiveApiSchemas["WorldCellsView"]["cells"] = [
+      {
+        cellId: 0x5860013a,
+        origin: { x: 50, y: -60, z: 0 },
+        floorPoint: { x: 51.0, y: -56.0, z: 0 },
+        seenOutside: false,
+        visibleCells: [],
+        portals: [
+          {
+            otherCellId: 0x5860013b,
+            isOutdoor: false,
+            center: { x: 50, y: -65, z: 0 },
+            floorCenter: { x: 50, y: -65, z: 0 },
+            minZ: 0,
+            height: 3,
+            width: 3,
+            walkable: true,
+            traversal: "walk",
+            vertices: [],
+          },
+        ],
+      },
+      {
+        cellId: 0x5860013b,
+        origin: { x: 50, y: -62, z: 0 },
+        floorPoint: { x: 51.0, y: -62.0, z: 0 },
+        seenOutside: false,
+        visibleCells: [],
+        portals: [],
+      },
+    ];
+
+    let capturedRadius = 0;
+    let capturedClearance: number | null | undefined;
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "walkable-surfaces") {
+        capturedRadius = req.radius ?? 0;
+        capturedClearance = req.clearanceRadius;
+        return {
+          kind: "walkable-surfaces" as const,
+          surfaces: [flatFloorNoise, lowLedge, highGoal],
+          truncated: false,
+        };
+      }
+      if (req.kind === "jump-to") {
+        const fromY = req.from?.coords.y ?? 0;
+        const fromZ = req.from?.coords.z ?? 0;
+        // Hop 1: only succeeds from the standoff floor cell (y <= -61), blocked right underneath (y > -58).
+        if (fromZ < 1 && Math.abs(req.target.coords.z - 4.95) < 0.2) {
+          return fromY <= -61
+            ? { kind: "jump-to" as const, reachable: true, attempts: 1, power: 0.9, apexZ: 6.0 }
+            : {
+                kind: "jump-to" as const,
+                reachable: false,
+                attempts: 1,
+                reason: "obstructed" as const,
+              };
+        }
+        // Hop 2: pad center (y = -70) is out of range, near-edge landing (y > -68.5) succeeds.
+        if (Math.abs(fromZ - 4.95) < 0.2 && Math.abs(req.target.coords.z - 12.0) < 0.2) {
+          return req.target.coords.y > -68.5
+            ? { kind: "jump-to" as const, reachable: true, attempts: 1, power: 0.8, apexZ: 13.0 }
+            : {
+                kind: "jump-to" as const,
+                reachable: false,
+                attempts: 1,
+                reason: "out-of-range" as const,
+              };
+        }
+        return {
+          kind: "jump-to" as const,
+          reachable: false,
+          attempts: 1,
+          reason: "out-of-range" as const,
+        };
+      }
+      throw new Error(`Unexpected preview: ${req.kind}`);
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        preview,
+        getWorldCells: vi.fn(async () => ({
+          landblockId: 0x58600000,
+          isOutdoor: false,
+          cells: floorCells,
+        })),
+      },
+    });
+
+    const plan = await planJumpChain(
+      ctx,
+      startPos,
+      {
+        kind: "cells",
+        cellIds: new Set([0x586002cd]),
+        targetPos: makeWorldPos(0x586002cd, 51.0, -56.0, 30.0),
+      },
+      { topology: { landblockId: 0x58600000, isOutdoor: false, cells: floorCells } },
+    );
+
+    expect(capturedClearance).toBe(DEFAULT_SURFACE_CLEARANCE_M);
+    // Even with zero planar span (standing directly beneath goal), 30m climb expands radius to cover room walls.
+    expect(capturedRadius).toBeGreaterThanOrEqual(42);
+    expect(plan).not.toBeNull();
+    expect(plan?.hops).toHaveLength(2);
+    expect(plan?.hops[0]?.takeoff.coords.y).toBeLessThanOrEqual(-61);
+    expect(plan?.hops[1]?.target.coords.y).toBeGreaterThan(-68.5);
   });
 });

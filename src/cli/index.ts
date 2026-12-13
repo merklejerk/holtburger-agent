@@ -34,7 +34,7 @@ import {
   type StateIdentity,
   type StateScope,
 } from "../sdk/state.js";
-import { parseNumberArg } from "../sdk/task-runtime.js";
+import { parseNumberArg, TASK_ROOTS } from "../sdk/task-runtime.js";
 import {
   lookupWeaknessByCreatureType,
   lookupWeaknessByWcid,
@@ -301,35 +301,37 @@ async function cmdDetach(rootDir: string): Promise<void> {
 }
 
 async function cmdTasks(rootDir: string): Promise<void> {
-  const tasksDir = path.join(rootDir, "src", "tasks");
-  if (!fs.existsSync(tasksDir)) {
-    printJson({ tasks: [] });
-    return;
-  }
-  const files = fs
-    .readdirSync(tasksDir)
-    .filter((f) => f.endsWith(".ts"))
-    .sort();
-  const tasks: Array<{ name: string; file: string; description: string }> = [];
+  const tasks: Array<{ name: string; scope: "core" | "local"; file: string; description: string }> =
+    [];
 
-  for (const file of files) {
-    const fullPath = path.join(tasksDir, file);
-    const fallbackName = path.basename(file, ".ts");
-    try {
-      const mod = (await import(pathToFileURL(fullPath).href)) as {
-        default?: { name?: string; description?: string };
-      };
-      tasks.push({
-        name: mod.default?.name ?? fallbackName,
-        file: `src/tasks/${file}`,
-        description: mod.default?.description ?? "(no description)",
-      });
-    } catch (err) {
-      tasks.push({
-        name: fallbackName,
-        file: `src/tasks/${file}`,
-        description: `Error loading task: ${err instanceof Error ? err.message : String(err)}`,
-      });
+  for (const root of TASK_ROOTS) {
+    const dir = path.join(rootDir, ...root.segments);
+    if (!fs.existsSync(dir)) continue;
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".ts"))
+      .sort();
+    for (const file of files) {
+      const fullPath = path.join(dir, file);
+      const fallbackName = path.basename(file, ".ts");
+      try {
+        const mod = (await import(pathToFileURL(fullPath).href)) as {
+          default?: { name?: string; description?: string };
+        };
+        tasks.push({
+          name: mod.default?.name ?? fallbackName,
+          scope: root.scope,
+          file: `${root.prefix}/${file}`,
+          description: mod.default?.description ?? "(no description)",
+        });
+      } catch (err) {
+        tasks.push({
+          name: fallbackName,
+          scope: root.scope,
+          file: `${root.prefix}/${file}`,
+          description: `Error loading task: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
     }
   }
 
@@ -349,7 +351,7 @@ function printHelp(): void {
       "  snapshot [--full]                                       Compact live game state summary",
       "",
       "Task Execution & Co-op Control:",
-      "  tasks                                                   List available tasks in src/tasks/",
+      "  tasks                                                   List available tasks in src/tasks/ and local-tasks/",
       "  run <task-or-path> [--arg value ...]                    Run (or replace) a hot-reloaded TS task",
       "  stop                                                    Stop active task and halt movement/combat",
       "  pause                                                   Pause automation and wait",

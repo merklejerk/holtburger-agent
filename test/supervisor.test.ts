@@ -233,4 +233,31 @@ describe("TaskSupervisor", () => {
     expect(sup.activeTask?.id).toBe(spawned[1]?.id);
     expect(sup.activeTask?.name).toBe("buff");
   });
+
+  it("resolves local-tasks/<name>.ts as fallback while preserving src/tasks/ precedence", async () => {
+    const rootDir = createWorkspace();
+    const localDir = path.join(rootDir, "local-tasks");
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.writeFileSync(path.join(localDir, "my-quest.ts"), "export default {};\n");
+    // Same name as core task must never shadow src/tasks/combat.ts.
+    fs.writeFileSync(path.join(localDir, "combat.ts"), "export default {};\n");
+
+    const inbox = new InboxQueue();
+    const hud = makeFakeHud();
+    const stopInGame = vi.fn().mockResolvedValue(undefined);
+    const spawnedPaths: string[] = [];
+    const spawner: WorkerSpawner = ({ taskFilePath }) => {
+      spawnedPaths.push(taskFilePath);
+      return new FakeWorker();
+    };
+
+    const sup = new TaskSupervisor({ rootDir, inbox, hud, stopInGame, spawner });
+    sup.setProxyUrl("http://127.0.0.1:9999");
+
+    await sup.runTask("my-quest");
+    expect(spawnedPaths[0]).toBe(path.join(localDir, "my-quest.ts"));
+
+    await sup.runTask("combat");
+    expect(spawnedPaths[1]).toBe(path.join(rootDir, "src", "tasks", "combat.ts"));
+  });
 });

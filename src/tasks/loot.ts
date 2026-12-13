@@ -43,11 +43,11 @@ export async function findNearbyCorpses(
   while (!ctx.signal.aborted) {
     await ctx.checkpoint();
     const entities = await ctx.client.getEntities(
-      { maxDistance: options.maxRange, limit: 60, includeFacts: true, worldOnly: true },
+      { category: "corpse", maxDistance: options.maxRange, limit: 60, worldOnly: true },
       ctx.signal,
     );
     const corpses = entities.filter((e) => {
-      if (!e.facts?.isCorpse) return false;
+      if (e.category !== "corpse") return false;
       if (options.ownOnly && options.selfName) {
         return e.name.toLowerCase().includes(options.selfName);
       }

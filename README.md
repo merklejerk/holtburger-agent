@@ -7,18 +7,18 @@ Instead of asking an LLM to drive 10–20 Hz combat or pathing turn-by-turn, `ho
 ## Architecture (Brain vs. Spine)
 
 ```text
-Coding Agent (agy / codex / claude / pi / ...)   <-- Brain: interprets intent, plans quests, edits src/tasks/
+Coding Agent (agy / codex / claude / pi / ...)   <-- Brain: interprets intent, plans quests, writes local-tasks/
         │  CLI (./bot wait / run / snapshot / say)
         ▼
 Bridge Daemon (src/daemon/)                      <-- Spine: persistent WS /v1/ws, instant brakes,
         │  IPC + gated /v1/* proxy                   human-takeover pause-and-wait, HUD status panel
-        ├──▶ Task Worker (src/tasks/*.ts via tsx)    real-time combat, streaming nav, buffing, looting, crafting
+        ├──▶ Task Worker (src/tasks/ | local-tasks/) real-time combat, streaming nav, buffing, bespoke quest scripts
         ▼
 Holtburger Client (h3d / TUI Live API on localhost:<port>)
 ```
 
 - **Harness-agnostic by design:** Zero MCP servers or vendor-specific plugins required—any agent that can run shell commands and edit TypeScript files works out of the box via [`AGENTS.md`](AGENTS.md) (with [`CLAUDE.md`](CLAUDE.md) and [`GEMINI.md`](GEMINI.md) shims).
-- **Hot-hackable tasks:** Editing or creating a task in `src/tasks/*.ts` takes effect immediately on the next `./bot run <task>` via `tsx` with zero build step and zero WebSocket disconnect.
+- **Hot-hackable tasks with a clean core/local boundary:** `src/sdk/` provides composable gameplay primitives; `src/tasks/*.ts` holds strictly general-purpose committed verbs; gitignored `local-tasks/*.ts` is where agents write bespoke quest/farm orchestrators on the fly. Both hot-reload immediately via `tsx` on `./bot run <task>` with zero build step and zero WebSocket disconnect.
 - **Safe co-op control:** In-game `/bot stop`, `/bot pause`, `/bot resume`, and human manual movement/jumping (`user-takeover`) immediately halt gameplay commands at the daemon's gated `/v1/*` proxy.
 - **`h3d` & TUI support:** Works against any Holtburger Live API client. Visual 3D HUD panels/markers (`h3d.hud`) and `GET /v1/screenshot` are gracefully capability-gated so TUI sessions work seamlessly without them.
 
@@ -53,9 +53,9 @@ Holtburger Client (h3d / TUI Live API on localhost:<port>)
 
 4. **Interact in-game:** Type `/bot <request>` in Holtburger chat (e.g. `/bot buff me`, `/bot travel to Arwic`, `/bot fight nearby mobs`). Use `/bot pause`, `/bot resume`, or `/bot stop` at any time—or simply grab your movement keys to take over immediately.
 
-## Included Tasks (`src/tasks/`)
+## Included Core Tasks (`src/tasks/`)
 
-Run `./bot tasks` to list all available tasks:
+Run `./bot tasks` to list all available core (`src/tasks/`) and gitignored bespoke (`local-tasks/`) tasks. Core tasks stay strictly general-purpose (no quest-specific scripts):
 
 - `travel` — Streaming receding-horizon navigation across outdoor terrain, Town Network portals, and indoor dungeon cells with configurable `--combat rush|defensive|clear`, `--doors open-and-pick|open-only|avoid`, and PVS target watching (`--seek-portal` / `--seek-entity`).
 - `combat` — Real-time magic, missile, and melee combat with concurrent move-while-casting (raycast circle-strafing, curved orbit arcs, LoS cover, pull-to-anchor), matching Elemental Vulnerability opening, and immunity rotation.

@@ -34,17 +34,23 @@ export interface TaskResult {
   data?: Record<string, unknown>;
 }
 
+/** Ordered task roots checked by CLI listing and daemon task resolution (core takes precedence). */
+export const TASK_ROOTS = [
+  { scope: "core", segments: ["src", "tasks"], prefix: "src/tasks" },
+  { scope: "local", segments: ["local-tasks"], prefix: "local-tasks" },
+] as const;
+
 /** Normalized CLI arguments passed into `task.run(ctx, args)`. */
 export type TaskArgs = Record<string, string | boolean>;
 
-/** Standard contract exported as `export default defineTask(...)` from every `src/tasks/*.ts` file. */
+/** Standard contract exported as `export default defineTask(...)` from `src/tasks/*.ts` and `local-tasks/*.ts`. */
 export interface TaskDefinition<TArgs extends TaskArgs = TaskArgs> {
   name: string;
   description: string;
   run(ctx: TaskContext, args: TArgs): Promise<TaskResult>;
 }
 
-/** Helper factory providing strong type inference for task modules in `src/tasks/`. */
+/** Helper factory providing strong type inference for task modules in `src/tasks/` and `local-tasks/`. */
 export function defineTask<TArgs extends TaskArgs = TaskArgs>(
   def: TaskDefinition<TArgs>,
 ): TaskDefinition<TArgs> {

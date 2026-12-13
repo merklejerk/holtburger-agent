@@ -8,6 +8,7 @@ import type {
   SupervisorToWorkerMsg,
   WorkerToSupervisorMsg,
 } from "../protocol/types.js";
+import { TASK_ROOTS } from "../sdk/task-runtime.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
 
@@ -37,7 +38,7 @@ interface SupervisorDeps {
   onTaskCompleted?: (taskName: string, data?: Record<string, unknown>) => Promise<void>;
 }
 
-/** Resolve a task name (e.g. `combat` -> `src/tasks/combat.ts`) or direct `.ts` file path. */
+/** Resolve a task name (`src/tasks/<name>.ts`, then `local-tasks/<name>.ts`) or direct `.ts` file path. */
 function resolveTaskFilePath(
   rootDir: string,
   task: string,
@@ -49,7 +50,9 @@ function resolveTaskFilePath(
   if (task.endsWith(".ts") || task.includes("/") || task.includes("\\")) {
     candidates.push(path.isAbsolute(task) ? task : path.resolve(rootDir, task));
   } else {
-    candidates.push(path.resolve(rootDir, "src", "tasks", `${task}.ts`));
+    for (const root of TASK_ROOTS) {
+      candidates.push(path.resolve(rootDir, ...root.segments, `${task}.ts`));
+    }
   }
 
   for (const candidate of candidates) {

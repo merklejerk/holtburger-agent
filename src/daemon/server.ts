@@ -130,7 +130,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
       ...(full
         ? { facts: e.facts ?? null }
         : {
-            isCorpse: e.facts?.isCorpse ?? false,
+            isCorpse: e.category === "corpse" || (e.facts?.isCorpse ?? false),
             isOpen: e.facts?.isOpen ?? null,
             isLocked: e.facts?.isLocked ?? null,
           }),

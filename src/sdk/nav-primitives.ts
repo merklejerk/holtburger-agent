@@ -26,7 +26,7 @@ const MIN_LOCKPICK_SUCCESS_PERCENT = 10;
 export interface NavWatchSpec {
   /** Case-insensitive entity name substring (or portal name query when `category === "portal"`). */
   query: string;
-  /** Optional entity category filter (e.g. `"portal"`, `"monster"`, `"npc"`, `"chest"`). */
+  /** Optional entity category filter (e.g. `"portal"`, `"monster"`, `"npc"`, `"chest"`, `"corpse"`). */
   category?: string;
   /** Maximum detection range in meters (default `90`). */
   maxDistance?: number;

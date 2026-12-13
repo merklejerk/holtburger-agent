@@ -81,6 +81,8 @@ export interface JumpClimbResult {
 }
 
 const PAD_EDGE_INSET_M = 0.35;
+/** Default standing clearance radius passed to `walkable-surfaces` (matches h3d's 0.35m default). */
+export const DEFAULT_SURFACE_CLEARANCE_M = 0.35;
 const MAX_HOP_RISE_M = 10.5;
 const MAX_HOP_DROP_M = 20.0;
 const MAX_HOP_PLANAR_M = 28.0;
@@ -215,48 +217,57 @@ function buildGroundTakeoffCandidates(
   floorCells: readonly WorldCell[],
 ): LiveApiSchemas["WorldPosition"][] {
   const candidates: LiveApiSchemas["WorldPosition"][] = [];
-  if (floorCells.length > 0) {
-    let bestCell: WorldCell | null = null;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (const cell of floorCells) {
-      if (!cell.floorPoint) continue;
-      const d = distance2d(cell.floorPoint, targetPad.position.coords);
-      if (d < bestDist) {
-        bestDist = d;
-        bestCell = cell;
-      }
+  const pushUnique = (pos: LiveApiSchemas["WorldPosition"]): void => {
+    if (candidates.some((existing) => distance2d(existing.coords, pos.coords) <= 0.4)) {
+      return;
     }
-    if (bestCell?.floorPoint) {
-      const floorPos = resolveCellFloorPosition(bestCell);
-      // Try stepping up to 2.5m closer from the cell floorPoint toward wall-mounted ledges first.
-      const dx = targetPad.position.coords.x - floorPos.coords.x;
-      const dy = targetPad.position.coords.y - floorPos.coords.y;
-      const planar = Math.hypot(dx, dy);
-      if (planar > 1.5) {
-        const step = Math.min(2.5, planar - 0.8);
-        candidates.push({
-          landblockId: floorPos.landblockId,
-          coords: {
-            x: floorPos.coords.x + (dx / planar) * step,
-            y: floorPos.coords.y + (dy / planar) * step,
-            z: floorPos.coords.z,
-          },
-          rotation: IDENTITY_ROTATION,
-        });
-      }
-      candidates.push(floorPos);
-    }
+    candidates.push(pos);
+  };
+
+  const ranked = floorCells
+    .filter((cell): cell is WorldCell & { floorPoint: LiveApiSchemas["Vector3"] } =>
+      Boolean(cell.floorPoint),
+    )
+    .map((cell) => ({
+      cell,
+      dist: distance2d(cell.floorPoint, targetPad.position.coords),
+    }))
+    .sort((a, b) => a.dist - b.dist);
+
+  // Try a standoff floor cell (~4-9.5m away) before closer cells so wall overhangs don't block jumps.
+  const standoff = ranked.find((entry) => entry.dist >= 4.0 && entry.dist <= 9.5);
+  if (standoff) {
+    pushUnique(resolveCellFloorPosition(standoff.cell));
   }
-  candidates.push(startPos);
+  for (const entry of ranked.slice(0, 3)) {
+    pushUnique(resolveCellFloorPosition(entry.cell));
+  }
+  const nearest = ranked[0];
+  if (nearest && nearest.dist > 1.5) {
+    const floorPos = resolveCellFloorPosition(nearest.cell);
+    const dx = targetPad.position.coords.x - floorPos.coords.x;
+    const dy = targetPad.position.coords.y - floorPos.coords.y;
+    const step = Math.min(2.5, nearest.dist - 0.8);
+    pushUnique({
+      landblockId: floorPos.landblockId,
+      coords: {
+        x: floorPos.coords.x + (dx / nearest.dist) * step,
+        y: floorPos.coords.y + (dy / nearest.dist) * step,
+        z: floorPos.coords.z,
+      },
+      rotation: IDENTITY_ROTATION,
+    });
+  }
+  pushUnique(startPos);
   return candidates;
 }
 
-function buildPadTakeoffCandidates(
+function buildPadPositionCandidates(
   pad: LiveApiSchemas["WalkableSurfaceView"],
-  targetCoords: LiveApiSchemas["Vector3"],
+  refCoords: LiveApiSchemas["Vector3"],
 ): LiveApiSchemas["WorldPosition"][] {
   const center = pad.position;
-  const edge = clampPointIntoPad(pad, targetCoords);
+  const edge = clampPointIntoPad(pad, refCoords);
   if (distance2d(center.coords, edge.coords) <= 0.4) {
     return [center];
   }
@@ -285,7 +296,7 @@ export async function planJumpChain(
 ): Promise<JumpChainPlan | null> {
   const maxHops = options.maxHops ?? 12;
   const maxPreviews = options.maxPreviews ?? 120;
-  const clearanceRadius = options.clearanceRadius ?? PAD_EDGE_INSET_M;
+  const clearanceRadius = options.clearanceRadius ?? DEFAULT_SURFACE_CLEARANCE_M;
   const targetPos = goalTargetPosition(goal);
   const indoor = isIndoorLandblock(startPos.landblockId);
 
@@ -301,8 +312,8 @@ export async function planJumpChain(
     landblockBlock(startPos.landblockId) === landblockBlock(targetPos.landblockId)
       ? distance2d(startPos.coords, targetPos.coords)
       : (worldDistance(startPos, targetPos) ?? 16);
-  const searchRadius = Math.min(48, Math.max(18, planarSpan + 14));
   const dzGoal = targetPos.coords.z - startPos.coords.z;
+  const searchRadius = Math.min(48, Math.max(28, planarSpan + 16, Math.abs(dzGoal) + 12));
   const minZOffset = Math.min(0, dzGoal) - 2.5;
   const maxZOffset = Math.max(0, dzGoal) + 6.0;
 
@@ -329,9 +340,13 @@ export async function planJumpChain(
   }
 
   // Filter out the starting floor plane itself when climbing upward so BFS focuses on ledges.
+  const climbingUp = dzGoal > 2.0;
   const pads = surfaceRes.surfaces.filter((pad) => {
     if (isGoalSurface(pad, goal)) return true;
     const dzFromStart = pad.position.coords.z - startPos.coords.z;
+    if (climbingUp) {
+      return dzFromStart >= 0.6;
+    }
     return Math.abs(dzFromStart) >= 0.6 || distance2d(pad.position.coords, startPos.coords) >= 3.0;
   });
   if (pads.length === 0) {
@@ -388,37 +403,41 @@ export async function planJumpChain(
       if (!padV) continue;
 
       const takeoffs = padU
-        ? buildPadTakeoffCandidates(padU, padV.position.coords)
+        ? buildPadPositionCandidates(padU, padV.position.coords)
         : buildGroundTakeoffCandidates(startPos, padV, floorCells);
 
       let matchedHop: JumpHop | null = null;
       for (const takeoff of takeoffs) {
-        if (previewsEvaluated >= maxPreviews) break;
-        if (!passesBallisticPrecheck(takeoff.coords, padV.position.coords)) continue;
-        previewsEvaluated++;
-        const preview = await ctx.client
-          .preview(
-            {
-              kind: "jump-to",
-              from: takeoff,
-              target: padV.position,
+        if (previewsEvaluated >= maxPreviews || matchedHop) break;
+        const landings = buildPadPositionCandidates(padV, takeoff.coords);
+        for (const landing of landings) {
+          if (previewsEvaluated >= maxPreviews) break;
+          if (!passesBallisticPrecheck(takeoff.coords, landing.coords)) continue;
+          previewsEvaluated++;
+          const preview = await ctx.client
+            .preview(
+              {
+                kind: "jump-to",
+                from: takeoff,
+                target: landing,
+                normal: padV.normal,
+                power: null,
+                includeTrajectory: false,
+              },
+              ctx.signal,
+            )
+            .catch(() => null);
+          if (preview?.kind === "jump-to" && preview.reachable) {
+            matchedHop = {
+              takeoff,
+              takeoffOnGround: !padU,
+              target: landing,
               normal: padV.normal,
-              power: null,
-              includeTrajectory: false,
-            },
-            ctx.signal,
-          )
-          .catch(() => null);
-        if (preview?.kind === "jump-to" && preview.reachable) {
-          matchedHop = {
-            takeoff,
-            takeoffOnGround: !padU,
-            target: padV.position,
-            normal: padV.normal,
-            power: preview.power ?? 1.0,
-            apexZ: preview.apexZ ?? null,
-          };
-          break;
+              power: preview.power ?? 1.0,
+              apexZ: preview.apexZ ?? null,
+            };
+            break;
+          }
         }
       }
 
