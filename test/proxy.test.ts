@@ -99,6 +99,7 @@ describe("daemon gated /v1/* proxy", () => {
         info: null,
         latestEventSeq: 1,
         getSelfSummary: () => null,
+        refreshSelf: async () => {},
       },
       inbox,
       supervisor: sup,

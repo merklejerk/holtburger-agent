@@ -28,7 +28,10 @@ interface DaemonServerDeps {
   apiUrl: string;
   startedAt: number;
   client: LiveApiClient;
-  bridge: Pick<LiveApiBridge, "connected" | "info" | "latestEventSeq" | "getSelfSummary">;
+  bridge: Pick<
+    LiveApiBridge,
+    "connected" | "info" | "latestEventSeq" | "getSelfSummary" | "refreshSelf"
+  >;
   inbox: InboxQueue;
   supervisor: TaskSupervisor;
   onShutdown: () => Promise<void>;
@@ -209,6 +212,9 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       }
 
       if (pathname === "/daemon/status" && method === "GET") {
+        if (deps.bridge.connected) {
+          await deps.bridge.refreshSelf();
+        }
         sendJson(res, 200, buildStatus(deps, boundPort));
         return;
       }
@@ -246,6 +252,9 @@ export function createDaemonServer(deps: DaemonServerDeps): {
 
         const concurrentWaiters = deps.inbox.activeWaiterCount;
         const result = await deps.inbox.wait(waitOpts);
+        if (deps.bridge.connected && !ac.signal.aborted) {
+          await deps.bridge.refreshSelf();
+        }
         const payload: WaitResponse = {
           cursor: result.cursor,
           timedOut: result.timedOut,

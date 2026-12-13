@@ -45,6 +45,9 @@ export {
   runSteer,
 } from "./nav-primitives.js";
 
+/** Default arrival radius when navigating to a vendor (clears shop counters while staying within safe cross-cell use range). */
+export const DEFAULT_VENDOR_ARRIVAL_DISTANCE_M = 3.2;
+
 const INDOOR_CORRIDOR_CHUNK = 40;
 /** Native h3d `follow-path` supports 1..=128 waypoints; send full drop-bounded segments to avoid mid-run halts. */
 const MAX_FOLLOW_PATH_WAYPOINTS = 128;
@@ -250,6 +253,70 @@ function makeOutdoorBlockPos(
   );
 }
 
+/** Check whether `h3d`'s `indoor-path` can reach within `arrivalRadius` of `destination` (e.g. behind a shop counter). */
+async function canReachIndoorWithArrivalRadius(
+  ctx: TaskContext,
+  from: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  arrivalRadius: number,
+  maxDropHeight: number,
+): Promise<boolean> {
+  const preview = await ctx.client
+    .preview(
+      {
+        kind: "indoor-path",
+        from,
+        to: destination,
+        arrivalRadius: Math.min(16, arrivalRadius),
+        corridorCellIds: null,
+        avoidCellIds: null,
+        maxDropHeight,
+        spacing: null,
+        clearanceRadius: null,
+        includeDynamicDoors: true,
+        avoidPortals: true,
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return (
+    preview?.kind === "indoor-path" &&
+    (preview.reachable || (preview.blockedByDoor !== null && preview.blockedByDoor !== undefined))
+  );
+}
+
+/** Enumerate all walkable outdoor-facing doorway portals in `topology`. */
+function collectOutdoorDoorways(
+  topology: LiveApiSchemas["WorldCellsView"],
+): Array<{ cell: LiveApiSchemas["CellTopologyView"]; portal: LiveApiSchemas["CellPortalView"] }> {
+  const doorways: Array<{
+    cell: LiveApiSchemas["CellTopologyView"];
+    portal: LiveApiSchemas["CellPortalView"];
+  }> = [];
+  for (const cell of topology.cells) {
+    for (const portal of cell.portals) {
+      if (portal.isOutdoor && portal.traversal === "walk") {
+        doorways.push({ cell, portal });
+      }
+    }
+  }
+  return doorways;
+}
+
+/** Compute outdoor distance from `startPos` to an outdoor-facing doorway portal in `destination`'s block. */
+function doorwayOutdoorDistance(
+  startPos: LiveApiSchemas["WorldPosition"],
+  destinationBlockId: number,
+  portal: LiveApiSchemas["CellPortalView"],
+): number {
+  const portalWorldPos: LiveApiSchemas["WorldPosition"] = {
+    landblockId: landblockBlock(destinationBlockId) | 1,
+    coords: portal.floorCenter,
+    rotation: IDENTITY_ROTATION,
+  };
+  return worldDistance(startPos, portalWorldPos) ?? Number.POSITIVE_INFINITY;
+}
+
 /** Find the best walkable outdoor-facing doorway portal in `topology` scored by `score(cell, portal)`. */
 function findBestDoorwayPortal(
   topology: LiveApiSchemas["WorldCellsView"],
@@ -263,16 +330,56 @@ function findBestDoorwayPortal(
     portal: LiveApiSchemas["CellPortalView"];
     cost: number;
   } | null = null;
-  for (const cell of topology.cells) {
-    for (const portal of cell.portals) {
-      if (!portal.isOutdoor || portal.traversal !== "walk") continue;
-      const cost = score(cell, portal);
-      if (cost !== null && (!best || cost < best.cost)) {
-        best = { cell, portal, cost };
-      }
+  for (const { cell, portal } of collectOutdoorDoorways(topology)) {
+    const cost = score(cell, portal);
+    if (cost !== null && (!best || cost < best.cost)) {
+      best = { cell, portal, cost };
     }
   }
   return best ? { cell: best.cell, portal: best.portal } : null;
+}
+
+/**
+ * Fallback doorway lookup for behind-counter NPCs/vendors whose cells are separated by
+ * `traversal: "none"` counter portals: rank outdoor doorways by proximity and ask `h3d`'s
+ * `indoor-path` preview with `arrivalRadius` so `h3d` remains the single source of truth.
+ */
+async function findDoorwayByArrivalRadius(
+  ctx: TaskContext,
+  topology: LiveApiSchemas["WorldCellsView"],
+  startPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  arrivalRadius: number,
+  maxDropHeight: number,
+): Promise<{
+  cell: LiveApiSchemas["CellTopologyView"];
+  portal: LiveApiSchemas["CellPortalView"];
+} | null> {
+  const candidates = collectOutdoorDoorways(topology)
+    .map(({ cell, portal }) => ({
+      cell,
+      portal,
+      cost: doorwayOutdoorDistance(startPos, destination.landblockId, portal),
+    }))
+    .sort((a, b) => a.cost - b.cost);
+  const checkedCells = new Set<number>();
+  for (const candidate of candidates) {
+    const cellKey = toUint32(candidate.cell.cellId);
+    if (checkedCells.has(cellKey)) continue;
+    checkedCells.add(cellKey);
+    if (
+      await canReachIndoorWithArrivalRadius(
+        ctx,
+        resolveCellFloorPosition(candidate.cell),
+        destination,
+        arrivalRadius,
+        maxDropHeight,
+      )
+    ) {
+      return { cell: candidate.cell, portal: candidate.portal };
+    }
+  }
+  return null;
 }
 
 async function bridgeThresholdIfNeeded(
@@ -303,7 +410,7 @@ async function bridgeThresholdIfNeeded(
     if (!topology) return null;
     const sameBlock =
       landblockBlock(startPos.landblockId) === landblockBlock(destination.landblockId);
-    const connected =
+    let connected =
       sameBlock &&
       findIndoorCellCorridor(
         topology.cells,
@@ -311,6 +418,16 @@ async function bridgeThresholdIfNeeded(
         destination.landblockId,
         maxDropHeight,
       ) !== null;
+    const arrivalRadius = options.arrivalDistance ?? 0;
+    if (!connected && sameBlock && arrivalRadius > 0) {
+      connected = await canReachIndoorWithArrivalRadius(
+        ctx,
+        startPos,
+        destination,
+        arrivalRadius,
+        maxDropHeight,
+      );
+    }
     if (connected) return null;
     crossBuildingExit = true;
   }
@@ -339,19 +456,25 @@ async function bridgeThresholdIfNeeded(
   if (!topology) return null;
 
   if (!startIndoor && goalIndoor) {
-    const entrance = findBestDoorwayPortal(topology, (cell, portal) => {
+    let entrance = findBestDoorwayPortal(topology, (cell, portal) => {
       if (
         !findIndoorCellCorridor(topology.cells, cell.cellId, destination.landblockId, maxDropHeight)
       ) {
         return null;
       }
-      const portalWorldPos: LiveApiSchemas["WorldPosition"] = {
-        landblockId: landblockBlock(destination.landblockId) | 1,
-        coords: portal.floorCenter,
-        rotation: IDENTITY_ROTATION,
-      };
-      return worldDistance(startPos, portalWorldPos) ?? Number.POSITIVE_INFINITY;
+      return doorwayOutdoorDistance(startPos, destination.landblockId, portal);
     });
+    const arrivalRadius = options.arrivalDistance ?? 0;
+    if (!entrance && arrivalRadius > 0) {
+      entrance = await findDoorwayByArrivalRadius(
+        ctx,
+        topology,
+        startPos,
+        destination,
+        arrivalRadius,
+        maxDropHeight,
+      );
+    }
     if (!entrance) return null;
 
     const normal = entrance.portal.inwardNormal ?? null;
@@ -885,8 +1008,14 @@ function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState
   const isLastSeg = segEnd === leg.waypoints.length - 1;
   const endsAtDrop = leg.dropLips.has(segEnd);
   const isOverallFinal = isLastSeg && leg.isFinal && state.route.remainingDestinations.length === 0;
+  // When `indoor-path` / `outdoor-path` already terminated `seg`'s final waypoint short of
+  // `destination` (e.g. at a shop counter edge via `arrivalRadius`), subtract that offset so
+  // `follow-path` doesn't double-count `arrivalDistance` and stop well short of the counter.
+  const finalWp = seg[seg.length - 1];
+  const endpointOffset =
+    isOverallFinal && finalWp ? (worldDistance(finalWp, state.route.destination) ?? 0) : 0;
   const segArrival = isOverallFinal
-    ? state.cfg.arrivalDistance
+    ? Math.max(0.75, state.cfg.arrivalDistance - endpointOffset)
     : endsAtDrop
       ? 0.6
       : state.route.indoor
@@ -1696,7 +1825,8 @@ export async function navigateToEntity(
     };
   }
 
-  const arrivalDistance = options.arrivalDistance ?? (target.isVendor ? 4.5 : 2.0);
+  const arrivalDistance =
+    options.arrivalDistance ?? (target.isVendor ? DEFAULT_VENDOR_ARRIVAL_DISTANCE_M : 2.0);
   const gait = options.gait ?? "run";
   const stuckTimeoutMs = options.stuckTimeoutMs ?? 2_500;
 
@@ -1742,6 +1872,23 @@ export async function navigateToEntity(
   });
   if (navResult.reason === "teleported" || !navResult.reached) {
     return navResult;
+  }
+
+  // Skip the trailing `approach` steer if we are already within `arrivalDistance` (e.g. standing
+  // across a shop counter from a vendor, where `approach` would walk straight into the counter).
+  const afterNavSelf = await ctx.client.getSelf(ctx.signal);
+  const afterNavDist = afterNavSelf.position
+    ? worldDistance(afterNavSelf.position, target.position)
+    : null;
+  if (afterNavDist !== null && afterNavDist <= arrivalDistance) {
+    return {
+      reached: true,
+      reason: "arrived",
+      steps: navResult.steps,
+      completedDestinations: 1,
+      finalDistance: afterNavDist,
+      ...(navResult.incidents ? { incidents: navResult.incidents } : {}),
+    };
   }
 
   const steer = await runSteer(

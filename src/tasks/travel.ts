@@ -2,6 +2,7 @@ import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   type CombatPosture,
   DEFAULT_DOOR_POLICY,
+  DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
   defineTask,
   ensureCombatMode,
@@ -448,7 +449,8 @@ export default defineTask({
             },
           ]);
 
-          const entityArrival = explicitDistance ?? (target.isVendor ? 4.5 : 2.0);
+          const entityArrival =
+            explicitDistance ?? (target.isVendor ? DEFAULT_VENDOR_ARRIVAL_DISTANCE_M : 2.0);
           const res = await traverse(ctx, [target.position], {
             goalLabel: target.name,
             policy,

@@ -111,6 +111,10 @@ export class LiveApiBridge {
   }
 
   async refreshSelf(): Promise<void> {
+    if (this.selfRefreshTimer) {
+      clearTimeout(this.selfRefreshTimer);
+      this.selfRefreshTimer = null;
+    }
     try {
       this._self = await this.client.getSelf();
       if (this._info && this._info.lifecycle !== "in-world") {
@@ -148,6 +152,10 @@ export class LiveApiBridge {
       this._info = info;
       if (this._latestEventSeq === 0) {
         this._latestEventSeq = info.latestEventSeq;
+      } else if (info.latestEventSeq < this._latestEventSeq) {
+        // Client restarted and reset its monotonic event sequence; resync to the new session.
+        this._latestEventSeq = info.latestEventSeq;
+        this._self = null;
       }
       await this.refreshSelf();
     } catch {

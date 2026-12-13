@@ -58,6 +58,7 @@ export {
 } from "./loadout.js";
 export {
   DEFAULT_DOOR_POLICY,
+  DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
   enterPortal,
   matchPortalEntity,

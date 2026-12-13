@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import { navigateToEntity } from "../src/sdk/nav.js";
 import {
   findIndoorCellCorridor,
   matchPortalEntity,
@@ -19,17 +20,21 @@ function makeCell(
   y: number,
   z: number,
   portals: Array<{
-    otherCellId: number;
+    otherCellId: number | null;
     fx: number;
     fy: number;
     fz?: number;
+    isOutdoor?: boolean;
+    inwardNormal?: { x: number; y: number; z: number };
     traversal?: "walk" | "drop" | "none";
     dropHeight?: number | null;
   }>,
+  floorPoint?: { x: number; y: number; z: number },
 ): LiveApiSchemas["CellTopologyView"] {
   return {
     cellId,
     origin: { x, y, z },
+    ...(floorPoint ? { floorPoint } : {}),
     seenOutside: false,
     visibleCells: [],
     portals: portals.map((p) => ({
@@ -37,10 +42,11 @@ function makeCell(
       floorCenter: { x: p.fx, y: p.fy, z: p.fz ?? z },
       height: 3,
       minZ: p.fz ?? z,
-      isOutdoor: false,
+      isOutdoor: p.isOutdoor ?? false,
       otherCellId: p.otherCellId,
       traversal: p.traversal ?? "walk",
       dropHeight: p.dropHeight ?? null,
+      ...(p.inwardNormal ? { inwardNormal: p.inwardNormal } : {}),
       vertices: [],
       walkable: (p.traversal ?? "walk") === "walk",
       width: 2,
@@ -460,5 +466,201 @@ describe("nav helpers", () => {
       "use-item",
       "use-entity",
     ]);
+  });
+
+  it("navigateToEntity enters a building via indoor-path arrivalRadius fallback for behind-counter vendors and skips counter-bumping approach", async () => {
+    const entranceCellId = 0x7f900115;
+    const lobbyCellId = 0x7f900119;
+    const counterCellId = 0x7f900117;
+    const vendorCellId = 0x7f900113;
+    const vendorGuid = 0x77f90002;
+    const vendorPos = makeWorldPos(vendorCellId, 113.6, 155.2, 144);
+
+    const cells: LiveApiSchemas["CellTopologyView"][] = [
+      makeCell(
+        entranceCellId,
+        107.5,
+        145.2,
+        144,
+        [
+          { otherCellId: lobbyCellId, fx: 107.5, fy: 150, traversal: "walk" },
+          {
+            otherCellId: null,
+            fx: 107.5,
+            fy: 145,
+            fz: 144.15,
+            isOutdoor: true,
+            inwardNormal: { x: 0, y: 1, z: 0 },
+          },
+        ],
+        { x: 107.5, y: 145.2, z: 144 },
+      ),
+      makeCell(
+        lobbyCellId,
+        107.5,
+        151,
+        144,
+        [
+          { otherCellId: entranceCellId, fx: 107.5, fy: 150, traversal: "walk" },
+          { otherCellId: counterCellId, fx: 112.5, fy: 155, traversal: "none" },
+        ],
+        { x: 107.5, y: 151, z: 144 },
+      ),
+      makeCell(counterCellId, 112.75, 155, 145, [
+        { otherCellId: lobbyCellId, fx: 112.5, fy: 155, traversal: "none" },
+        { otherCellId: vendorCellId, fx: 113, fy: 155, traversal: "none" },
+      ]),
+      makeCell(vendorCellId, 114.7, 155, 144.9, [
+        { otherCellId: counterCellId, fx: 113, fy: 155, traversal: "none" },
+      ]),
+    ];
+
+    let selfPos = makeWorldPos(0x7f90003d, 177.4, 102.5, 130.4);
+    const getSelf = vi.fn(
+      async () =>
+        ({
+          guid: 1,
+          name: "Hero",
+          health: 300,
+          healthMax: 300,
+          stamina: 300,
+          staminaMax: 300,
+          mana: 300,
+          manaMax: 300,
+          combatMode: "peace",
+          position: selfPos,
+        }) as unknown as LiveApiSchemas["SelfView"],
+    );
+    const getEntities = vi.fn(async (params?: { category?: string }) => {
+      if (params?.category === "portal") return [];
+      return [
+        makeEntity({
+          guid: vendorGuid,
+          name: "Archmage Asaina al-Arqis",
+          category: "vendor",
+          isVendor: true,
+          position: vendorPos,
+        }),
+      ];
+    });
+    const getWorldCells = vi.fn(async () => ({
+      currentCellId: selfPos.landblockId,
+      cells,
+    }));
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "outdoor-path") {
+        return {
+          kind: "outdoor-path" as const,
+          reachable: true,
+          waypoints: [makeWorldPos(0x7f900026, 107.5, 142.8, 144)],
+          totalDistance: 70,
+        };
+      }
+      if (req.kind === "indoor-path") {
+        expect(req.arrivalRadius).toBe(3.2);
+        return {
+          kind: "indoor-path" as const,
+          reachable: true,
+          waypoints: [makeWorldPos(lobbyCellId, 111.5, 155, 144)],
+          visitedCellIds: [entranceCellId, lobbyCellId],
+          totalDistance: 8,
+        };
+      }
+      throw new Error(`Unexpected preview kind: ${req.kind}`);
+    });
+
+    let seq = 1;
+    let corrId = 1;
+    const steerGoals: Array<Extract<LiveApiSchemas["ApiCommand"], { kind: "steer" }>["goal"]> = [];
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "steer") {
+        steerGoals.push(cmd.goal);
+        if (cmd.goal.kind === "follow-path") {
+          const last = cmd.goal.waypoints[cmd.goal.waypoints.length - 1];
+          if (last) selfPos = last;
+        } else if (cmd.goal.kind === "move-to") {
+          selfPos = cmd.goal.destination;
+        }
+        return {
+          accepted: true,
+          correlationId: corrId++,
+          settled: false,
+          timedOut: false,
+          latestEventSeq: seq,
+        };
+      }
+      return {
+        accepted: true,
+        correlationId: null,
+        settled: true,
+        timedOut: false,
+        latestEventSeq: seq,
+      };
+    });
+    const getEvents = vi.fn(async () => ({
+      latestSeq: ++seq,
+      events: [
+        {
+          seq,
+          timestampMs: Date.now(),
+          topic: "movement" as const,
+          event: {
+            kind: "navigation-finished" as const,
+            finished: {
+              correlationId: corrId - 1,
+              outcome: "arrived" as const,
+            },
+          },
+        },
+      ],
+    }));
+
+    const getSpells = vi.fn(async () => []);
+    const getInventory = vi.fn(async () => ({
+      openWorldContainer: null,
+      containers: [],
+      equipped: [],
+    }));
+    const getEquipment = vi.fn(async () => ({ items: [] }));
+    const getSelfSheet = vi.fn(async () => ({ skills: [] }));
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf,
+        getEntities,
+        getWorldCells,
+        preview,
+        command,
+        getEvents,
+        getSpells,
+        getInventory,
+        getEquipment,
+        getSelfSheet,
+      },
+    });
+
+    const result = await navigateToEntity(ctx, vendorGuid);
+    expect(result.reached).toBe(true);
+    expect(result.reason).toBe("arrived");
+    expect(result.finalDistance).not.toBeNull();
+    expect(result.finalDistance ?? 99).toBeLessThanOrEqual(3.2);
+    // Final counter-edge waypoint is ~2.1m from vendor; steer arrivalDistance must subtract that
+    // offset rather than passing the full 3.2m arrivalDistance and stopping well short of the counter.
+    const indoorSteer = steerGoals.find(
+      (g): g is Extract<typeof g, { kind: "move-to" }> =>
+        g.kind === "move-to" && g.destination.landblockId === lobbyCellId,
+    );
+    expect(indoorSteer?.arrivalDistance).toBeLessThan(1.5);
+    // Must not issue an `approach` steer into the counter once already within arrivalDistance.
+    expect(steerGoals.some((g) => g.kind === "approach")).toBe(false);
+
+    // Starting indoors in the lobby must NOT trigger a cross-building exit outdoors.
+    selfPos = makeWorldPos(lobbyCellId, 107.5, 151, 144);
+    steerGoals.length = 0;
+    const indoorResult = await navigateToEntity(ctx, vendorGuid);
+    expect(indoorResult.reached).toBe(true);
+    expect(indoorResult.reason).toBe("arrived");
+    expect(preview.mock.calls.filter((c) => c[0].kind === "outdoor-path").length).toBe(1);
+    expect(steerGoals.some((g) => g.kind === "approach")).toBe(false);
   });
 });
