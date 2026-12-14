@@ -30,6 +30,7 @@ import { type CreatureWeaknessesData, lookupWeaknessByWcid } from "../src/sdk/we
 import {
   createMemoryStateStore,
   makeEntity,
+  makeEntityFacts,
   makeInventoryItem,
   makeSelfView,
   makeTaskContext,
@@ -889,25 +890,7 @@ describe("whitelisted loadout manager", () => {
       name: "My Pet",
       isHostile: false,
       isDead: false,
-      facts: {
-        useCapability: "unsupported",
-        isLocked: null,
-        isOpen: null,
-        blocksMovement: false,
-        lockTool: null,
-        ownedByPlayer: false,
-        canPickUp: false,
-        worldContainerContent: false,
-        canReceiveGive: false,
-        canTrade: false,
-        canOfferTrade: false,
-        isHostile: false,
-        isCorpse: false,
-        corpseOpen: false,
-        itemCapacity: null,
-        packCapacity: null,
-        summonOwner: 10,
-      },
+      facts: makeEntityFacts({ useCapability: "unsupported", summonOwner: 10 }),
     });
     const session = createLoadoutSwapSession(loadout);
     expect(await ensureActiveCombatSummon(ctx, self, [pet], target, 1, null, session, 720)).toEqual(

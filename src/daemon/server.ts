@@ -510,6 +510,19 @@ async function proxyToLiveApi(
           deps.sessionLog?.recordBotSay(action.kind, action.message);
           void deps.supervisor.noteBotNarration(action.message);
         }
+      } else if (commandKind === "hud-set-status" && deps.hud) {
+        const content = typeof parsedCmd.content === "string" ? parsedCmd.content : null;
+        const title = typeof parsedCmd.title === "string" ? parsedCmd.title : null;
+        deps.hud.setPinnedStatus(content, title);
+        await deps.supervisor.syncHud();
+        sendJson(res, 200, {
+          accepted: true,
+          correlationId: null,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: deps.bridge.latestEventSeq,
+        });
+        return;
       }
     }
 

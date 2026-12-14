@@ -208,4 +208,23 @@ describe("session-log", () => {
     expect(holding.content).toContain("**Thinking...** (12s)");
     expect(holding.content).toContain("> Solving travel: stuck");
   });
+
+  it("preserves pinned quest outline and custom title above live task status", () => {
+    const res = formatHudStatus({
+      mode: "running",
+      pauseReasons: [],
+      multiplayer: true,
+      activeTask: {
+        id: "task-2",
+        name: "travel",
+        filePath: "/tmp/travel.ts",
+        startedAt: 1_000_000,
+        progressLines: ["- [ ] Running to Keep"],
+        lastCommand: "steer",
+      },
+      pinned: { title: "Lady Aerfalle Quest", content: "- [x] Foundry\n- [ ] Keep" },
+    });
+    expect(res.title).toBe("Lady Aerfalle Quest [MP]");
+    expect(res.content).toMatch(/- \[x\] Foundry\n- \[ \] Keep\n---\n\*\*Running:\*\* travel/);
+  });
 });

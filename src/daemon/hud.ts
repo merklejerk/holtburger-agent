@@ -7,12 +7,19 @@ export interface HudThinkingState {
   startedAt: number;
 }
 
+/** Brain-pinned quest/goal outline kept visible above live task progress. */
+export interface HudPinnedStatus {
+  title: string | null;
+  content: string;
+}
+
 interface HudSnapshot {
   mode: BotMode;
   pauseReasons: PauseReason[];
   multiplayer: boolean;
   activeTask: ActiveTaskSummary | null;
   thinking?: HudThinkingState | null;
+  pinned?: HudPinnedStatus | null;
 }
 
 function formatThinkingHeader(startedAt: number, nowMs: number): string {
@@ -27,8 +34,14 @@ export function formatHudStatus(
   state: HudSnapshot,
   nowMs = Date.now(),
 ): { title: string; content: string } {
-  const title = state.multiplayer ? "holtburger-agent [MP]" : "holtburger-agent";
+  const baseTitle = state.pinned?.title?.trim() || "holtburger-agent";
+  const title = state.multiplayer ? `${baseTitle} [MP]` : baseTitle;
   const lines: string[] = [];
+
+  if (state.pinned?.content.trim()) {
+    lines.push(state.pinned.content.trim());
+    lines.push("---");
+  }
 
   if (state.mode === "paused") {
     const reasons = state.pauseReasons.join(", ") || "paused";
@@ -77,6 +90,7 @@ export function formatHudStatus(
 export class HudController {
   private readonly client: LiveApiClient;
   private hasHudCapability = true;
+  private pinned: HudPinnedStatus | null = null;
 
   constructor(client: LiveApiClient) {
     this.client = client;
@@ -86,11 +100,16 @@ export class HudController {
     this.hasHudCapability = capabilities.includes("h3d.hud");
   }
 
+  setPinnedStatus(content: string | null, title: string | null = null): void {
+    const trimmed = content?.trim() ?? "";
+    this.pinned = trimmed ? { title: title?.trim() || null, content: trimmed } : null;
+  }
+
   async syncStatus(state: HudSnapshot): Promise<void> {
     if (!this.hasHudCapability) {
       return;
     }
-    const { title, content } = formatHudStatus(state);
+    const { title, content } = formatHudStatus({ ...state, pinned: state.pinned ?? this.pinned });
     try {
       await this.client.hudSetStatus(content, title);
     } catch {

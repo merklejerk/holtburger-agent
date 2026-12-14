@@ -3370,6 +3370,13 @@ export interface components {
             ownedByPlayer: boolean;
             /** Format: uint32 */
             packCapacity?: number | null;
+            /**
+             * @description `true` when this world-placed entity has `PhysicsState::REPORT_COLLISIONS` active (not
+             *      hidden). Combined with `!blocksMovement` on a non-portal/non-door `static_object`, this
+             *      identifies visible server collision-trigger volumes such as lava hotspots (`"Mag-Ma!"`)
+             *      and visible pressure plates, distinguishing them from passive decorative props.
+             */
+            reportsCollisions: boolean;
             summonOwner?: components["schemas"]["Guid"] | null;
             useCapability: components["schemas"]["ItemUseCapability"];
             worldContainerContent: boolean;

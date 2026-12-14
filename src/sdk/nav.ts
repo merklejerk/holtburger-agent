@@ -6,6 +6,7 @@ import {
   classifyBlockedDoorFacts,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
+  escapeEdgeDrop,
   escapeSteepSlopeDownhill,
   findCrowdBlockers,
   findIndoorCellCorridor,
@@ -44,6 +45,7 @@ export {
   type BlockedDoorReason,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
+  escapeEdgeDrop,
   matchPortalEntity,
   type NavWatchSpec,
   resolveCellFloorPosition,
@@ -80,6 +82,9 @@ const PROACTIVE_DOOR_CHECK_INTERVAL_MS = 1_800;
 const PROACTIVE_PORTAL_CHECK_INTERVAL_MS = 600;
 const OUTDOOR_PORTAL_PROACTIVE_SCAN_DISTANCE_M = 60;
 const OUTDOOR_PORTAL_MAX_ALTITUDE_DIFF_M = 8.0;
+const NO_PROGRESS_DISTANCE_M = 2.5;
+const NO_PROGRESS_MIN_REPLANS = 4;
+const NO_PROGRESS_WINDOW_MS = 20_000;
 /**
  * Maximum distance from the target portal at the last pre-teleport position tick for a
  * mid-navigation teleport to count as entering the intended portal rather than grazing a stray one.
@@ -243,6 +248,10 @@ interface NavRuntimeState {
   lastDoorCheckAt: number;
   lastPortalCheckAt: number;
   lastKnownPos: LiveApiSchemas["WorldPosition"] | null;
+  /** Position-based no-progress watchdog (independent of inner `consecutiveStucks` resets). */
+  lastProgressPos: LiveApiSchemas["WorldPosition"];
+  lastProgressAt: number;
+  stagnantReplans: number;
 }
 
 interface NavRunState {
@@ -1036,6 +1045,7 @@ function advanceDestinationQueue(state: NavRunState): boolean {
     state.route.remainingDestinations.shift() as LiveApiSchemas["WorldPosition"];
   state.route.indoor = isIndoorLandblock(state.route.destination.landblockId);
   state.runtime.avoidedDoor = undefined;
+  state.runtime.stagnantReplans = 0;
   return true;
 }
 
@@ -1095,6 +1105,30 @@ async function handleDoorLeg(
     state.runtime.timing.steerMs += Date.now() - approachStart;
     if (approach.outcome === "teleported") {
       return teleportedResult(state);
+    }
+    if (approach.outcome !== "arrived" && approach.stuckDetail?.reason !== "closed-door") {
+      const afterPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
+      const distToDoor =
+        afterPos && doorEntity?.position
+          ? (worldDistance(afterPos, doorEntity.position) ?? Number.POSITIVE_INFINITY)
+          : Number.POSITIVE_INFINITY;
+      if (distToDoor > 5.0) {
+        state.runtime.incidents.push({
+          cellId: toUint32(afterPos?.landblockId ?? selfPos.landblockId),
+          targetCellId: toUint32(doorEntity?.position?.landblockId ?? selfPos.landblockId),
+          kind: approach.outcome === "timed-out" ? "timed-out" : "stuck",
+          detail: approach.stuckDetail?.reason ?? "door-approach-failed",
+          elapsedMs: Date.now() - approachStart,
+        });
+        if (++state.runtime.consecutiveStucks >= 2) {
+          return finalizeResult(state, {
+            reached: false,
+            reason: "stuck",
+            finalDistance: afterPos ? worldDistance(afterPos, state.route.destination) : distNow,
+          });
+        }
+        return "replan";
+      }
     }
   }
 
@@ -1461,9 +1495,30 @@ async function handleSteerFailure(
       cursor.leg.dropLips,
       cursor.window.segEnd,
     );
-    if (
-      await jumpOffDropLip(ctx, cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"])
-    ) {
+    const dropOutcome = await jumpOffDropLip(
+      ctx,
+      cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
+    );
+    if (dropOutcome === "teleported") {
+      return teleportedResult(state);
+    }
+    if (dropOutcome === "cleared" || dropOutcome === "descended") {
+      state.runtime.consecutiveStucks = 0;
+      return "replan";
+    }
+  }
+
+  if (stuckReason === "edge-drop" && afterPos) {
+    const edgeOutcome = await escapeEdgeDrop(
+      ctx,
+      afterPos,
+      cursor.leg.waypoints.slice(cursor.idx),
+      state.cfg.maxDropHeight,
+    );
+    if (edgeOutcome === "teleported") {
+      return teleportedResult(state);
+    }
+    if (edgeOutcome === "escaped") {
       state.runtime.consecutiveStucks = 0;
       return "replan";
     }
@@ -1674,17 +1729,23 @@ async function executePathLeg(
           cursor.leg.dropLips,
           cursor.window.segEnd,
         );
-        if (
-          !(await jumpOffDropLip(
-            ctx,
-            cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
-          ))
-        ) {
+        const dropOutcome = await jumpOffDropLip(
+          ctx,
+          cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
+        );
+        if (dropOutcome === "teleported") {
+          return teleportedResult(state);
+        }
+        if (dropOutcome === "failed") {
           return finalizeResult(state, {
             reached: false,
             reason: "stuck",
             finalDistance: worldDistance(selfPos, state.route.destination),
           });
+        }
+        if (dropOutcome === "descended") {
+          // Landed on an intermediate tier of a multi-tier drop — replan from the new Z.
+          return "replan";
         }
         cursor.idx = landingIdx + 1;
       } else {
@@ -1814,6 +1875,9 @@ export async function navigateToPosition(
       lastDoorCheckAt: 0,
       lastPortalCheckAt: 0,
       lastKnownPos: initialSelf.position,
+      lastProgressPos: initialSelf.position,
+      lastProgressAt: Date.now(),
+      stagnantReplans: 0,
     },
   };
 
@@ -1849,6 +1913,31 @@ export async function navigateToPosition(
       if (advanceDestinationQueue(state)) continue;
       state.route.completedDestinations++;
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
+    }
+
+    // Global no-progress watchdog: bail out if multiple replans pass with negligible net
+    // movement, even when inner recovery branches reset `consecutiveStucks`.
+    const netProgress = worldDistance(state.runtime.lastProgressPos, self.position);
+    const nowMs = Date.now();
+    if (netProgress === null || netProgress >= NO_PROGRESS_DISTANCE_M) {
+      state.runtime.lastProgressPos = self.position;
+      state.runtime.lastProgressAt = nowMs;
+      state.runtime.stagnantReplans = 0;
+    } else if (state.runtime.timing.replans > 0) {
+      state.runtime.stagnantReplans++;
+      if (
+        state.runtime.stagnantReplans >= NO_PROGRESS_MIN_REPLANS &&
+        nowMs - state.runtime.lastProgressAt >= NO_PROGRESS_WINDOW_MS
+      ) {
+        state.runtime.incidents.push({
+          cellId: toUint32(self.position.landblockId),
+          targetCellId: toUint32(state.route.destination.landblockId),
+          kind: "stuck",
+          detail: "no-progress-watchdog",
+          elapsedMs: nowMs - state.runtime.lastProgressAt,
+        });
+        return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: distNow });
+      }
     }
 
     state.runtime.timing.replans++;

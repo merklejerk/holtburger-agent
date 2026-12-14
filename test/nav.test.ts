@@ -12,8 +12,10 @@ import {
 } from "../src/sdk/nav.js";
 import {
   DOOR_PATH_CORRIDOR_RADIUS_M,
+  escapeEdgeDrop,
   findIndoorCellCorridor,
   isDoorAlongPath,
+  jumpOffDropLip,
   matchPortalEntity,
   matchWatchedEntity,
   normalizePlaceName,
@@ -1254,5 +1256,126 @@ describe("nav helpers", () => {
     const okRes = await enterPortal(sameBlockOk.ctx, portalGuid);
     expect(okRes).toEqual({ entered: true, reason: "used-portal" });
     expect(sameBlockOk.getInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it("openOrPickDoor returns false when use-entity times out without settling", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: false,
+          timedOut: true,
+          outcome: undefined,
+        })),
+      },
+    });
+    expect(await openOrPickDoor(ctx, 1234, "open-only")).toBe(false);
+  });
+
+  it("jumpOffDropLip previews before jumping and executes a single verified jump without wasted hops", async () => {
+    const lipPos = makeWorldPos(0x019a0239, 30.0, -54.75, -30.0);
+    const landing = makeWorldPos(0x019a0237, 30.0, -51.75, -36.0);
+    const command = vi.fn(async () => ({
+      accepted: true,
+      settled: true,
+      timedOut: false,
+      outcome: {
+        kind: "jump" as const,
+        outcome: "landed" as const,
+        matchedTarget: true,
+        position: landing,
+      },
+    }));
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "jump-to" && req.power === null) {
+        return { kind: "jump-to" as const, reachable: true, power: 0.001, landedPosition: landing };
+      }
+      return {
+        kind: "jump-to" as const,
+        reachable: false,
+        reason: "blocked" as const,
+        landedPosition: lipPos,
+      };
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ position: lipPos })),
+        preview,
+        command,
+      },
+    });
+
+    expect(await jumpOffDropLip(ctx, landing)).toBe("cleared");
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(command).toHaveBeenCalledWith(
+      { kind: "jump-to", target: landing, normal: null, power: null },
+      { until: "settled", timeoutMs: 8_000 },
+      ctx.signal,
+    );
+  });
+
+  it("escapeEdgeDrop raycasts forward off an outdoor raised dais and respects indoor maxDropHeight", async () => {
+    const daisPos = makeWorldPos(0xbae8001d, 60.0, 60.0, 24.0);
+    const farWp = makeWorldPos(0xbae8001d, 60.0, 80.0, 20.0);
+    const groundHit = makeWorldPos(0xbae8001d, 60.0, 63.5, 20.5);
+    const command = vi.fn(async () => ({
+      accepted: true,
+      settled: true,
+      timedOut: false,
+      outcome: {
+        kind: "jump" as const,
+        outcome: "landed" as const,
+        matchedTarget: true,
+        position: groundHit,
+      },
+    }));
+    const outdoorCtx = makeTaskContext({
+      client: {
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: [
+                { hit: true, point: groundHit.coords, normal: { x: 0, y: 0, z: 1 } },
+                { hit: false },
+              ],
+            };
+          }
+          return {
+            kind: "jump-to" as const,
+            reachable: true,
+            power: 0.1,
+            landedPosition: groundHit,
+          };
+        }),
+        command,
+      },
+    });
+    expect(await escapeEdgeDrop(outdoorCtx, daisPos, [farWp], 1.5)).toBe("escaped");
+    expect(command).toHaveBeenCalledTimes(1);
+
+    // Indoors with maxDropHeight=1.5m: refuses a 6m pit drop.
+    const indoorLip = makeWorldPos(0x019a0239, 30.0, -54.7, -30.0);
+    const deepPit = makeWorldPos(0x019a0237, 30.0, -51.0, -36.0);
+    const indoorCmd = vi.fn();
+    const indoorCtx = makeTaskContext({
+      client: {
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: [
+                { hit: true, point: { x: 30.0, y: -51.2, z: -36.0 }, normal: { x: 0, y: 0, z: 1 } },
+                { hit: false },
+              ],
+            };
+          }
+          return { kind: "jump-to" as const, reachable: true, landedPosition: deepPit };
+        }),
+        command: indoorCmd,
+      },
+    });
+    expect(await escapeEdgeDrop(indoorCtx, indoorLip, [deepPit], 1.5)).toBe("failed");
+    expect(indoorCmd).not.toHaveBeenCalled();
   });
 });

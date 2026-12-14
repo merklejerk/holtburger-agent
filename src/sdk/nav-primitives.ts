@@ -23,8 +23,8 @@ const MAX_IN_STRIDE_RESUMES = 3;
 /** How navigation responds to closed or locked doors along a route. */
 export type DoorPolicy = "open-and-pick" | "open-only" | "avoid";
 
-/** Default door policy: open unlocked doors and escalate locked doors instead of burning lockpicks blindly. */
-export const DEFAULT_DOOR_POLICY: DoorPolicy = "open-only";
+/** Default door policy: open unlocked doors and pick pickable locked doors (pre-appraised >= 10% chance) when carrying lockpicks. */
+export const DEFAULT_DOOR_POLICY: DoorPolicy = "open-and-pick";
 
 /** Distinguishes lever/NPC-controlled doors (`useCapability === "unsupported"`) from key/pickable locked doors. */
 export type BlockedDoorReason = "locked-door" | "lever-locked-door";
@@ -573,8 +573,8 @@ function isLockedDoorOutcome(res: LiveApiSchemas["CommandResponse"] | null): boo
 }
 
 function isDoorOpenSucceeded(res: LiveApiSchemas["CommandResponse"] | null): boolean {
-  if (!res?.accepted) return false;
-  return res.outcome?.kind === "busy" ? res.outcome.succeeded : true;
+  if (!res?.accepted || res.timedOut) return false;
+  return res.outcome?.kind === "busy" ? res.outcome.succeeded : res.settled === true;
 }
 
 async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<boolean> {
@@ -840,36 +840,198 @@ export function resolveDropLandingIndex(
   return landingIdx;
 }
 
-/** Execute an intentional `dropWaypointIndices` lip jump and verify Z descent. */
+export type DropJumpOutcome = "cleared" | "descended" | "teleported" | "failed";
+
+async function previewJumpTo(
+  ctx: TaskContext,
+  target: LiveApiSchemas["WorldPosition"],
+  power: number | null,
+): Promise<Extract<LiveApiSchemas["ApiPreviewResponse"], { kind: "jump-to" }> | null> {
+  const preview = await ctx.client
+    .preview(
+      {
+        kind: "jump-to",
+        from: null,
+        target,
+        normal: null,
+        power,
+        includeTrajectory: false,
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return preview?.kind === "jump-to" ? preview : null;
+}
+
+function classifyLiveDropOutcome(
+  res: LiveApiSchemas["CommandResponse"] | null,
+  landingZ: number,
+  startZ: number | null,
+): DropJumpOutcome | null {
+  if (res?.outcome?.kind !== "jump") return null;
+  if (res.outcome.outcome === "teleported") return "teleported";
+  if (res.outcome.outcome !== "landed") return null;
+  const landedZ = res.outcome.position?.coords.z;
+  if (res.outcome.matchedTarget || (landedZ !== undefined && landedZ <= landingZ + 1.2)) {
+    return "cleared";
+  }
+  // Multi-tier shafts merge consecutive drops into one target; descending >= 1.5m onto an
+  // intermediate tier is real progress — replan from the new tier instead of escalating stuck.
+  if (startZ !== null && landedZ !== undefined && landedZ <= startZ - 1.5) {
+    return "descended";
+  }
+  return null;
+}
+
+/**
+ * Preview-first lip drop executor: selects the first `jump-to`-viable power (`null` auto-power
+ * first, then low-arc explicit powers) before jumping so we clear low doorway lintels in one hop
+ * without wasting an in-place jump on the lip.
+ */
 export async function jumpOffDropLip(
   ctx: TaskContext,
   landing: LiveApiSchemas["WorldPosition"],
-): Promise<boolean> {
-  const clearedDrop = (res: LiveApiSchemas["CommandResponse"] | null): boolean =>
-    res?.outcome?.kind === "jump" &&
-    res.outcome.outcome === "landed" &&
-    (res.outcome.matchedTarget ||
-      (res.outcome.position !== null &&
-        res.outcome.position !== undefined &&
-        res.outcome.position.coords.z <= landing.coords.z + 1.2));
+): Promise<DropJumpOutcome> {
+  const startPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
+  const startZ = startPos?.coords.z ?? null;
 
-  const autoJump = await ctx.client
-    .command(
-      { kind: "jump-to", target: landing, normal: null, power: null },
-      { until: "settled", timeoutMs: 8_000 },
-      ctx.signal,
-    )
-    .catch(() => null);
-  if (clearedDrop(autoJump)) return true;
+  let chosenPower: number | null | undefined;
+  for (const power of [null, 0.2, 0.35] as const) {
+    const preview = await previewJumpTo(ctx, landing, power);
+    if (!preview) continue;
+    const previewZ = preview.landedPosition?.coords.z;
+    const viable =
+      preview.reachable ||
+      (previewZ !== undefined && previewZ <= landing.coords.z + 1.2) ||
+      (startZ !== null && previewZ !== undefined && previewZ <= startZ - 1.5);
+    if (viable) {
+      chosenPower = power;
+      break;
+    }
+  }
 
-  const fallbackJump = await ctx.client
-    .command(
-      { kind: "jump-to", target: landing, normal: null, power: 0.35 },
-      { until: "settled", timeoutMs: 8_000 },
-      ctx.signal,
-    )
-    .catch(() => null);
-  return clearedDrop(fallbackJump);
+  const attempts: readonly (number | null)[] =
+    chosenPower !== undefined
+      ? [chosenPower, ...([0.2, 0.35, null] as const).filter((p) => p !== chosenPower)]
+      : [0.2, 0.35, null];
+
+  for (const power of attempts) {
+    const res = await ctx.client
+      .command(
+        { kind: "jump-to", target: landing, normal: null, power },
+        { until: "settled", timeoutMs: 8_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    const outcome = classifyLiveDropOutcome(res, landing.coords.z, startZ);
+    if (outcome) return outcome;
+  }
+  return "failed";
+}
+
+export type EdgeDropEscapeOutcome = "escaped" | "teleported" | "failed";
+
+/**
+ * Preview-gated hop off an unflagged `edge-drop` lip (such as an outdoor raised landing dais
+ * or an indoor elevated floor grate) toward the upcoming path, strictly honoring `maxDropHeight`
+ * indoors so we never hop blindly into deep pits.
+ */
+export async function escapeEdgeDrop(
+  ctx: TaskContext,
+  pos: LiveApiSchemas["WorldPosition"],
+  upcomingWaypoints: readonly LiveApiSchemas["WorldPosition"][],
+  maxDropHeight: number,
+): Promise<EdgeDropEscapeOutcome> {
+  const indoor = isIndoorLandblock(pos.landblockId);
+  const allowedDrop = indoor ? maxDropHeight : 12.0;
+  const candidates: LiveApiSchemas["WorldPosition"][] = [];
+
+  for (const wp of upcomingWaypoints) {
+    if (candidates.length >= 3) break;
+    const proj = projectToShared2D(pos, wp);
+    if (!proj) continue;
+    const horiz = Math.hypot(proj.bx - proj.ax, proj.by - proj.ay);
+    const drop = pos.coords.z - wp.coords.z;
+    if (horiz >= 1.5 && horiz <= 8.5 && drop <= allowedDrop && drop >= -0.5) {
+      candidates.push(wp);
+    }
+  }
+
+  // Also probe 3.5m / 6.0m forward along the route direction via raycast so outdoor paths
+  // (whose waypoints can be 15-24m apart) still find ground directly below a raised dais.
+  const dirTarget = upcomingWaypoints.find((wp) => {
+    const proj = projectToShared2D(pos, wp);
+    return proj !== null && Math.hypot(proj.bx - proj.ax, proj.by - proj.ay) >= 1.0;
+  });
+  const dirProj = dirTarget ? projectToShared2D(pos, dirTarget) : null;
+  if (dirProj) {
+    const dx = dirProj.bx - dirProj.ax;
+    const dy = dirProj.by - dirProj.ay;
+    const len = Math.hypot(dx, dy);
+    const ux = dx / len;
+    const uy = dy / len;
+    const probes = [3.5, 6.0].map((dist): LiveApiSchemas["WorldPosition"] =>
+      indoor
+        ? {
+            ...pos,
+            coords: { x: pos.coords.x + ux * dist, y: pos.coords.y + uy * dist, z: pos.coords.z },
+          }
+        : offsetOutdoorPosition(pos, ux * dist, uy * dist, pos.coords.z),
+    );
+    const raycast = await ctx.client
+      .preview(
+        {
+          kind: "raycast",
+          includeDynamicDoors: false,
+          rays: probes.map((p) => ({
+            from: { ...p, coords: { ...p.coords, z: p.coords.z + 3.0 } },
+            to: { ...p, coords: { ...p.coords, z: p.coords.z - allowedDrop - 2.0 } },
+          })),
+        },
+        ctx.signal,
+      )
+      .catch(() => null);
+    const results = raycast?.kind === "raycast" ? raycast.results : [];
+    for (let i = 0; i < probes.length; i++) {
+      const hit = results[i];
+      if (!hit?.hit || !hit.point || (hit.normal?.z ?? 0) < 0.664) continue;
+      const drop = pos.coords.z - hit.point.z;
+      if (drop > allowedDrop || drop < -0.5) continue;
+      const base = probes[i] as LiveApiSchemas["WorldPosition"];
+      candidates.push({
+        ...base,
+        coords: { x: base.coords.x, y: base.coords.y, z: hit.point.z },
+      });
+    }
+  }
+
+  const powers: readonly (number | null)[] = indoor ? [null, 0.2, 0.35] : [null];
+  for (const target of candidates) {
+    for (const power of powers) {
+      const preview = await previewJumpTo(ctx, target, power);
+      if (!preview?.reachable) continue;
+      const previewZ = preview.landedPosition?.coords.z;
+      if (previewZ !== undefined && pos.coords.z - previewZ > allowedDrop + 0.5) continue;
+
+      const res = await ctx.client
+        .command(
+          { kind: "jump-to", target, normal: null, power },
+          { until: "settled", timeoutMs: 8_000 },
+          ctx.signal,
+        )
+        .catch(() => null);
+      if (res?.outcome?.kind !== "jump") continue;
+      if (res.outcome.outcome === "teleported") return "teleported";
+      if (res.outcome.outcome !== "landed") continue;
+      const landed = res.outcome.position;
+      const horizMoved = landed ? (worldDistance(pos, landed) ?? 0) : 0;
+      const dropped = landed ? pos.coords.z - landed.coords.z : 0;
+      if (horizMoved >= 1.0 || dropped >= 0.35) {
+        return "escaped";
+      }
+    }
+  }
+  return "failed";
 }
 
 /** Hop downhill off a steep outdoor terrain triangle (`normal.xy`) using raycast + pre-flighted `jump-to`. */
@@ -928,20 +1090,8 @@ export async function escapeSteepSlopeDownhill(
       ...base,
       coords: { x: base.coords.x, y: base.coords.y, z: hit.point.z },
     };
-    const preview = await ctx.client
-      .preview(
-        {
-          kind: "jump-to",
-          from: null,
-          target: candidate,
-          normal: null,
-          power: null,
-          includeTrajectory: false,
-        },
-        ctx.signal,
-      )
-      .catch(() => null);
-    if (preview?.kind !== "jump-to" || !preview.reachable) continue;
+    const preview = await previewJumpTo(ctx, candidate, null);
+    if (!preview?.reachable) continue;
     const res = await ctx.client
       .command(
         { kind: "jump-to", target: candidate, normal: null, power: null },

@@ -29,6 +29,7 @@ export function makeEntityFacts(
     blocksMovement: false,
     lockTool: null,
     ownedByPlayer: false,
+    reportsCollisions: false,
     canPickUp: false,
     worldContainerContent: false,
     canReceiveGive: false,
