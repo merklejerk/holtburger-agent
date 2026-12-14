@@ -4,6 +4,12 @@ A live-hackable TypeScript project harness connecting **any coding agent** (`agy
 
 Instead of asking an LLM to drive 10–20 Hz combat or pathing turn-by-turn, `holtburger-agent` splits control into a **Brain** (your coding agent) and a **Spine** (a persistent bridge daemon + hot-reloaded TypeScript task workers).
 
+## Showcase
+
+[![Holtburger AI driven Lady Aerfalle (low) quest run](https://img.youtube.com/vi/_LCPiZNpXQ4/maxresdefault.jpg)](https://www.youtube.com/live/_LCPiZNpXQ4)
+
+*Live end-to-end [Lady Aerfalle (low) quest run](https://www.youtube.com/live/_LCPiZNpXQ4) driven autonomously by `holtburger-agent` on `h3d`.*
+
 ## Architecture (Brain vs. Spine)
 
 ```text
