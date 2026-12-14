@@ -9,6 +9,7 @@ import { HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
 import { createDaemonServer } from "./server.js";
+import { SessionRecorder } from "./session-log.js";
 import { TaskSupervisor } from "./supervisor.js";
 
 function getRootDir(): string {
@@ -116,11 +117,34 @@ async function main(): Promise<void> {
   };
 
   let bridge: LiveApiBridge | null = null;
+  const sessionLog = new SessionRecorder({
+    rootDir,
+    apiUrl,
+    characterName: () => bridge?.self?.name ?? bridge?.info?.characterName ?? null,
+  });
+
+  const onLongThinking = async (): Promise<void> => {
+    if (!isStreamModeEnabled(bridge)) return;
+    if (bridge?.info?.lifecycle !== "in-world" || bridge.self?.combatMode !== "peace") {
+      return;
+    }
+    const combat = await client.getCombat().catch(() => null);
+    if ((combat?.recentAttackers?.length ?? 0) > 0) return;
+    await client
+      .command(
+        { kind: "chat", action: { kind: "soul-emote", token: "scratchhead" } },
+        { until: "accepted" },
+      )
+      .catch(() => {});
+  };
+
   const supervisor: TaskSupervisor = new TaskSupervisor({
     rootDir,
     inbox,
     hud,
     stopInGame,
+    sessionLog,
+    onLongThinking,
     onTaskCompleted: createStreamMilestoneCelebrator({
       client,
       getBridge: () => bridge,
@@ -160,7 +184,16 @@ async function main(): Promise<void> {
       // Auto-reconnect runs inside LiveApiBridge.
     },
     onEvent: (envelope) => {
-      void handleLiveApiEvent(envelope, client, liveBridge, inbox, supervisor, hud, standbyDefense);
+      void handleLiveApiEvent(
+        envelope,
+        client,
+        liveBridge,
+        inbox,
+        supervisor,
+        hud,
+        standbyDefense,
+        sessionLog,
+      );
     },
   });
   bridge = liveBridge;
@@ -172,6 +205,8 @@ async function main(): Promise<void> {
     bridge: liveBridge,
     inbox,
     supervisor,
+    hud,
+    sessionLog,
     onShutdown: async () => {
       await shutdown();
     },
@@ -184,6 +219,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     inbox.closeAllWaiters();
     await supervisor.stopTask("daemon-shutdown", false);
+    sessionLog.finalizeCurrentSession();
     await hud.clearMarkers(null);
     await hud.clearStatus();
     await hud.printLocal("holtburger-agent detached.");
@@ -224,8 +260,10 @@ async function handleLiveApiEvent(
   supervisor: TaskSupervisor,
   hud: HudController,
   standbyDefense: StandbyDefenseState,
+  sessionLog: SessionRecorder,
 ): Promise<void> {
   const event = envelope.event;
+  sessionLog.recordLiveApiEvent(envelope, bridge.getSelfSummary(), bridge.self?.position ?? null);
 
   switch (event.kind) {
     case "user-message": {
@@ -234,6 +272,8 @@ async function handleLiveApiEvent(
         await executeControlCommand(control, inbox, supervisor, hud);
         return;
       }
+      sessionLog.recordUserPrompt("local", event.text);
+      sessionLog.recordBrainWake("user-message", event.text);
       await supervisor.setThinking(event.text);
       inbox.push({
         kind: "user-message",
@@ -261,6 +301,9 @@ async function handleLiveApiEvent(
       if (commandText === null) {
         return;
       }
+      sessionLog.recordUserPrompt("fellowship", commandText, event.speaker.name);
+      sessionLog.recordBrainWake("fellowship-message", `${event.speaker.name}: ${commandText}`);
+      await supervisor.setThinking(`Fellowship (${event.speaker.name}): ${commandText}`);
       inbox.push({
         kind: "fellowship-message",
         source: {

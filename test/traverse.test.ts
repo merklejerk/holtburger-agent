@@ -180,4 +180,42 @@ describe("traverse policy coordinator", () => {
       res.escalation,
     );
   });
+
+  it("invokes onCombatCleared after inline combat clears hostiles before resuming travel", async () => {
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: false,
+        reason: "blocked-by-hostiles",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 12,
+        blockingGuids: [0x80001001],
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 0.5,
+      });
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 2,
+      style: "magic",
+      reason: "cleared",
+      lastTargetGuid: 0x80001001,
+    });
+
+    const onCombatCleared = vi.fn().mockResolvedValue(undefined);
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x58600178, 120, 0, 0)], {
+      goalLabel: "Bubba's Room",
+      policy: { combat: "clear", doors: "open-only", survival: "balanced" },
+      onCombatCleared,
+    });
+
+    expect(res.reached).toBe(true);
+    expect(res.kills).toBe(2);
+    expect(onCombatCleared).toHaveBeenCalledTimes(1);
+    expect(onCombatCleared).toHaveBeenCalledWith(2);
+  });
 });

@@ -111,6 +111,7 @@ const BOOLEAN_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
   cmd: new Set(["settled"]),
   weakness: new Set(["guid", "type"]),
   loadout: new Set(["preferred"]),
+  record: new Set(["keyframes"]),
 };
 
 /** Parse CLI positional arguments and `--flag` / `--flag=value` options cleanly. */
@@ -363,6 +364,8 @@ function printHelp(): void {
       "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
       "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
       "  hud clear-markers [namespace]                           Clear 3D HUD markers",
+      "  record <start|stop|mark|status> [--label <name>] [--keyframes] Record narrative/struggle session JSONL",
+      "  note <text> [--kind hypothesis|diagnosis|pivot|commentary] Log behind-the-scenes Brain note to session log",
       "  cmd <json> [--settled | --wait settled] [--timeout <ms>] Send raw ApiCommand JSON via gated proxy",
       "",
       "Intel, Loadout & Persistent State:",
@@ -856,6 +859,55 @@ async function main(): Promise<void> {
         return;
       }
       throw new Error("Usage: ./bot hud <status|toast|clear-markers> ...");
+    }
+
+    case "record": {
+      const action = (positional[0] ?? "status").toLowerCase();
+      if (action === "status") {
+        await callDaemonAndPrint(rootDir, "GET", "/daemon/record");
+        return;
+      }
+      if (action === "start") {
+        const label =
+          typeof flags.label === "string" ? flags.label : positional.slice(1).join(" ").trim();
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/record/start", {
+          ...(label ? { label } : {}),
+          keyframes: flags.keyframes === true,
+        });
+        return;
+      }
+      if (action === "stop") {
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/record/stop");
+        return;
+      }
+      if (action === "mark") {
+        const label =
+          typeof flags.label === "string" ? flags.label : positional.slice(1).join(" ").trim();
+        if (!label) {
+          throw new Error('Usage: ./bot record mark "<label>" [--note "<details>"]');
+        }
+        const note = typeof flags.note === "string" ? flags.note : undefined;
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/record/mark", {
+          label,
+          ...(note ? { note } : {}),
+        });
+        return;
+      }
+      throw new Error(
+        "Usage: ./bot record <start|stop|mark|status> [--label <name>] [--keyframes] [--note <text>]",
+      );
+    }
+
+    case "note": {
+      const text = positional.join(" ").trim();
+      if (!text) {
+        throw new Error(
+          'Usage: ./bot note "<text>" [--kind hypothesis|diagnosis|pivot|commentary]',
+        );
+      }
+      const kind = typeof flags.kind === "string" ? flags.kind.toLowerCase() : "commentary";
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/note", { kind, text });
+      return;
     }
 
     case "cmd": {

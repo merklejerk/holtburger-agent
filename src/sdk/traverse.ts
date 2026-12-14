@@ -115,6 +115,11 @@ export interface TraverseOptions
   goalLabel: string;
   /** Autonomous policy regulating combat, doors, survival, and PVS watches. */
   policy?: Partial<TraversalPolicy>;
+  /**
+   * Optional hook invoked right after inline combat clears >= 1 hostile, before steering resumes.
+   * Useful for quests with post-kill spawns (e.g., respawned NPCs), boss-key looting, or door checks.
+   */
+  onCombatCleared?: (kills: number) => Promise<void>;
 }
 
 /** Aggregated phase timing across a `traverse` run (navigation + inline combat). */
@@ -526,6 +531,9 @@ export async function traverse(
         });
         timingAccum.combatMs += Date.now() - combatStart;
         totalKills += cleared.kills;
+        if (cleared.kills > 0 && options.onCombatCleared) {
+          await options.onCombatCleared(cleared.kills);
+        }
       }
     }
 
@@ -571,6 +579,9 @@ export async function traverse(
       timingAccum.combatMs += Date.now() - combatStart;
       totalKills += cleared.kills;
       if (cleared.kills > 0) {
+        if (options.onCombatCleared) {
+          await options.onCombatCleared(cleared.kills);
+        }
         continue;
       }
       // Spotted mob had no LoS (e.g. behind floor/wall) — briefly suppress clear-watch so we keep advancing.
@@ -645,6 +656,9 @@ export async function traverse(
       timingAccum.combatMs += Date.now() - combatStart;
       totalKills += combat.kills;
       if (combat.kills > 0) {
+        if (options.onCombatCleared) {
+          await options.onCombatCleared(combat.kills);
+        }
         // Blocker cleared — resume monotonically from the remaining destinations!
         continue;
       }

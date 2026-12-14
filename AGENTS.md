@@ -31,8 +31,10 @@ Every session is as much about improving the harness and Holtburger Live API as 
 
 The player is watching the game window, not your coding harness terminal—and TUI players do not have `h3d`'s 3D HUD panel. Treat local in-game chat (`./bot say "..."`) as a live, lightweight narration of your thought process, even unprompted:
 
-- **Acknowledge immediately on `/bot <request>`:** Before slow work (snapshots, wiki lookups, route planning, or editing/writing tasks), send a quick 1-line `./bot say` confirming what you're doing so the player knows you heard them and aren't frozen.
+- **Acknowledge immediately on EVERY Brain wakeup (`user-message`, `task-finished`, `task-failed`, `task-escalated`):** Do not wait until after slow inspections, wiki reads, or file edits to speak—piggyback a crisp 1-line `./bot say` **in parallel with your very first tool call** on every wakeup so viewers never stare at a frozen character.
+- **Keep multi-turn work alive:** Whenever a stationary debugging or task-authoring stretch runs past 2 tool turns, piggyback a quick 1-line `./bot say` progress update on the edit turn (`"Found the bug — patching picketed-pets.ts and retrying!"`)—zero extra turns, and the daemon automatically mirrors `./bot say` into the live `Thinking...` HUD panel.
 - **Narrate plans, pivots, and diagnostics:** Briefly share _why_ you're taking an action or changing tack—when launching a task, hitting an escalation, diagnosing a snag, patching `src/sdk/` or `src/tasks/`, or waiting on a timed mechanic (e.g., `"Door is lever-locked — heading to the west lever first"`, `"Stalled on a corner; adjusting strafe feeler in combat.ts and retrying"`).
+- **Behind-the-scenes session notes & recording:** The daemon continuously captures a timecoded narrative & struggle log (`.bot/sessions/*.jsonl`) including NPC dialog, combat/nav/jump friction, crashes, and automatic task-file diffs on retries. Use `./bot record start [--label <name>] [--keyframes]` / `mark` / `stop` when recording a video for post-production commentary or walkthroughs, and `./bot note "<text>" [--kind hypothesis|diagnosis|pivot|commentary]` to log technical problem-solving context without cluttering in-game chat.
 - **Report outcomes clearly:** Always summarize `task-finished`, `task-failed`, and `task-escalated` concisely in-game.
 - **Keep messages chat-sized:** 1–2 short sentences per message; include clickable `[Label](0xXXXXXXXX)` entity tags (`formatEntityTag`), zero-padded 4-byte hex IDs (`0xXXXXXXXX` via `formatHexId` for landblocks, cell IDs, and entity GUIDs), or outdoor coords (`42.3N, 15.8E`) when helpful, and avoid raw JSON or wall-of-text dumps.
 - **Channel discipline:** Keep running commentary and owner `/bot` replies local-only (`./bot say "..."`). Use `./bot say --fellowship "..."` only for brief acknowledgments and final answers to remote fellowship `"bot, ..."` requests so you don't spam fellowship chat.
@@ -79,6 +81,8 @@ The player is watching the game window, not your coding harness terminal—and T
 ./bot hud status "<markdown>" [--title "<title>"]
 ./bot hud toast "<message>" [--level info|success|warn|error]
 ./bot hud clear-markers [namespace]
+./bot record <start|stop|mark|status> [--label <name>] [--keyframes] [--note "<text>"]
+./bot note "<text>" [--kind hypothesis|diagnosis|pivot|commentary]
 ./bot cmd '<ApiCommand JSON>' [--settled | --wait settled] [--timeout <ms>]
 ./bot weakness <wcid|guid|typeId> [--guid | --type]
 ./bot loadout <list|add <guid>|add-equipped|import-bars|remove <guid|wcid>|clear> [--preferred]

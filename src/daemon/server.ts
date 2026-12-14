@@ -9,8 +9,15 @@ import type {
 import type { LiveApiClient } from "../sdk/client.js";
 import { formatHexId } from "../sdk/spatial.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
+import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
+import {
+  BRAIN_NOTE_KINDS,
+  type BrainNoteKind,
+  isBrainNoteKind,
+  type SessionRecorder,
+} from "./session-log.js";
 import type { TaskSupervisor } from "./supervisor.js";
 
 /** Non-gameplay commands allowed even while the bot or h3d is paused. */
@@ -34,6 +41,8 @@ interface DaemonServerDeps {
   >;
   inbox: InboxQueue;
   supervisor: TaskSupervisor;
+  hud?: HudController;
+  sessionLog?: SessionRecorder;
   onShutdown: () => Promise<void>;
 }
 
@@ -331,6 +340,90 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         return;
       }
 
+      if (pathname === "/daemon/record" && method === "GET") {
+        if (!deps.sessionLog) {
+          sendJson(res, 501, { error: "Session recorder is not enabled" });
+          return;
+        }
+        sendJson(res, 200, deps.sessionLog.getStatus());
+        return;
+      }
+
+      if (pathname === "/daemon/record/start" && method === "POST") {
+        if (!deps.sessionLog) {
+          sendJson(res, 501, { error: "Session recorder is not enabled" });
+          return;
+        }
+        const body = await readJsonBody<{ label?: unknown; keyframes?: unknown }>(req, res);
+        if (!body) return;
+        const label = typeof body.label === "string" ? body.label : undefined;
+        const keyframes = body.keyframes === true;
+        const status = deps.sessionLog.startRecording({
+          ...(label ? { label } : {}),
+          keyframes,
+        });
+        await deps.hud?.toast(`REC ● ${status.label}`, "info", "info");
+        sendJson(res, 200, { ok: true, ...status });
+        return;
+      }
+
+      if (pathname === "/daemon/record/stop" && method === "POST") {
+        if (!deps.sessionLog) {
+          sendJson(res, 501, { error: "Session recorder is not enabled" });
+          return;
+        }
+        const ended = deps.sessionLog.stopRecording();
+        await deps.hud?.toast(
+          `REC stopped (${ended.eventCount} events, ${ended.struggleCount} struggles)`,
+          "success",
+        );
+        sendJson(res, 200, { ok: true, ended });
+        return;
+      }
+
+      if (pathname === "/daemon/record/mark" && method === "POST") {
+        if (!deps.sessionLog) {
+          sendJson(res, 501, { error: "Session recorder is not enabled" });
+          return;
+        }
+        const body = await readJsonBody<{ label?: unknown; note?: unknown }>(req, res);
+        if (!body) return;
+        if (typeof body.label !== "string" || body.label.trim().length === 0) {
+          sendJson(res, 400, { error: "Missing required 'label' field" });
+          return;
+        }
+        const note = typeof body.note === "string" ? body.note : undefined;
+        const event = await deps.sessionLog.mark(body.label.trim(), note);
+        sendJson(res, 200, { ok: true, event });
+        return;
+      }
+
+      if (pathname === "/daemon/note" && method === "POST") {
+        if (!deps.sessionLog) {
+          sendJson(res, 501, { error: "Session recorder is not enabled" });
+          return;
+        }
+        const body = await readJsonBody<{ kind?: unknown; text?: unknown }>(req, res);
+        if (!body) return;
+        if (typeof body.text !== "string" || body.text.trim().length === 0) {
+          sendJson(res, 400, { error: "Missing required 'text' field" });
+          return;
+        }
+        let noteKind: BrainNoteKind = "commentary";
+        if (body.kind !== undefined && body.kind !== null) {
+          if (!isBrainNoteKind(body.kind)) {
+            sendJson(res, 400, {
+              error: `Invalid note kind "${String(body.kind)}". Expected one of: ${BRAIN_NOTE_KINDS.join(", ")}`,
+            });
+            return;
+          }
+          noteKind = body.kind;
+        }
+        const event = deps.sessionLog.recordNote(noteKind, body.text.trim());
+        sendJson(res, 200, { ok: true, event });
+        return;
+      }
+
       if (pathname === "/daemon/shutdown" && method === "POST") {
         sendJson(res, 200, { ok: true });
         void deps.onShutdown();
@@ -381,14 +474,34 @@ async function proxyToLiveApi(
 
   if (method === "POST" && parsedUrl.pathname === "/v1/command" && rawBody !== undefined) {
     let commandKind: string | null = null;
+    let parsedCmd: Record<string, unknown> | null = null;
     try {
-      const parsed = JSON.parse(rawBody) as { command?: { kind?: unknown } };
-      if (typeof parsed.command?.kind === "string") {
+      const parsed = JSON.parse(rawBody) as { command?: Record<string, unknown> };
+      if (parsed.command && typeof parsed.command.kind === "string") {
         commandKind = parsed.command.kind;
+        parsedCmd = parsed.command;
       }
     } catch {
       sendJson(res, 400, { code: "invalid_request", message: "Invalid JSON body" });
       return;
+    }
+
+    // Mirror CLI `./bot say` (`ui-print` / `chat`) into the session timeline & live HUD panel.
+    if (caller !== "worker" && parsedCmd) {
+      if (commandKind === "ui-print" && typeof parsedCmd.message === "string") {
+        deps.sessionLog?.recordBotSay("local", parsedCmd.message);
+        void deps.supervisor.noteBotNarration(parsedCmd.message);
+      } else if (
+        commandKind === "chat" &&
+        parsedCmd.action &&
+        typeof parsedCmd.action === "object"
+      ) {
+        const action = parsedCmd.action as Record<string, unknown>;
+        if (typeof action.message === "string" && typeof action.kind === "string") {
+          deps.sessionLog?.recordBotSay(action.kind, action.message);
+          void deps.supervisor.noteBotNarration(action.message);
+        }
+      }
     }
 
     const isAlwaysAllowed =

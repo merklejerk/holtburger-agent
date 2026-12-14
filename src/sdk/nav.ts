@@ -14,6 +14,7 @@ import {
   openNearbyClosedDoors,
   openOrPickDoor,
   resolveCellFloorPosition,
+  resolveDropLandingIndex,
   runSteer,
   type SteerResult,
   type SteerTickDirective,
@@ -42,6 +43,7 @@ export {
   matchPortalEntity,
   type NavWatchSpec,
   resolveCellFloorPosition,
+  resolveDropLandingIndex,
   resolveOutdoorCoords,
   runSteer,
 } from "./nav-primitives.js";
@@ -1437,14 +1439,19 @@ async function handleSteerFailure(
   if (
     steer.stuckDetail?.reason === "edge-drop" &&
     cursor.window.endsAtDrop &&
-    cursor.window.segEnd + 1 < cursor.leg.waypoints.length &&
-    (await jumpOffDropLip(
-      ctx,
-      cursor.leg.waypoints[cursor.window.segEnd + 1] as LiveApiSchemas["WorldPosition"],
-    ))
+    cursor.window.segEnd + 1 < cursor.leg.waypoints.length
   ) {
-    state.runtime.consecutiveStucks = 0;
-    return "replan";
+    const landingIdx = resolveDropLandingIndex(
+      cursor.leg.waypoints,
+      cursor.leg.dropLips,
+      cursor.window.segEnd,
+    );
+    if (
+      await jumpOffDropLip(ctx, cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"])
+    ) {
+      state.runtime.consecutiveStucks = 0;
+      return "replan";
+    }
   }
 
   const stuckReason = steer.stuckDetail?.reason;
@@ -1649,10 +1656,15 @@ async function executePathLeg(
       state.runtime.entityPushRetries = 0;
       cursor.segStartPos = cursor.window.seg[cursor.window.seg.length - 1] ?? cursor.segStartPos;
       if (cursor.window.endsAtDrop && cursor.window.segEnd + 1 < cursor.leg.waypoints.length) {
+        const landingIdx = resolveDropLandingIndex(
+          cursor.leg.waypoints,
+          cursor.leg.dropLips,
+          cursor.window.segEnd,
+        );
         if (
           !(await jumpOffDropLip(
             ctx,
-            cursor.leg.waypoints[cursor.window.segEnd + 1] as LiveApiSchemas["WorldPosition"],
+            cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
           ))
         ) {
           return finalizeResult(state, {
@@ -1661,7 +1673,7 @@ async function executePathLeg(
             finalDistance: worldDistance(selfPos, state.route.destination),
           });
         }
-        cursor.idx = cursor.window.segEnd + 2;
+        cursor.idx = landingIdx + 1;
       } else {
         cursor.idx = cursor.window.segEnd + 1;
       }

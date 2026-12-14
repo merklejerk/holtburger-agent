@@ -180,6 +180,16 @@ describe("TaskSupervisor", () => {
     }
     expect(sup.mode).toBe("standby");
     expect(sup.activeTask).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(hud.printLocal).toHaveBeenCalledWith(
+      expect.stringContaining("[combat] Error:"),
+      "error",
+    );
+    expect(hud.syncStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        thinking: expect.objectContaining({ message: "Diagnosing combat error..." }),
+      }),
+    );
   });
 
   it("transitions to standby before waking inbox on graceful task completion", async () => {
@@ -206,6 +216,12 @@ describe("TaskSupervisor", () => {
     expect(waited.events[0]?.kind).toBe("task-finished");
     expect(sup.mode).toBe("standby");
     expect(sup.activeTask).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(hud.syncStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        thinking: expect.objectContaining({ message: "Planning next step after buff..." }),
+      }),
+    );
   });
 
   it("serializes concurrent runTask calls so replaced workers are aborted before the next spawns", async () => {

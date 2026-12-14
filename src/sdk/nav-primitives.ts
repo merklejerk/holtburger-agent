@@ -666,6 +666,36 @@ export async function openNearbyClosedDoors(
   return { status: "none" };
 }
 
+/**
+ * Resolve the grounded landing waypoint index for a drop lip at `lipIdx`.
+ * Collapses consecutive `dropLips` or steep vertical shaft waypoints (`dz < -1.5m` within
+ * `8m` horizontally) so `jumpOffDropLip` targets the floor at the bottom of a multi-cell
+ * vertical shaft rather than an intermediate upper-air cell.
+ */
+export function resolveDropLandingIndex(
+  waypoints: readonly LiveApiSchemas["WorldPosition"][],
+  dropLips: ReadonlySet<number>,
+  lipIdx: number,
+): number {
+  let landingIdx = Math.min(lipIdx + 1, waypoints.length - 1);
+  const firstLanding = waypoints[landingIdx];
+  if (!firstLanding) return landingIdx;
+
+  while (landingIdx + 1 < waypoints.length) {
+    const cur = waypoints[landingIdx] as LiveApiSchemas["WorldPosition"];
+    const next = waypoints[landingIdx + 1] as LiveApiSchemas["WorldPosition"];
+    const sameBlock = landblockBlock(cur.landblockId) === landblockBlock(next.landblockId);
+    const horizDist = sameBlock
+      ? Math.hypot(next.coords.x - firstLanding.coords.x, next.coords.y - firstLanding.coords.y)
+      : Number.POSITIVE_INFINITY;
+    const isConsecutiveDrop = dropLips.has(landingIdx);
+    const continuesShaft = next.coords.z < cur.coords.z - 1.5 && horizDist <= 8.0;
+    if (!isConsecutiveDrop && !continuesShaft) break;
+    landingIdx++;
+  }
+  return landingIdx;
+}
+
 /** Execute an intentional `dropWaypointIndices` lip jump and verify Z descent. */
 export async function jumpOffDropLip(
   ctx: TaskContext,

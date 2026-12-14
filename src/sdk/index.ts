@@ -70,6 +70,7 @@ export {
   navigateToEntity,
   navigateToPosition,
   resolveCellFloorPosition,
+  resolveDropLandingIndex,
   resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,

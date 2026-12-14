@@ -1,18 +1,32 @@
 import type { ActiveTaskSummary, BotMode, LiveApiSchemas, PauseReason } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
 
+/** Live Brain thinking context mirrored onto the HUD status panel. */
+export interface HudThinkingState {
+  message: string;
+  startedAt: number;
+}
+
 interface HudSnapshot {
   mode: BotMode;
   pauseReasons: PauseReason[];
   multiplayer: boolean;
   activeTask: ActiveTaskSummary | null;
-  thinkingMessage?: string | null;
+  thinking?: HudThinkingState | null;
+}
+
+function formatThinkingHeader(startedAt: number, nowMs: number): string {
+  const elapsedSec = nowMs > startedAt ? Math.floor((nowMs - startedAt) / 1_000) : 0;
+  return elapsedSec >= 5 ? `**Thinking...** (${elapsedSec}s)` : "**Thinking...**";
 }
 
 /**
  * Formats the persistent `hud-set-status` markdown panel so the player always sees truthful bot state.
  */
-function formatHudStatus(state: HudSnapshot): { title: string; content: string } {
+export function formatHudStatus(
+  state: HudSnapshot,
+  nowMs = Date.now(),
+): { title: string; content: string } {
   const title = state.multiplayer ? "holtburger-agent [MP]" : "holtburger-agent";
   const lines: string[] = [];
 
@@ -37,10 +51,14 @@ function formatHudStatus(state: HudSnapshot): { title: string; content: string }
     if (state.activeTask.progressLines.length > 0) {
       lines.push(...state.activeTask.progressLines.slice(0, 6));
     }
+    if (state.thinking) {
+      lines.push(formatThinkingHeader(state.thinking.startedAt, nowMs));
+      lines.push(`> ${state.thinking.message.slice(0, 96)}`);
+    }
     lines.push("*`/bot pause` | `/bot stop`*");
-  } else if (state.thinkingMessage) {
-    lines.push(`**Thinking...**`);
-    lines.push(`> ${state.thinkingMessage.slice(0, 80)}`);
+  } else if (state.thinking) {
+    lines.push(formatThinkingHeader(state.thinking.startedAt, nowMs));
+    lines.push(`> ${state.thinking.message.slice(0, 96)}`);
   } else {
     lines.push("**Standby** — Ready");
     lines.push(

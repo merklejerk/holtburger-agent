@@ -11,6 +11,7 @@ import type {
 import { TASK_ROOTS } from "../sdk/task-runtime.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
+import type { SessionRecorder } from "./session-log.js";
 
 /** Minimal handle abstracting a task worker child process so supervisor logic is unit-testable. */
 export interface TaskWorkerHandle {
@@ -36,6 +37,10 @@ interface SupervisorDeps {
   stopInGame: () => Promise<void>;
   spawner?: WorkerSpawner;
   onTaskCompleted?: (taskName: string, data?: Record<string, unknown>) => Promise<void>;
+  /** Fired once per thinking stretch when the Brain stays awake without launching a task for >= 10s. */
+  onLongThinking?: () => Promise<void>;
+  /** Optional append-only narrative & struggle session recorder. */
+  sessionLog?: SessionRecorder;
 }
 
 /** Resolve a task name (`src/tasks/<name>.ts`, then `local-tasks/<name>.ts`) or direct `.ts` file path. */
@@ -133,10 +138,18 @@ export class TaskSupervisor {
     taskName: string,
     data?: Record<string, unknown>,
   ) => Promise<void>;
+  private readonly onLongThinking?: () => Promise<void>;
+  private readonly sessionLog?: SessionRecorder;
 
   private readonly pauseReasons = new Set<PauseReason>();
   private _multiplayer = false;
-  private thinkingMessage: string | null = null;
+  /** Composite Brain-thinking lifetime owner (cleared as one unit on task launch/stop/idle). */
+  private thinking: {
+    message: string;
+    startedAt: number;
+    timer: NodeJS.Timeout;
+    longNotified: boolean;
+  } | null = null;
   private active: ActiveWorkerState | null = null;
   private _lastTaskFinishedAt = 0;
   private taskCounter = 1;
@@ -151,6 +164,12 @@ export class TaskSupervisor {
     this.spawner = deps.spawner ?? createNodeTsxSpawner(deps.rootDir);
     if (deps.onTaskCompleted) {
       this.onTaskCompleted = deps.onTaskCompleted;
+    }
+    if (deps.onLongThinking) {
+      this.onLongThinking = deps.onLongThinking;
+    }
+    if (deps.sessionLog) {
+      this.sessionLog = deps.sessionLog;
     }
   }
 
@@ -204,9 +223,57 @@ export class TaskSupervisor {
     }
   }
 
+  private clearThinkingState(): void {
+    if (!this.thinking) return;
+    clearInterval(this.thinking.timer);
+    this.thinking = null;
+  }
+
+  private startThinkingTimer(): NodeJS.Timeout {
+    const timer = setInterval(() => {
+      if (!this.thinking || this.isPaused()) {
+        return;
+      }
+      void this.syncHud();
+      if (
+        !this.thinking.longNotified &&
+        this.active === null &&
+        Date.now() - this.thinking.startedAt >= 10_000
+      ) {
+        this.thinking.longNotified = true;
+        void this.onLongThinking?.().catch(() => {});
+      }
+    }, 10_000);
+    timer.unref();
+    return timer;
+  }
+
   async setThinking(message: string | null): Promise<void> {
-    this.thinkingMessage = message;
+    if (message === null) {
+      this.clearThinkingState();
+    } else if (this.thinking) {
+      this.thinking.message = message;
+    } else {
+      this.thinking = {
+        message,
+        startedAt: Date.now(),
+        timer: this.startThinkingTimer(),
+        longNotified: false,
+      };
+    }
     await this.syncHud();
+  }
+
+  /**
+   * Mirror a live `./bot say` narration into the HUD `Thinking...` panel whenever the Brain
+   * is actively thinking (idle or resolving an escalated holding task).
+   */
+  async noteBotNarration(message: string): Promise<void> {
+    if (this.isPaused()) return;
+    if (this.active !== null && this.thinking === null) return;
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    await this.setThinking(trimmed);
   }
 
   async setMultiplayer(enabled: boolean): Promise<void> {
@@ -225,7 +292,9 @@ export class TaskSupervisor {
       pauseReasons: this.getPauseReasons(),
       multiplayer: this._multiplayer,
       activeTask: this.activeTask,
-      thinkingMessage: this.thinkingMessage,
+      thinking: this.thinking
+        ? { message: this.thinking.message, startedAt: this.thinking.startedAt }
+        : null,
     });
   }
 
@@ -261,11 +330,14 @@ export class TaskSupervisor {
       }
     }
 
+    const pauseReasons = this.getPauseReasons();
+    const activeName = this.active?.summary.name ?? null;
+    this.sessionLog?.recordPauseChange("paused", pauseReasons, activeName);
     this.inbox.push({
       kind: "paused",
       source: { kind: "system" },
-      reasons: this.getPauseReasons(),
-      task: this.active?.summary.name ?? null,
+      reasons: pauseReasons,
+      task: activeName,
     });
   }
 
@@ -310,10 +382,12 @@ export class TaskSupervisor {
       "info",
     );
 
+    const activeName = this.active?.summary.name ?? null;
+    this.sessionLog?.recordPauseChange("resumed", [], activeName);
     this.inbox.push({
       kind: "resumed",
       source: { kind: "system" },
-      task: this.active?.summary.name ?? null,
+      task: activeName,
     });
   }
 
@@ -337,11 +411,13 @@ export class TaskSupervisor {
     // Clear user pause flags if explicitly starting a fresh task while only user-paused.
     this.pauseReasons.delete("user-takeover");
     this.pauseReasons.delete("user-command");
-    this.thinkingMessage = null;
+    this.clearThinkingState();
 
     if (this.active) {
       await this.stopTaskInternal("replaced-by-new-task", false);
     }
+
+    this.sessionLog?.recordTaskStart(taskName, filePath, args);
 
     const summary: ActiveTaskSummary = {
       id: `task-${this.taskCounter++}`,
@@ -414,7 +490,7 @@ export class TaskSupervisor {
       this.pauseReasons.delete("user-takeover");
       this.pauseReasons.delete("user-command");
     }
-    this.thinkingMessage = null;
+    this.clearThinkingState();
 
     const current = this.active;
     if (!current) {
@@ -457,6 +533,8 @@ export class TaskSupervisor {
         await this.syncHud();
         break;
       case "escalate":
+        this.sessionLog?.recordTaskEscalate(state.summary.name, msg.reason, msg.details);
+        this.sessionLog?.recordBrainWake("task-escalated", `${state.summary.name}: ${msg.reason}`);
         this.inbox.push({
           kind: "task-escalated",
           source: { kind: "system" },
@@ -469,6 +547,11 @@ export class TaskSupervisor {
           "warn",
           "alert",
         );
+        await this.hud.printLocal(
+          `[${state.summary.name}] Escalated: ${msg.reason} — waking Brain...`,
+          "warn",
+        );
+        await this.setThinking(`Solving ${state.summary.name}: ${msg.reason}`);
         break;
       case "complete":
         state.completedGracefully = true;
@@ -476,6 +559,8 @@ export class TaskSupervisor {
           this.active = null;
           this._lastTaskFinishedAt = Date.now();
         }
+        this.sessionLog?.recordTaskFinish(state.summary.name, msg.summary, msg.data);
+        this.sessionLog?.recordBrainWake("task-finished", `${state.summary.name}: ${msg.summary}`);
         this.inbox.push({
           kind: "task-finished",
           source: { kind: "system" },
@@ -484,7 +569,7 @@ export class TaskSupervisor {
           ...(msg.data !== undefined ? { data: msg.data } : {}),
         });
         await this.hud.toast(`${state.summary.name}: ${msg.summary}`, "success", "success");
-        await this.syncHud();
+        await this.setThinking(`Planning next step after ${state.summary.name}...`);
         await this.onTaskCompleted?.(state.summary.name, msg.data).catch(() => {});
         break;
     }
@@ -519,6 +604,8 @@ export class TaskSupervisor {
       stderrText.split("\n")[0] ||
       `Task "${state.summary.name}" exited unexpectedly (code=${String(code)}, signal=${String(signal)})`;
 
+    this.sessionLog?.recordTaskFail(state.summary.name, errorMsg, state.summary.lastCommand);
+    this.sessionLog?.recordBrainWake("task-failed", `${state.summary.name}: ${errorMsg}`);
     this.inbox.push({
       kind: "task-failed",
       source: { kind: "system" },
@@ -529,6 +616,10 @@ export class TaskSupervisor {
     });
 
     await this.hud.toast(`Task failed (${state.summary.name}) — woke agent`, "error", "error");
-    await this.syncHud();
+    await this.hud.printLocal(
+      `[${state.summary.name}] Error: ${errorMsg.slice(0, 120)} — waking Brain to diagnose...`,
+      "error",
+    );
+    await this.setThinking(`Diagnosing ${state.summary.name} error...`);
   }
 }

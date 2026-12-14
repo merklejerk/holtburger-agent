@@ -18,6 +18,7 @@ import {
   offsetOutdoorPosition,
   openOrPickDoor,
   resolveCellFloorPosition,
+  resolveDropLandingIndex,
   runSteer,
   trimLeadingWaypoints,
 } from "../src/sdk/nav-primitives.js";
@@ -119,6 +120,28 @@ describe("nav helpers", () => {
 
     const isolated = makeCell(0x02ed0100, 30, -10, -150, []);
     expect(resolveCellFloorPosition(isolated).coords).toEqual({ x: 30, y: -10, z: -150 });
+  });
+
+  it("collapses multi-cell vertical drop shafts to the grounded floor waypoint", () => {
+    const waypoints = [
+      makeWorldPos(0x586002cd, 54.6, -70, 30), // 0: top lip
+      makeWorldPos(0x58600297, 50, -70, 24), // 1: air cell z=24
+      makeWorldPos(0x5860027a, 50, -70, 18), // 2: air cell z=18
+      makeWorldPos(0x5860013b, 50, -70, 0), // 3: grounded bottom floor
+      makeWorldPos(0x58600130, 50, -80, 0), // 4: walking away on floor
+    ];
+    expect(resolveDropLandingIndex(waypoints, new Set([0]), 0)).toBe(3);
+
+    // Consecutive dropLips also collapse cleanly even across slightly offset landings.
+    expect(resolveDropLandingIndex(waypoints, new Set([0, 1, 2]), 0)).toBe(3);
+
+    // Single-step drop stops right at the next waypoint if Z flattens out.
+    const shallow = [
+      makeWorldPos(0x58600100, 10, 0, 5),
+      makeWorldPos(0x58600101, 14, 0, 0),
+      makeWorldPos(0x58600102, 22, 0, 0),
+    ];
+    expect(resolveDropLandingIndex(shallow, new Set([0]), 0)).toBe(1);
   });
 
   it("offsets outdoor positions across landcells and 192m landblock boundaries", () => {
