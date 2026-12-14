@@ -57,9 +57,11 @@ export {
   whitelistEquippedLoadout,
 } from "./loadout.js";
 export {
+  type BlockedDoorReason,
   DEFAULT_DOOR_POLICY,
   DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
+  type EnterPortalResult,
   enterPortal,
   MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M,
   matchPortalEntity,

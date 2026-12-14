@@ -19,6 +19,7 @@ import {
   type SessionRecorder,
 } from "./session-log.js";
 import type { TaskSupervisor } from "./supervisor.js";
+import { TaskTypecheckError } from "./task-typecheck.js";
 
 /** Non-gameplay commands allowed even while the bot or h3d is paused. */
 const ALWAYS_ALLOWED_COMMAND_KINDS = new Set<string>([
@@ -297,8 +298,16 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           sendJson(res, 400, { error: "Missing required 'task' field" });
           return;
         }
-        const activeTask = await deps.supervisor.runTask(body.task, body.args ?? {});
-        sendJson(res, 200, { ok: true, mode: deps.supervisor.mode, activeTask });
+        try {
+          const activeTask = await deps.supervisor.runTask(body.task, body.args ?? {});
+          sendJson(res, 200, { ok: true, mode: deps.supervisor.mode, activeTask });
+        } catch (err) {
+          if (err instanceof TaskTypecheckError) {
+            sendJson(res, 400, { error: err.message, diagnostics: err.diagnostics });
+            return;
+          }
+          throw err;
+        }
         return;
       }
 

@@ -19,6 +19,31 @@ export function makeWorldPos(
   return { landblockId, coords: { x, y, z }, rotation: IDENTITY_ROT };
 }
 
+export function makeEntityFacts(
+  overrides: Partial<NonNullable<LiveApiSchemas["EntitySummary"]["facts"]>> = {},
+): NonNullable<LiveApiSchemas["EntitySummary"]["facts"]> {
+  return {
+    useCapability: "direct",
+    isLocked: null,
+    isOpen: null,
+    blocksMovement: false,
+    lockTool: null,
+    ownedByPlayer: false,
+    canPickUp: false,
+    worldContainerContent: false,
+    canReceiveGive: false,
+    canTrade: false,
+    canOfferTrade: false,
+    isHostile: false,
+    isCorpse: false,
+    corpseOpen: false,
+    itemCapacity: null,
+    packCapacity: null,
+    summonOwner: null,
+    ...overrides,
+  };
+}
+
 export function makeEntity(
   overrides: Partial<LiveApiSchemas["EntitySummary"]> & { guid: number },
 ): LiveApiSchemas["EntitySummary"] {

@@ -1,5 +1,12 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { landblockBlock, toUint32, worldDistance } from "./spatial.js";
+import {
+  isIndoorLandblock,
+  landblockBlock,
+  outdoorGlobalXY,
+  parseUint32Id,
+  toUint32,
+  worldDistance,
+} from "./spatial.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
 import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
 
@@ -18,6 +25,29 @@ export type DoorPolicy = "open-and-pick" | "open-only" | "avoid";
 
 /** Default door policy: open unlocked doors and escalate locked doors instead of burning lockpicks blindly. */
 export const DEFAULT_DOOR_POLICY: DoorPolicy = "open-only";
+
+/** Distinguishes lever/NPC-controlled doors (`useCapability === "unsupported"`) from key/pickable locked doors. */
+export type BlockedDoorReason = "locked-door" | "lever-locked-door";
+
+/** Maximum lateral offset (meters) for a door to count as blocking an active path segment. */
+export const DOOR_PATH_CORRIDOR_RADIUS_M = 1.6;
+
+/** Maximum altitude delta (meters) between a door and the active path segment. */
+const DOOR_PATH_MAX_ALTITUDE_DIFF_M = 2.5;
+
+/** Spatial filter scoping which closed doors `openNearbyClosedDoors` is allowed to interact with. */
+export type DoorProximityFilter =
+  | {
+      kind: "near-point";
+      pos: LiveApiSchemas["WorldPosition"];
+      maxDistance: number;
+    }
+  | {
+      kind: "along-path";
+      from: LiveApiSchemas["WorldPosition"];
+      waypoints: readonly LiveApiSchemas["WorldPosition"][];
+      corridorRadiusM?: number;
+    };
 
 /** Minimum server-reported lockpick success chance (%) required before attempting to pick a locked door. */
 const MIN_LOCKPICK_SUCCESS_PERCENT = 10;
@@ -183,13 +213,22 @@ export function normalizePlaceName(name: string): string {
 }
 
 /**
- * Pick the best-matching portal entity for a destination query (e.g. `"arwic"`, `"town network"`).
- * Ranks exact normalized match > prefix match > substring match, breaking ties by closest distance.
+ * Pick the best-matching portal entity for a destination query (e.g. `"arwic"`, `"town network"`,
+ * or a 32-bit hex/numeric GUID such as `"0x78A02091"`).
+ * Ranks exact GUID match > exact normalized name > prefix > substring, breaking ties by distance.
  */
 export function matchPortalEntity(
   portals: readonly LiveApiSchemas["EntitySummary"][],
   query: string,
 ): LiveApiSchemas["EntitySummary"] | null {
+  const parsedGuid = parseUint32Id(query.trim());
+  if (parsedGuid !== null) {
+    const byGuid = portals.find(
+      (entity) => entity.category === "portal" && toUint32(entity.guid) === parsedGuid,
+    );
+    if (byGuid) return byGuid;
+  }
+
   const needle = normalizePlaceName(query);
   if (!needle) return null;
 
@@ -527,7 +566,9 @@ function isLockedDoorOutcome(res: LiveApiSchemas["CommandResponse"] | null): boo
   return (
     res?.outcome?.kind === "busy" &&
     res.outcome.succeeded === false &&
-    (res.outcome.locked === true || /locked/i.test(res.outcome.error ?? ""))
+    (res.outcome.locked === true ||
+      /locked/i.test(res.outcome.error ?? "") ||
+      /locked/i.test(res.outcome.weenieError ?? ""))
   );
 }
 
@@ -629,27 +670,128 @@ export async function openOrPickDoor(
   return false;
 }
 
-/** Attempt to open any closed doors within `maxDistance` under `doorPolicy`. */
+/** Classify whether an unopenable door is lever/NPC-controlled vs regular key/pick-locked. */
+export function classifyBlockedDoorFacts(
+  facts: LiveApiSchemas["EntitySummary"]["facts"],
+): BlockedDoorReason {
+  return facts?.useCapability === "unsupported" ? "lever-locked-door" : "locked-door";
+}
+
+/** Failure-path lookup classifying an unopenable door by its live entity facts. */
+export async function classifyBlockedDoor(
+  ctx: TaskContext,
+  doorGuid: number,
+): Promise<BlockedDoorReason> {
+  const detail = await ctx.client
+    .getEntityDetail(doorGuid, undefined, ctx.signal)
+    .catch(() => null);
+  return classifyBlockedDoorFacts(detail?.facts);
+}
+
+function projectToShared2D(
+  a: LiveApiSchemas["WorldPosition"],
+  b: LiveApiSchemas["WorldPosition"],
+): { ax: number; ay: number; bx: number; by: number } | null {
+  const aIndoor = isIndoorLandblock(a.landblockId);
+  const bIndoor = isIndoorLandblock(b.landblockId);
+  if (aIndoor !== bIndoor) return null;
+  if (aIndoor) {
+    if (landblockBlock(a.landblockId) !== landblockBlock(b.landblockId)) return null;
+    return { ax: a.coords.x, ay: a.coords.y, bx: b.coords.x, by: b.coords.y };
+  }
+  const ga = outdoorGlobalXY(a);
+  const gb = outdoorGlobalXY(b);
+  return { ax: ga.x, ay: ga.y, bx: gb.x, by: gb.y };
+}
+
+/**
+ * Returns true when `doorPos` lies close to the upcoming path starting at `from`.
+ * Rejects doors behind the player on the first segment and side doors outside `corridorRadiusM`
+ * so stuck recovery never pokes or lockpicks irrelevant doors in multi-door hallways.
+ */
+export function isDoorAlongPath(
+  doorPos: LiveApiSchemas["WorldPosition"],
+  from: LiveApiSchemas["WorldPosition"],
+  waypoints: readonly LiveApiSchemas["WorldPosition"][],
+  corridorRadiusM = DOOR_PATH_CORRIDOR_RADIUS_M,
+): boolean {
+  const trimmed = waypoints.length > 0 ? trimLeadingWaypoints(waypoints, from).waypoints : [];
+  if (trimmed.length === 0) {
+    const d = worldDistance(doorPos, from);
+    return d !== null && d <= corridorRadiusM;
+  }
+
+  const polyline = [from, ...trimmed];
+  const radiusSq = corridorRadiusM * corridorRadiusM;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const aPos = polyline[i] as LiveApiSchemas["WorldPosition"];
+    const bPos = polyline[i + 1] as LiveApiSchemas["WorldPosition"];
+    const ab = projectToShared2D(aPos, bPos);
+    const ap = projectToShared2D(aPos, doorPos);
+    if (!ab || !ap) continue;
+
+    const abx = ab.bx - ab.ax;
+    const aby = ab.by - ab.ay;
+    const lenSq = abx * abx + aby * aby;
+    if (lenSq <= 1e-6) {
+      const dz = Math.abs(doorPos.coords.z - bPos.coords.z);
+      const dx = ap.bx - ab.bx;
+      const dy = ap.by - ab.by;
+      if (dz <= DOOR_PATH_MAX_ALTITUDE_DIFF_M && dx * dx + dy * dy <= radiusSq) return true;
+      continue;
+    }
+
+    const len = Math.sqrt(lenSq);
+    const projDist = ((ap.bx - ab.ax) * abx + (ap.by - ab.ay) * aby) / len;
+    // On the immediate segment from `from`, reject doors behind the character so turning near
+    // a side/rear doorway never triggers lockpicking behind us.
+    if (i === 0 && (projDist < -0.35 || projDist > len + 0.8)) continue;
+
+    const t = Math.max(0, Math.min(1, projDist / len));
+    const cx = ab.ax + abx * t;
+    const cy = ab.ay + aby * t;
+    const cz = aPos.coords.z + (bPos.coords.z - aPos.coords.z) * t;
+    if (Math.abs(doorPos.coords.z - cz) > DOOR_PATH_MAX_ALTITUDE_DIFF_M) continue;
+    const dx = ap.bx - cx;
+    const dy = ap.by - cy;
+    if (dx * dx + dy * dy <= radiusSq) return true;
+  }
+  return false;
+}
+
+/** Attempt to open closed doors within `maxDistance` (optionally scoped by `filter`) under `doorPolicy`. */
 export async function openNearbyClosedDoors(
   ctx: TaskContext,
   maxDistance = 4.5,
   doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
-  nearPosition?: { pos: LiveApiSchemas["WorldPosition"]; maxDistance: number },
-): Promise<{ status: "opened" | "locked" | "none"; lockedDoorGuid?: number }> {
+  filter?: DoorProximityFilter,
+): Promise<
+  | { status: "opened" }
+  | { status: "locked"; lockedDoorGuid: number; reason: BlockedDoorReason }
+  | { status: "none" }
+> {
   const doors = await ctx.client
     .getEntities({ category: "door", maxDistance, includeFacts: true, worldOnly: true }, ctx.signal)
     .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
 
   let openedAny = false;
-  let lockedDoorGuid: number | undefined;
+  let blockedDoor: { guid: number; reason: BlockedDoorReason } | undefined;
   for (const door of doors) {
     if (door.facts?.isOpen !== false) continue;
-    if (nearPosition) {
-      const d = door.position ? worldDistance(door.position, nearPosition.pos) : null;
-      if (d === null || d > nearPosition.maxDistance) continue;
+    if (filter) {
+      if (!door.position) continue;
+      if (filter.kind === "near-point") {
+        const d = worldDistance(door.position, filter.pos);
+        if (d === null || d > filter.maxDistance) continue;
+      } else if (
+        !isDoorAlongPath(door.position, filter.from, filter.waypoints, filter.corridorRadiusM)
+      ) {
+        continue;
+      }
     }
-    if (doorPolicy === "avoid" || door.facts.useCapability === "unsupported") {
-      lockedDoorGuid ??= door.guid;
+    const reason = classifyBlockedDoorFacts(door.facts);
+    if (doorPolicy === "avoid" || reason === "lever-locked-door") {
+      blockedDoor ??= { guid: door.guid, reason };
       continue;
     }
     const opened =
@@ -659,10 +801,12 @@ export async function openNearbyClosedDoors(
           : false
         : await openOrPickDoor(ctx, door.guid, doorPolicy);
     if (opened) openedAny = true;
-    else lockedDoorGuid ??= door.guid;
+    else blockedDoor ??= { guid: door.guid, reason };
   }
   if (openedAny) return { status: "opened" };
-  if (lockedDoorGuid !== undefined) return { status: "locked", lockedDoorGuid };
+  if (blockedDoor !== undefined) {
+    return { status: "locked", lockedDoorGuid: blockedDoor.guid, reason: blockedDoor.reason };
+  }
   return { status: "none" };
 }
 

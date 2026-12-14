@@ -11,18 +11,27 @@ import {
   TARGET_PORTAL_TELEPORT_RADIUS_M,
 } from "../src/sdk/nav.js";
 import {
+  DOOR_PATH_CORRIDOR_RADIUS_M,
   findIndoorCellCorridor,
+  isDoorAlongPath,
   matchPortalEntity,
   matchWatchedEntity,
   normalizePlaceName,
   offsetOutdoorPosition,
+  openNearbyClosedDoors,
   openOrPickDoor,
   resolveCellFloorPosition,
   resolveDropLandingIndex,
   runSteer,
   trimLeadingWaypoints,
 } from "../src/sdk/nav-primitives.js";
-import { makeEntity, makeTaskContext, makeWorldPos } from "./helpers.js";
+import {
+  makeEntity,
+  makeEntityFacts,
+  makeSelfView,
+  makeTaskContext,
+  makeWorldPos,
+} from "./helpers.js";
 
 function makeCell(
   cellId: number,
@@ -188,6 +197,7 @@ describe("nav helpers", () => {
 
     expect(matchPortalEntity(portals, "arwic")?.guid).toBe(2);
     expect(matchPortalEntity(portals, "town network")?.guid).toBe(3);
+    expect(matchPortalEntity(portals, "0x00000002")?.guid).toBe(2);
     expect(matchPortalEntity(portals, "unknown")).toBeNull();
   });
 
@@ -1095,5 +1105,154 @@ describe("nav helpers", () => {
       entered: true,
       reason: "teleported",
     });
+  });
+
+  it("filters nearby closed doors to the active path corridor and classifies lever vs regular locked doors", async () => {
+    const from = makeWorldPos(0x01ae0387, 50, -60, 6);
+    const ahead = makeWorldPos(0x01ae0389, 50, -52, 6);
+    const doorAheadPos = makeWorldPos(0x01ae0389, 50, -56, 6);
+    const sideDoorPos = makeWorldPos(0x01ae0387, 50 - DOOR_PATH_CORRIDOR_RADIUS_M - 1.2, -58, 6);
+    const rearDoorPos = makeWorldPos(0x01ae0388, 50, -63, 6);
+
+    expect(isDoorAlongPath(doorAheadPos, from, [ahead])).toBe(true);
+    expect(isDoorAlongPath(sideDoorPos, from, [ahead])).toBe(false);
+    expect(isDoorAlongPath(rearDoorPos, from, [ahead])).toBe(false);
+
+    const usedGuids: number[] = [];
+    const sideDoor = makeEntity({
+      guid: 0x701ae079,
+      name: "Side Cell Door",
+      category: "door",
+      position: sideDoorPos,
+      facts: makeEntityFacts({ isOpen: false, isLocked: true, useCapability: "direct" }),
+    });
+    const aheadRegularDoor = makeEntity({
+      guid: 0x701ae078,
+      name: "Corridor Door",
+      category: "door",
+      position: doorAheadPos,
+      facts: makeEntityFacts({ isOpen: false, isLocked: true, useCapability: "direct" }),
+    });
+    const aheadLeverDoor = makeEntity({
+      guid: 0x7015e041,
+      name: "Lever Door",
+      category: "door",
+      position: doorAheadPos,
+      facts: makeEntityFacts({ isOpen: false, isLocked: null, useCapability: "unsupported" }),
+    });
+
+    const ctxRegular = makeTaskContext({
+      client: {
+        getEntities: vi.fn(async () => [sideDoor, aheadRegularDoor]),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "use-entity") usedGuids.push(cmd.guid);
+          return { accepted: true, settled: true, timedOut: false };
+        }),
+      },
+    });
+    const regularRes = await openNearbyClosedDoors(ctxRegular, 4.5, "open-only", {
+      kind: "along-path",
+      from,
+      waypoints: [ahead],
+    });
+    expect(regularRes).toEqual({
+      status: "locked",
+      lockedDoorGuid: aheadRegularDoor.guid,
+      reason: "locked-door",
+    });
+    expect(usedGuids).toEqual([]);
+
+    const ctxLever = makeTaskContext({
+      client: {
+        getEntities: vi.fn(async () => [sideDoor, aheadLeverDoor]),
+        command: vi.fn(async () => ({ accepted: true, settled: true, timedOut: false })),
+      },
+    });
+    const leverRes = await openNearbyClosedDoors(ctxLever, 4.5, "open-and-pick", {
+      kind: "along-path",
+      from,
+      waypoints: [ahead],
+    });
+    expect(leverRes).toEqual({
+      status: "locked",
+      lockedDoorGuid: aheadLeverDoor.guid,
+      reason: "lever-locked-door",
+    });
+  });
+
+  it("enterPortal fails fast on structured portal refusal and settles immediately on same-block teleported outcome", async () => {
+    const portalGuid = 0x78a02091;
+    const portalPos = makeWorldPos(0x8a0201b6, 40, -80, 0.25);
+    const selfPos = makeWorldPos(0x8a0201b6, 40.5, -80, 0.25);
+
+    const portalEntity = makeEntity({
+      guid: portalGuid,
+      name: "Mite Maze",
+      category: "portal",
+      distanceToSelf: 0.5,
+      position: portalPos,
+    });
+
+    const makePortalCtx = (useOutcome: LiveApiSchemas["BusyOperationOutcome"]) => {
+      const getInfo = vi.fn(async () => ({ lifecycle: "in-world" as const }));
+      const ctx = makeTaskContext({
+        client: {
+          getInfo,
+          getSelf: vi.fn(async () => makeSelfView({ position: selfPos, busy: null })),
+          getSpells: vi.fn(async () => []),
+          getInventory: vi.fn(async () => ({
+            containers: [],
+            openWorldContainer: null,
+            projectileSupply: { kind: "not-applicable" },
+          })),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelfSheet: vi.fn(async () => null),
+          getWorldCells: vi.fn(async () => null),
+          getEntities: vi.fn(async () => [portalEntity]),
+          getEntityDetail: vi.fn(async () => portalEntity),
+          command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+            if (cmd.kind === "use-entity") {
+              return {
+                accepted: true,
+                settled: true,
+                timedOut: false,
+                outcome: { kind: "busy" as const, ...useOutcome },
+              };
+            }
+            return { accepted: true, settled: true, timedOut: false };
+          }),
+        },
+      });
+      return { ctx, getInfo };
+    };
+
+    const rejected = makePortalCtx({
+      operation: "use",
+      succeeded: false,
+      timedOut: false,
+      teleported: false,
+      weenieError: "YouMustCompleteQuestToUsePortal",
+      error: "You must complete quest to use portal.",
+      messages: ["You must complete quest to use portal."],
+    });
+    const rejRes = await enterPortal(rejected.ctx, portalGuid);
+    expect(rejRes).toEqual({
+      entered: false,
+      reason: "portal-rejected",
+      detail: "You must complete quest to use portal.",
+      weenieError: "YouMustCompleteQuestToUsePortal",
+    });
+    // Must not spin in waitForPortalTransition after a structured portal refusal.
+    expect(rejected.getInfo).not.toHaveBeenCalled();
+
+    const sameBlockOk = makePortalCtx({
+      operation: "use",
+      succeeded: true,
+      timedOut: false,
+      teleported: true,
+    });
+    const okRes = await enterPortal(sameBlockOk.ctx, portalGuid);
+    expect(okRes).toEqual({ entered: true, reason: "used-portal" });
+    expect(sameBlockOk.getInfo).toHaveBeenCalledTimes(1);
   });
 });

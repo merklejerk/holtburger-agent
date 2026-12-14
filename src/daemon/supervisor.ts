@@ -12,6 +12,7 @@ import { TASK_ROOTS } from "../sdk/task-runtime.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
 import type { SessionRecorder } from "./session-log.js";
+import { createTaskTypechecker, type TaskValidator } from "./task-typecheck.js";
 
 /** Minimal handle abstracting a task worker child process so supervisor logic is unit-testable. */
 export interface TaskWorkerHandle {
@@ -36,6 +37,8 @@ interface SupervisorDeps {
   hud: HudController;
   stopInGame: () => Promise<void>;
   spawner?: WorkerSpawner;
+  /** Optional pre-launch validator (defaults to cached TypeScript check against `tsconfig.json`). */
+  validateTaskFile?: TaskValidator;
   onTaskCompleted?: (taskName: string, data?: Record<string, unknown>) => Promise<void>;
   /** Fired once per thinking stretch when the Brain stays awake without launching a task for >= 10s. */
   onLongThinking?: () => Promise<void>;
@@ -134,6 +137,7 @@ export class TaskSupervisor {
   private readonly hud: HudController;
   private readonly stopInGame: () => Promise<void>;
   private readonly spawner: WorkerSpawner;
+  private readonly validateTaskFile: TaskValidator;
   private readonly onTaskCompleted?: (
     taskName: string,
     data?: Record<string, unknown>,
@@ -162,6 +166,7 @@ export class TaskSupervisor {
     this.hud = deps.hud;
     this.stopInGame = deps.stopInGame;
     this.spawner = deps.spawner ?? createNodeTsxSpawner(deps.rootDir);
+    this.validateTaskFile = deps.validateTaskFile ?? createTaskTypechecker(deps.rootDir);
     if (deps.onTaskCompleted) {
       this.onTaskCompleted = deps.onTaskCompleted;
     }
@@ -407,6 +412,7 @@ export class TaskSupervisor {
     }
 
     const { taskName, filePath } = resolveTaskFilePath(this.rootDir, task);
+    this.validateTaskFile(filePath);
 
     // Clear user pause flags if explicitly starting a fresh task while only user-paused.
     this.pauseReasons.delete("user-takeover");

@@ -438,6 +438,7 @@ describe("dynamic combat positioning", () => {
         getSelection: vi.fn(async () => ({ guid: null })),
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(options.getEntities),
+        getEntityDetail: vi.fn(async () => null),
         getSelfSheet: vi.fn(async () => ({ skills: [] })),
         getWorldCells: vi.fn(async () => null),
         getInventory: vi.fn(async () => ({
@@ -526,6 +527,22 @@ describe("dynamic combat positioning", () => {
     });
     expect(res.kills).toBe(1);
     expect(castTargets).toEqual([911]);
+  });
+
+  it("credits an explicit targetGuid kill when the target dies before the first cast (e.g. summon kill)", async () => {
+    const { ctx } = makeMagicCombatContext({
+      getEntities: async () => [],
+      raycastResults: [],
+    });
+
+    const res = await engageCombat(ctx, {
+      targetGuid: 999,
+      singleOnly: true,
+      tactic: "stand",
+      maxRange: 30,
+    });
+    expect(res.kills).toBe(1);
+    expect(res.reason).toBe("single-done");
   });
 
   it("gates Elemental Vulnerability on remaining target HP after the opening nuke", () => {

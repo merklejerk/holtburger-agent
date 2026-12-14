@@ -78,7 +78,11 @@ async function healAndReopenCorpseIfNeeded(
     return;
   }
   await ctx.client
-    .command({ kind: "close-container", guid: corpseGuid }, { until: "accepted" }, ctx.signal)
+    .command(
+      { kind: "close-container", guid: corpseGuid },
+      { until: "settled", timeoutMs: 3_000 },
+      ctx.signal,
+    )
     .catch(() => {});
   await runSurvivalReflex(ctx, curSelf, resources, DEFAULT_SURVIVAL_CONFIG);
   const postSelf = await ctx.client.getSelf(ctx.signal);
@@ -189,7 +193,7 @@ export default defineTask({
         await ctx.client
           .command(
             { kind: "close-container", guid: corpse.guid },
-            { until: "accepted" },
+            { until: "settled", timeoutMs: 3_000 },
             ctx.signal,
           )
           .catch(() => {});

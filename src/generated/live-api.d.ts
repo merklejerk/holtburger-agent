@@ -1798,6 +1798,7 @@ export interface components {
             operation: components["schemas"]["BusyOperationKind"];
             succeeded: boolean;
             timedOut: boolean;
+            weenieError?: string | null;
         } | {
             confirmation?: components["schemas"]["ConfirmationView"] | null;
             /** @constant */
@@ -1807,6 +1808,11 @@ export interface components {
             kind: "error-notice";
             message: string;
             source: string;
+            weenieError?: string | null;
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "world-container-closed";
         } | {
             /** @constant */
             kind: "vitals-updated";
@@ -2536,6 +2542,8 @@ export interface components {
             error?: string | null;
             /** @description Present and `true` when `use-entity` failed because the target door or container is locked. */
             locked?: boolean | null;
+            /** @description Server system/portal messages observed while this busy operation was in flight. */
+            messages?: string[];
             /**
              * @description Present when `use-entity` targeted a closed world container (chest or corpse): `true` if the
              *      container opened (`InventoryView.openWorldContainer == guid`), `false` if the server refused
@@ -2546,6 +2554,11 @@ export interface components {
             succeeded: boolean;
             teleported?: boolean | null;
             timedOut: boolean;
+            /**
+             * @description Protocol refusal variant name when the server rejected the operation with a `WeenieError`
+             *      (for example `"YouMustCompleteQuestToUsePortal"` or `"YoureTooBusy"`).
+             */
+            weenieError?: string | null;
         };
         /** @description One portal connecting an indoor EnvCell to an adjacent cell or the outdoor surface. */
         CellPortalView: {
@@ -2867,6 +2880,12 @@ export interface components {
          * @enum {string}
          */
         ClientWorldActivationCause: "initial-entry" | "teleport";
+        /** @description Settlement outcome of `close-container`. */
+        CloseContainerOutcome: {
+            guid: components["schemas"]["Guid"];
+            /** @description `"closed"`, `"already-closed"`, or `"aborted"`. */
+            settledBy: string;
+        };
         /** @description Typed combat feedback payload emitted by `ApiEvent::CombatFeedback`. */
         CombatFeedbackDetail: {
             error: string;
@@ -2958,6 +2977,9 @@ export interface components {
             /** @constant */
             kind: "auto-merge";
         } & components["schemas"]["AutoMergeOutcome"]) | ({
+            /** @constant */
+            kind: "close-container";
+        } & components["schemas"]["CloseContainerOutcome"]) | ({
             /** @constant */
             kind: "navigation";
         } & components["schemas"]["LocalNavigationFinished"]) | ({
@@ -5450,16 +5472,17 @@ export interface components {
          *
          *      Commands with async runtime/server settlement under `until = "settled"` are `select-character`,
          *      `logout`, `recall`, `set-combat-mode`, `inventory`, `apply-equipment-set`, `auto-merge-container`,
-         *      `use-entity`, `use-item`, `request-appraisal`, `steer` (`move-to`/`follow-path`/`approach`/
-         *      `face-heading`/`face-entity`), `jump-to`, `cast-spell`, and `vendor-trade`; other commands
-         *      return `settled: false` immediately upon admission (`outcome: null`).
+         *      `close-container`, `use-entity`, `use-item`, `request-appraisal`, `steer` (`move-to`/
+         *      `follow-path`/`approach`/`face-heading`/`face-entity`), `jump-to`, `cast-spell`, and
+         *      `vendor-trade`; other commands return `settled: false` immediately upon admission
+         *      (`outcome: null`).
          */
         WaitPolicy: {
             /**
              * Format: uint32
              * @description Optional timeout in milliseconds when `until = "settled"` (capped at `30_000`). When
-             *      omitted, defaults to `25_000` for `recall` (whose channel + portal transition takes
-             *      ~16-19s) and `10_000` for all other commands.
+             *      omitted, defaults to `25_000` for `recall` and teleport `cast-spell`s (whose channel /
+             *      portal transition can take ~16-19s) and `10_000` for all other commands.
              */
             timeoutMs?: number | null;
             /** @default accepted */

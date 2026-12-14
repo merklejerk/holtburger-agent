@@ -3,11 +3,20 @@
   "vcs": {
     "enabled": true,
     "clientKind": "git",
-    "useIgnoreFile": true
+    "useIgnoreFile": false
   },
   "files": {
     "ignoreUnknown": false,
-    "includes": ["**", "!src/generated", "!schema", "!assets"]
+    "includes": [
+      "**",
+      "!node_modules",
+      "!.bot",
+      "!dist",
+      "!coverage",
+      "!src/generated",
+      "!schema",
+      "!assets"
+    ]
   },
   "formatter": {
     "enabled": true,

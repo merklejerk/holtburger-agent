@@ -1074,6 +1074,16 @@ async function selectCombatTarget(
         state.losMissStreaks.delete(primary.guid);
         return primary;
       }
+      // If the target died or despawned during the LoS approach (e.g. killed by a summon),
+      // keep it tracked so `checkTargetKilled` credits the kill on the next tick.
+      const detail = await ctx.client
+        .getEntityDetail(primary.guid, undefined, ctx.signal)
+        .catch(() => null);
+      if (!detail || detail.isDead) {
+        state.engagedGuids.add(primary.guid);
+        state.currentTargetGuid = primary.guid;
+        return null;
+      }
       state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
       state.currentTargetGuid = null;
       return null;
@@ -1538,7 +1548,7 @@ export async function engageCombat(
     ),
     obstructedCooldowns: new Map(),
     losMissStreaks: new Map(),
-    engagedGuids: new Set(),
+    engagedGuids: new Set(cfg.explicitGuid !== null ? [cfg.explicitGuid] : []),
     probedGuids: new Set(),
     vulnedGuids: new Set(),
     ineffectiveKindsByTarget: new Map(),
@@ -1603,7 +1613,8 @@ export async function engageCombat(
         state,
       );
       if (!target) {
-        exitReason = "cleared";
+        const postQuota = await checkTargetKilled(ctx, [], cfg, state);
+        exitReason = postQuota ?? "cleared";
         break;
       }
 

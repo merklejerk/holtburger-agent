@@ -75,7 +75,9 @@ export const DEFAULT_TRAVERSAL_POLICY: TraversalPolicy = {
 
 /** Machine-readable escalation category so the Brain can react in one turn without guessing. */
 export type EscalationCode =
+  | "locked-door"
   | "lever-locked-door"
+  | "portal-rejected"
   | "path-unreachable"
   | "pinned-by-hostiles"
   | "target-not-found"
@@ -260,15 +262,20 @@ export async function escalateWithPayload(
   }
 }
 
-function escalationCodeForNav(nav: NavigateResult): EscalationCode {
-  switch (nav.reason) {
+function escalationCodeForReason(reason: string): EscalationCode {
+  switch (reason) {
     case "locked-door":
+      return "locked-door";
+    case "lever-locked-door":
       return "lever-locked-door";
+    case "portal-rejected":
+      return "portal-rejected";
     case "no-path":
       return "path-unreachable";
     case "blocked-by-hostiles":
       return "pinned-by-hostiles";
     case "teleported":
+    case "unexpected-teleport":
       return "unexpected-teleport";
     case "missing-target":
       return "target-not-found";
@@ -277,10 +284,19 @@ function escalationCodeForNav(nav: NavigateResult): EscalationCode {
   }
 }
 
+function escalationCodeForNav(nav: NavigateResult): EscalationCode {
+  return escalationCodeForReason(nav.reason);
+}
+
+interface WatchFailure {
+  code: EscalationCode;
+  engineReason?: string;
+}
+
 type WatchResolution = Omit<TraverseResult, "steps" | "kills" | "incidents"> & {
   addedKills: number;
   addedSteps: number;
-  failureCode?: EscalationCode;
+  failure?: WatchFailure;
 };
 
 async function resolveSpottedWatch(
@@ -298,7 +314,7 @@ async function resolveSpottedWatch(
       finalDistance?: number | null;
       addedKills?: number;
       addedSteps?: number;
-      failureCode?: EscalationCode;
+      failure?: WatchFailure;
     },
   ): WatchResolution => ({
     reached,
@@ -307,7 +323,7 @@ async function resolveSpottedWatch(
     spottedEntity: entity,
     addedKills: opts?.addedKills ?? 0,
     addedSteps: opts?.addedSteps ?? 0,
-    ...(opts?.failureCode ? { failureCode: opts.failureCode } : {}),
+    ...(opts?.failure ? { failure: opts.failure } : {}),
   });
 
   if (watch.kind === "seek-portal") {
@@ -321,7 +337,14 @@ async function resolveSpottedWatch(
     return outcome(entered.entered, entered.entered ? "entered-portal" : "escalated", {
       finalDistance: entered.entered ? 0 : (entity.distanceToSelf ?? null),
       addedSteps: 1,
-      ...(!entered.entered ? { failureCode: "stuck" as const } : {}),
+      ...(!entered.entered
+        ? {
+            failure: {
+              code: escalationCodeForReason(entered.reason),
+              ...(entered.detail ? { engineReason: entered.detail } : {}),
+            },
+          }
+        : {}),
     });
   }
 
@@ -339,7 +362,7 @@ async function resolveSpottedWatch(
     return outcome(div.reached, div.reached ? "spotted-target" : "escalated", {
       finalDistance: div.finalDistance,
       addedSteps: div.steps,
-      ...(!div.reached ? { failureCode: escalationCodeForNav(div) } : {}),
+      ...(!div.reached ? { failure: { code: escalationCodeForNav(div) } } : {}),
     });
   }
 
@@ -355,7 +378,7 @@ async function resolveSpottedWatch(
       return outcome(false, "escalated", {
         finalDistance: div.finalDistance,
         addedSteps: div.steps,
-        failureCode: escalationCodeForNav(div),
+        failure: { code: escalationCodeForNav(div) },
       });
     }
     const self = await ctx.client.getSelf(ctx.signal);
@@ -393,7 +416,7 @@ async function resolveSpottedWatch(
   return outcome(combat.kills > 0, combat.kills > 0 ? "killed-target" : "escalated", {
     addedKills: combat.kills,
     addedSteps,
-    ...(combat.kills === 0 ? { failureCode: "target-not-found" as const } : {}),
+    ...(combat.kills === 0 ? { failure: { code: "target-not-found" } } : {}),
   });
 }
 
@@ -407,7 +430,7 @@ async function buildAndEmitEscalation(
   totalSteps: number,
   allIncidents: NavIncident[],
   remainingDests: readonly LiveApiSchemas["WorldPosition"][],
-  watchFailureCode?: EscalationCode,
+  watchFailure?: WatchFailure,
 ): Promise<EscalationPayload> {
   const self = await ctx.client.getSelf(ctx.signal).catch(() => null);
   const cellId = self?.position ? toUint32(self.position.landblockId) : 0;
@@ -422,10 +445,11 @@ async function buildAndEmitEscalation(
       ? `${isIndoorLandblock(failingDest.landblockId) ? "indoor cell" : "waypoint"} ${formatHexId(failingDest.landblockId)} (en route to ${options.goalLabel})`
       : options.goalLabel;
 
+  const engineReason = watchFailure?.engineReason ?? nav.engineFailureReason;
   const payload: EscalationPayload = {
-    code: watchFailureCode ?? escalationCodeForNav(nav),
+    code: watchFailure?.code ?? escalationCodeForNav(nav),
     state: shouldHold ? "holding" : "exited",
-    ...(nav.engineFailureReason ? { engineReason: nav.engineFailureReason } : {}),
+    ...(engineReason ? { engineReason } : {}),
     position: { cellId, outdoorCoords },
     remainingGoal: effectiveGoalLabel,
     ...(nav.blockingDoorGuid !== undefined ? { blockingDoorGuid: nav.blockingDoorGuid } : {}),
@@ -434,7 +458,7 @@ async function buildAndEmitEscalation(
     ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
   };
 
-  const engineSuffix = nav.engineFailureReason ? `:${nav.engineFailureReason}` : "";
+  const engineSuffix = engineReason ? `:${engineReason}` : "";
   const doorSuffix =
     nav.blockingDoorGuid !== undefined ? ` [door: ${formatHexId(nav.blockingDoorGuid)}]` : "";
   const hostilesSuffix = nav.blockingGuids?.length
@@ -566,7 +590,7 @@ export async function traverse(
       allIncidents.push(...nav.incidents);
     }
 
-    let watchFailureCode: EscalationCode | undefined;
+    let watchFailure: WatchFailure | undefined;
     if (nav.reason === "spotted-target" && nav.spottedEntity && clearRoomWatch && !policy.watch) {
       // Under `clear` posture, spotting a hostile mid-route engages it inline and then resumes advancing!
       const combatStart = Date.now();
@@ -611,7 +635,7 @@ export async function traverse(
           timing: snapshotTiming(),
         };
       }
-      watchFailureCode = resolved.failureCode;
+      watchFailure = resolved.failure;
     } else if (nav.reached) {
       if (remainingDests.length > 0 && nav.reason !== "teleported") {
         continue;
@@ -704,7 +728,7 @@ export async function traverse(
       totalSteps,
       allIncidents,
       remainingDests,
-      watchFailureCode,
+      watchFailure,
     );
 
     return {

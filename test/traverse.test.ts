@@ -218,4 +218,74 @@ describe("traverse policy coordinator", () => {
     expect(onCombatCleared).toHaveBeenCalledTimes(1);
     expect(onCombatCleared).toHaveBeenCalledWith(2);
   });
+
+  it("distinguishes regular locked-door from lever-locked-door escalations", async () => {
+    const dest = makeWorldPos(0x01ae0385, 40, -96, 6);
+
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: false,
+      reason: "locked-door",
+      steps: 1,
+      completedDestinations: 0,
+      finalDistance: 5,
+      blockingDoorGuid: 0x701ae079,
+    });
+    const ctxRegular = makeTaskContext();
+    const resRegular = await traverse(ctxRegular, [dest], {
+      goalLabel: "indoor cell 0x01AE0385",
+      policy: { holdOnEscalate: false },
+    });
+    expect(resRegular.escalation?.code).toBe("locked-door");
+
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: false,
+      reason: "lever-locked-door",
+      steps: 1,
+      completedDestinations: 0,
+      finalDistance: 5,
+      blockingDoorGuid: 0x7015e041,
+    });
+    const ctxLever = makeTaskContext();
+    const resLever = await traverse(ctxLever, [dest], {
+      goalLabel: "indoor cell 0x01AE0385",
+      policy: { holdOnEscalate: false },
+    });
+    expect(resLever.escalation?.code).toBe("lever-locked-door");
+  });
+
+  it("escalates portal-rejected with server refusal detail when seek-portal hits a gated portal", async () => {
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "spotted-target",
+      steps: 1,
+      completedDestinations: 0,
+      finalDistance: 1.0,
+      spottedEntity: makeEntity({
+        guid: 0x78a02091,
+        name: "Mite Maze",
+        category: "portal",
+        distanceToSelf: 1.0,
+        position: makeWorldPos(0x8a0201b6, 40, -80, 0.25),
+      }),
+    });
+    mockEnterPortal.mockResolvedValueOnce({
+      entered: false,
+      reason: "portal-rejected",
+      detail: "You must complete quest to use portal.",
+      weenieError: "YouMustCompleteQuestToUsePortal",
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x8a020184, 0, -70, 0.3)], {
+      goalLabel: "indoor cell 0x8A020184",
+      policy: {
+        holdOnEscalate: false,
+        watch: { kind: "seek-portal", query: "Mite Maze", enter: true },
+      },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.escalation?.code).toBe("portal-rejected");
+    expect(res.escalation?.engineReason).toBe("You must complete quest to use portal.");
+  });
 });

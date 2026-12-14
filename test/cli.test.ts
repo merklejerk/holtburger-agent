@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import {
+  isDaemonStale,
   isSafeWorldUseTarget,
   MAX_SAFE_CROSS_CELL_USE_DISTANCE_M,
   MAX_SAFE_RAW_WORLD_USE_DISTANCE_M,
@@ -90,5 +94,28 @@ describe("CLI isSafeWorldUseTarget", () => {
         MAX_SAFE_RAW_WORLD_USE_DISTANCE_M + 0.5,
       ),
     ).toBe(false);
+  });
+});
+
+describe("CLI isDaemonStale", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags daemons older than daemon/protocol/runtime sources and clears fresh daemons", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holtburger-agent-cli-"));
+    tempDirs.push(dir);
+    const daemonDir = path.join(dir, "src", "daemon");
+    fs.mkdirSync(daemonDir, { recursive: true });
+    const supFile = path.join(daemonDir, "supervisor.ts");
+    fs.writeFileSync(supFile, "export {};\n");
+    const mtimeMs = fs.statSync(supFile).mtimeMs;
+
+    expect(isDaemonStale(dir, mtimeMs - 5_000)).toBe(true);
+    expect(isDaemonStale(dir, mtimeMs + 5_000)).toBe(false);
   });
 });

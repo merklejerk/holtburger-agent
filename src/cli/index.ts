@@ -207,6 +207,51 @@ function resolveAttachUrl(rootDir: string, flags: Record<string, string | boolea
   );
 }
 
+const DAEMON_SOURCE_PATHS = [
+  ["src", "daemon"],
+  ["src", "protocol"],
+  ["src", "sdk", "task-runtime.ts"],
+] as const;
+
+function maxMtimeMsForPath(targetPath: string): number {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(targetPath);
+  } catch {
+    return 0;
+  }
+  if (st.isFile()) {
+    return targetPath.endsWith(".ts") ? st.mtimeMs : 0;
+  }
+  if (!st.isDirectory()) {
+    return 0;
+  }
+  let maxMtime = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(targetPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    const childMtime = maxMtimeMsForPath(path.join(targetPath, entry.name));
+    if (childMtime > maxMtime) {
+      maxMtime = childMtime;
+    }
+  }
+  return maxMtime;
+}
+
+/** Returns true when any daemon source file on disk is newer than `startedAtMs`. */
+export function isDaemonStale(rootDir: string, startedAtMs: number): boolean {
+  for (const segs of DAEMON_SOURCE_PATHS) {
+    if (maxMtimeMsForPath(path.join(rootDir, ...segs)) > startedAtMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function cmdAttach(rootDir: string, flags: Record<string, string | boolean>): Promise<void> {
   const apiUrl = resolveAttachUrl(rootDir, flags);
   const multiplayer = flags.multiplayer === true || flags.mp === true;
@@ -220,12 +265,21 @@ async function cmdAttach(rootDir: string, flags: Record<string, string | boolean
     const health = await probeDaemon(existing.ipcPort);
     if (health && existing.apiUrl === apiUrl) {
       const baseUrl = `http://127.0.0.1:${existing.ipcPort}`;
-      if (multiplayer) {
-        await daemonJson(baseUrl, "POST", "/daemon/multiplayer", { enabled: true });
-      }
       const status = await daemonJson<DaemonStatus>(baseUrl, "GET", "/daemon/status");
-      printJson({ alreadyAttached: true, ...status });
-      return;
+      const staleDaemon = isDaemonStale(rootDir, existing.startedAt);
+      if (staleDaemon && !status.activeTask) {
+        await daemonJson(baseUrl, "POST", "/daemon/shutdown").catch(() => {});
+      } else {
+        if (multiplayer) {
+          await daemonJson(baseUrl, "POST", "/daemon/multiplayer", { enabled: true });
+        }
+        printJson({
+          alreadyAttached: true,
+          ...(staleDaemon ? { staleDaemon: true } : {}),
+          ...status,
+        });
+        return;
+      }
     }
     if (health && existing.apiUrl !== apiUrl) {
       await daemonJson(`http://127.0.0.1:${existing.ipcPort}`, "POST", "/daemon/shutdown").catch(

@@ -9,6 +9,7 @@ import {
   type TaskWorkerHandle,
   type WorkerSpawner,
 } from "../src/daemon/supervisor.js";
+import { createTaskTypechecker, TaskTypecheckError } from "../src/daemon/task-typecheck.js";
 import type { SupervisorToWorkerMsg, WorkerToSupervisorMsg } from "../src/protocol/types.js";
 
 class FakeWorker implements TaskWorkerHandle {
@@ -275,5 +276,65 @@ describe("TaskSupervisor", () => {
 
     await sup.runTask("combat");
     expect(spawnedPaths[1]).toBe(path.join(rootDir, "src", "tasks", "combat.ts"));
+  });
+
+  it("rejects type-broken local-tasks before aborting active task or spawning a worker", async () => {
+    const rootDir = createWorkspace();
+    fs.writeFileSync(
+      path.join(rootDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2023",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+        },
+        include: ["src/**/*.ts", "local-tasks/**/*.ts"],
+      }),
+    );
+
+    const localDir = path.join(rootDir, "local-tasks");
+    fs.mkdirSync(localDir, { recursive: true });
+    const brokenPath = path.join(localDir, "broken-quest.ts");
+    fs.writeFileSync(brokenPath, 'const count: number = "not-a-number";\nexport default count;\n');
+
+    const inbox = new InboxQueue();
+    const hud = makeFakeHud();
+    const stopInGame = vi.fn().mockResolvedValue(undefined);
+    const workers: FakeWorker[] = [];
+    const spawner: WorkerSpawner = () => {
+      const w = new FakeWorker();
+      workers.push(w);
+      return w;
+    };
+
+    const sup = new TaskSupervisor({
+      rootDir,
+      inbox,
+      hud,
+      stopInGame,
+      spawner,
+      validateTaskFile: createTaskTypechecker(rootDir),
+    });
+    sup.setProxyUrl("http://127.0.0.1:9999");
+
+    // Start a valid core task first.
+    await sup.runTask("combat");
+    expect(sup.activeTask?.name).toBe("combat");
+    expect(workers).toHaveLength(1);
+
+    // Type-broken local task must fail loudly without aborting the running task or spawning.
+    await expect(sup.runTask("broken-quest")).rejects.toThrow(TaskTypecheckError);
+    expect(workers).toHaveLength(1);
+    expect(workers[0]?.sent).toEqual([]);
+    expect(sup.activeTask?.name).toBe("combat");
+
+    // Fixing the file invalidates the fingerprint cache and lets it launch cleanly.
+    fs.writeFileSync(brokenPath, "const count: number = 42;\nexport default count;\n");
+    await sup.runTask("broken-quest");
+    expect(workers).toHaveLength(2);
+    expect(sup.activeTask?.name).toBe("broken-quest");
   });
 });

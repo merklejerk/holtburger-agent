@@ -223,10 +223,11 @@ async function tryEnterPortal(
   const res = await enterPortal(ctx, portal.guid, opts);
   await ctx.hud.clearMarkers();
   if (!res.entered) {
-    ctx.escalate(`Failed to enter ${portal.name} (${res.reason}).`);
+    const detail = res.detail ? `${res.reason}:${res.detail}` : res.reason;
+    ctx.escalate(`Failed to enter ${portal.name} (${detail}).`);
     return {
       entered: false,
-      failure: { summary: `Failed to enter ${portal.name} (${res.reason})` },
+      failure: { summary: `Failed to enter ${portal.name} (${detail})` },
     };
   }
   const self = await ctx.client.getSelf(ctx.signal);

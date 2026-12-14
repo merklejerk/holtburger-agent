@@ -1,6 +1,9 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
+  type BlockedDoorReason,
   checkWatchInPvs,
+  classifyBlockedDoor,
+  classifyBlockedDoorFacts,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   escapeSteepSlopeDownhill,
@@ -38,6 +41,7 @@ import {
 import type { TaskContext } from "./task-runtime.js";
 
 export {
+  type BlockedDoorReason,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   matchPortalEntity,
@@ -149,7 +153,7 @@ export interface NavigateResult {
     | "spotted-target"
     | "teleported"
     | "no-path"
-    | "locked-door"
+    | BlockedDoorReason
     | "blocked-by-hostiles"
     | "stuck"
     | "max-steps"
@@ -164,7 +168,7 @@ export interface NavigateResult {
   engineFailureReason?: PathFailureReason;
   /** Living hostile GUIDs crowding the player when `reason === "blocked-by-hostiles"`. */
   blockingGuids?: number[];
-  /** Closed/locked door GUID when `reason === "locked-door"`. */
+  /** Closed/locked door GUID when `reason === "locked-door"` or `"lever-locked-door"`. */
   blockingDoorGuid?: number;
   /** Non-fatal or terminal steering incidents recorded during navigation. */
   incidents?: NavIncident[];
@@ -184,7 +188,7 @@ type PlannedLeg =
   | { kind: "door"; doorGuid: number; approach: LiveApiSchemas["WorldPosition"][] }
   | {
       kind: "unreachable";
-      reason: "no-path" | "locked-door";
+      reason: "no-path" | BlockedDoorReason;
       doorGuid?: number;
       engineFailureReason?: PathFailureReason;
       frontierApproach?: LiveApiSchemas["WorldPosition"][];
@@ -233,7 +237,7 @@ interface NavRuntimeState {
   entityPushRetries: number;
   offMeshRecoveryUsed: boolean;
   frontierApproached: boolean;
-  avoidedDoorGuid: number | undefined;
+  avoidedDoor: { guid: number; reason: BlockedDoorReason } | undefined;
   lastPreplanAt: number;
   lastWatchCheckAt: number;
   lastDoorCheckAt: number;
@@ -600,6 +604,7 @@ async function bridgeThresholdIfNeeded(
       rotation: IDENTITY_ROTATION,
     };
     await openNearbyClosedDoors(ctx, 4.5, doorPolicy, {
+      kind: "near-point",
       pos: entrancePortalPos,
       maxDistance: 2.2,
     });
@@ -683,6 +688,7 @@ async function bridgeThresholdIfNeeded(
     rotation: IDENTITY_ROTATION,
   };
   await openNearbyClosedDoors(ctx, 4.5, options.doorPolicy ?? DEFAULT_DOOR_POLICY, {
+    kind: "near-point",
     pos: exitPortalPos,
     maxDistance: 2.2,
   });
@@ -1029,7 +1035,7 @@ function advanceDestinationQueue(state: NavRunState): boolean {
   state.route.destination =
     state.route.remainingDestinations.shift() as LiveApiSchemas["WorldPosition"];
   state.route.indoor = isIndoorLandblock(state.route.destination.landblockId);
-  state.runtime.avoidedDoorGuid = undefined;
+  state.runtime.avoidedDoor = undefined;
   return true;
 }
 
@@ -1049,9 +1055,10 @@ async function handleDoorLeg(
       .catch(() => [] as LiveApiSchemas["EntitySummary"][])
   ).find((d) => toUint32(d.guid) === toUint32(leg.doorGuid));
 
+  const doorReason = classifyBlockedDoorFacts(doorEntity?.facts);
   const cannotOpenUnderPolicy =
     state.cfg.doorPolicy === "avoid" ||
-    doorEntity?.facts?.useCapability === "unsupported" ||
+    doorReason === "lever-locked-door" ||
     (state.cfg.doorPolicy === "open-only" && doorEntity?.facts?.isLocked === true);
 
   if (cannotOpenUnderPolicy) {
@@ -1065,12 +1072,12 @@ async function handleDoorLeg(
         state.route.avoidCells,
       )
     ) {
-      state.runtime.avoidedDoorGuid = leg.doorGuid;
+      state.runtime.avoidedDoor = { guid: leg.doorGuid, reason: doorReason };
       return "replan";
     }
     return finalizeResult(state, {
       reached: false,
-      reason: "locked-door",
+      reason: doorReason,
       finalDistance: distNow,
       blockingDoorGuid: leg.doorGuid,
     });
@@ -1102,7 +1109,7 @@ async function handleDoorLeg(
   }
   return finalizeResult(state, {
     reached: false,
-    reason: "locked-door",
+    reason: doorReason,
     finalDistance: distNow,
     blockingDoorGuid: leg.doorGuid,
   });
@@ -1405,39 +1412,47 @@ async function handleSteerFailure(
       state.runtime.consecutiveStucks = 0;
       return "replan";
     }
+    const doorReason = await classifyBlockedDoor(ctx, steer.stuckDetail.blockingEntity);
     return finalizeResult(state, {
       reached: false,
-      reason: "locked-door",
+      reason: doorReason,
       finalDistance: afterDist,
       blockingDoorGuid: steer.stuckDetail.blockingEntity,
     });
   }
 
-  const nearbyDoorStart = Date.now();
-  const nearbyDoors = await openNearbyClosedDoors(ctx, 4.5, state.cfg.doorPolicy);
-  if (nearbyDoors.status !== "none") {
-    const nearbyDoorMs = Date.now() - nearbyDoorStart;
-    state.runtime.timing.doorMs += nearbyDoorMs;
-    ctx.trace?.("door-nearby", { durationMs: nearbyDoorMs, status: nearbyDoors.status });
-  }
-  if (nearbyDoors.status === "opened") {
-    state.runtime.consecutiveStucks = 0;
-    state.runtime.entityPushRetries = 0;
-    return "replan";
-  }
-  if (nearbyDoors.status === "locked") {
-    return finalizeResult(state, {
-      reached: false,
-      reason: "locked-door",
-      finalDistance: afterDist,
-      ...(nearbyDoors.lockedDoorGuid !== undefined
-        ? { blockingDoorGuid: nearbyDoors.lockedDoorGuid }
-        : {}),
+  const stuckReason = steer.stuckDetail?.reason;
+  const isTerrainStuck = stuckReason === "steep-slope" || stuckReason === "edge-drop";
+
+  if (!isTerrainStuck) {
+    const nearbyDoorStart = Date.now();
+    const nearbyDoors = await openNearbyClosedDoors(ctx, 4.5, state.cfg.doorPolicy, {
+      kind: "along-path",
+      from: afterPos ?? selfPos,
+      waypoints: cursor.window.seg,
     });
+    if (nearbyDoors.status !== "none") {
+      const nearbyDoorMs = Date.now() - nearbyDoorStart;
+      state.runtime.timing.doorMs += nearbyDoorMs;
+      ctx.trace?.("door-nearby", { durationMs: nearbyDoorMs, status: nearbyDoors.status });
+    }
+    if (nearbyDoors.status === "opened") {
+      state.runtime.consecutiveStucks = 0;
+      state.runtime.entityPushRetries = 0;
+      return "replan";
+    }
+    if (nearbyDoors.status === "locked") {
+      return finalizeResult(state, {
+        reached: false,
+        reason: nearbyDoors.reason,
+        finalDistance: afterDist,
+        blockingDoorGuid: nearbyDoors.lockedDoorGuid,
+      });
+    }
   }
 
   if (
-    steer.stuckDetail?.reason === "edge-drop" &&
+    stuckReason === "edge-drop" &&
     cursor.window.endsAtDrop &&
     cursor.window.segEnd + 1 < cursor.leg.waypoints.length
   ) {
@@ -1454,8 +1469,6 @@ async function handleSteerFailure(
     }
   }
 
-  const stuckReason = steer.stuckDetail?.reason;
-  const isTerrainStuck = stuckReason === "steep-slope" || stuckReason === "edge-drop";
   const blockingGuid =
     stuckReason === "entity" && steer.stuckDetail?.blockingEntity
       ? steer.stuckDetail.blockingEntity
@@ -1795,7 +1808,7 @@ export async function navigateToPosition(
       entityPushRetries: 0,
       offMeshRecoveryUsed: false,
       frontierApproached: false,
-      avoidedDoorGuid: undefined,
+      avoidedDoor: undefined,
       lastPreplanAt: 0,
       lastWatchCheckAt: Date.now(),
       lastDoorCheckAt: 0,
@@ -1941,12 +1954,12 @@ export async function navigateToPosition(
         }
         return frontierOutcome;
       }
-      if (state.runtime.avoidedDoorGuid !== undefined && leg.doorGuid === undefined) {
+      if (state.runtime.avoidedDoor !== undefined && leg.doorGuid === undefined) {
         return finalizeResult(state, {
           reached: false,
-          reason: "locked-door",
+          reason: state.runtime.avoidedDoor.reason,
           finalDistance: distNow,
-          blockingDoorGuid: state.runtime.avoidedDoorGuid,
+          blockingDoorGuid: state.runtime.avoidedDoor.guid,
         });
       }
       if (
@@ -1982,7 +1995,7 @@ export async function navigateToPosition(
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
     }
 
-    state.runtime.avoidedDoorGuid = undefined;
+    state.runtime.avoidedDoor = undefined;
     const pathOutcome = await executePathLeg(ctx, leg, self.position, state);
     if (pathOutcome === "replan") continue;
     if (pathOutcome !== "completed") return pathOutcome;
@@ -2129,14 +2142,25 @@ export async function navigateToEntity(
   };
 }
 
+/** Terminal result returned by `enterPortal`. */
+export interface EnterPortalResult {
+  entered: boolean;
+  reason: string;
+  /** Structured refusal message or engine failure reason when `entered === false`. */
+  detail?: string;
+  /** Protocol `WeenieError` variant name (e.g. `"YouMustCompleteQuestToUsePortal"`) when rejected. */
+  weenieError?: string;
+}
+
 /** Wait until the player exits portal-space and settles back to `in-world`. */
 async function waitForPortalTransition(
   ctx: TaskContext,
   previousLandblockBlock: number,
   timeoutMs = 18_000,
+  alreadyTeleported = false,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  let sawTransition = false;
+  let sawTransition = alreadyTeleported;
 
   while (Date.now() < deadline && !ctx.signal.aborted) {
     await ctx.checkpoint();
@@ -2162,7 +2186,7 @@ export async function enterPortal(
   ctx: TaskContext,
   portalGuid: number,
   options: NavigateOptions = {},
-): Promise<{ entered: boolean; reason: string }> {
+): Promise<EnterPortalResult> {
   const beforeSelf = await ctx.client.getSelf(ctx.signal);
   if (!beforeSelf.position) {
     return { entered: false, reason: "Player position unavailable" };
@@ -2183,10 +2207,11 @@ export async function enterPortal(
     return { entered: settled, reason: settled ? "teleported" : "portal-timeout" };
   }
   if (!nav.reached) {
-    const detail = nav.engineFailureReason
-      ? `${nav.reason}:${nav.engineFailureReason}`
-      : nav.reason;
-    return { entered: false, reason: detail };
+    return {
+      entered: false,
+      reason: nav.reason,
+      ...(nav.engineFailureReason ? { detail: nav.engineFailureReason } : {}),
+    };
   }
 
   const midSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
@@ -2195,14 +2220,29 @@ export async function enterPortal(
     return { entered: settled, reason: settled ? "auto-portaled" : "portal-timeout" };
   }
 
-  await ctx.client
+  const useRes = await ctx.client
     .command(
       { kind: "use-entity", guid: portalGuid, unrestricted: false },
-      { until: "accepted" },
+      { until: "settled", timeoutMs: 8_000 },
       ctx.signal,
     )
-    .catch(() => {});
+    .catch(() => null);
 
-  const settled = await waitForPortalTransition(ctx, beforeBlock);
+  if (useRes?.outcome?.kind === "busy" && !useRes.outcome.succeeded && !useRes.outcome.teleported) {
+    const firstMessage = useRes.outcome.messages?.map((m) => m.trim()).find(Boolean);
+    const weenieError = useRes.outcome.weenieError ?? undefined;
+    const detail = firstMessage ?? useRes.outcome.error ?? weenieError;
+    if (detail || !useRes.outcome.timedOut) {
+      return {
+        entered: false,
+        reason: "portal-rejected",
+        ...(detail ? { detail } : {}),
+        ...(weenieError ? { weenieError } : {}),
+      };
+    }
+  }
+
+  const alreadyTeleported = useRes?.outcome?.kind === "busy" && useRes.outcome.teleported === true;
+  const settled = await waitForPortalTransition(ctx, beforeBlock, 18_000, alreadyTeleported);
   return { entered: settled, reason: settled ? "used-portal" : "portal-timeout" };
 }

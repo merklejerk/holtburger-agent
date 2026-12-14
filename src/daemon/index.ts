@@ -132,7 +132,7 @@ async function main(): Promise<void> {
     if ((combat?.recentAttackers?.length ?? 0) > 0) return;
     await client
       .command(
-        { kind: "chat", action: { kind: "soul-emote", token: "scratchhead" } },
+        { kind: "chat", action: { kind: "soul-emote", token: "scratch head" } },
         { until: "accepted" },
       )
       .catch(() => {});
