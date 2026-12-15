@@ -28,6 +28,18 @@ export type JumpGoal =
       cellIds: ReadonlySet<number>;
       /** Representative goal position used for search windowing and neighbor ordering. */
       targetPos: LiveApiSchemas["WorldPosition"];
+      /**
+       * Optional per-cell floor elevations (`cellId -> floorPoint.z`). Surfaces outside
+       * `MAX_GOAL_FLOOR_Z_DELTA_M` of their cell's floor (e.g., narrow railings above a bridge deck)
+       * are rejected as terminal goal surfaces while remaining usable as stepping stones.
+       */
+      cellFloorZ?: ReadonlyMap<number, number>;
+      /**
+       * When the player starts trapped in an enclosed pocket inside a goal-component cell (e.g.
+       * behind a tavern bar counter), landing in this cell only satisfies the goal once `indoor-path`
+       * confirms a walkable route from the landing surface to `targetPos`.
+       */
+      escapeFromCellId?: number;
     }
   | {
       kind: "position";
@@ -83,9 +95,24 @@ export interface JumpClimbResult {
 const PAD_EDGE_INSET_M = 0.35;
 /** Default standing clearance radius passed to `walkable-surfaces` (matches h3d's 0.35m default). */
 export const DEFAULT_SURFACE_CLEARANCE_M = 0.35;
+/** Maximum Z offset from a cell's `floorPoint.z` for a surface to qualify as a cell goal (excludes railings/ledges). */
+export const MAX_GOAL_FLOOR_Z_DELTA_M = 1.25;
 const MAX_HOP_RISE_M = 10.5;
 const MAX_HOP_DROP_M = 20.0;
 const MAX_HOP_PLANAR_M = 28.0;
+/** Goal pads within this planar distance are prioritized ahead of stepping stones; farther goal pads use balanced scoring. */
+const DIRECT_GOAL_PRIORITY_DIST_M = 16.0;
+/** Surface area threshold (m²) favored when choosing between multiple reachable goal surfaces. */
+const PREFERRED_GOAL_PAD_AREA_M2 = 4.0;
+/** Minimum 3D displacement from `startPos` when escaping an enclosed pocket within `escapeFromCellId`. */
+const MIN_ESCAPE_DISPLACEMENT_M = 1.5;
+/** Cap on additional ground-walk takeoff previews when `checkJumpReachable` already seeded depth-1 stepping stones. */
+const MAX_GROUND_PROBES_WITH_SEEDS = 24;
+/**
+ * Per-turn preview slice per BFS node: once a node has queued children and consumed this slice,
+ * it yields to the back of the queue so deeper stepping stones aren't starved by distant unreachable pads.
+ */
+const MAX_PREVIEWS_PER_NODE_SLICE = 12;
 
 /**
  * Collect every indoor EnvCell from which a character can walk to `goalCellId` using `walk`
@@ -154,17 +181,82 @@ export function clampPointIntoPad(
   };
 }
 
-function isPositionAtGoal(pos: LiveApiSchemas["WorldPosition"], goal: JumpGoal): boolean {
+function buildCellFloorZMap(
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+): Map<number, number> | undefined {
+  if (!topology || topology.cells.length === 0) return undefined;
+  const map = new Map<number, number>();
+  for (const cell of topology.cells) {
+    if (cell.floorPoint) {
+      map.set(toUint32(cell.cellId), cell.floorPoint.z);
+    }
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+function isWithinCellFloorZ(
+  cellId: number,
+  z: number,
+  goal: JumpGoal,
+  fallbackFloorZ?: ReadonlyMap<number, number>,
+): boolean {
+  const floorZ =
+    (goal.kind === "cells" ? goal.cellFloorZ?.get(cellId) : undefined) ??
+    fallbackFloorZ?.get(cellId);
+  return floorZ === undefined || Math.abs(z - floorZ) <= MAX_GOAL_FLOOR_Z_DELTA_M;
+}
+
+function isPositionAtGoal(
+  pos: LiveApiSchemas["WorldPosition"],
+  goal: JumpGoal,
+  fallbackFloorZ?: ReadonlyMap<number, number>,
+): boolean {
   if (goal.kind === "cells") {
-    return goal.cellIds.has(toUint32(pos.landblockId));
+    const cellId = toUint32(pos.landblockId);
+    if (goal.escapeFromCellId !== undefined && cellId === toUint32(goal.escapeFromCellId)) {
+      return false;
+    }
+    if (!goal.cellIds.has(cellId)) return false;
+    return isWithinCellFloorZ(cellId, pos.coords.z, goal, fallbackFloorZ);
   }
   const dist = worldDistance(pos, goal.position);
   return dist !== null && dist <= goal.radius;
 }
 
-/** Return true if `pad` satisfies `goal`. */
-export function isGoalSurface(pad: LiveApiSchemas["WalkableSurfaceView"], goal: JumpGoal): boolean {
-  return isPositionAtGoal(pad.position, goal);
+/** Return true if `pad` satisfies `goal` (enforcing floor-Z consistency for cell goals when known). */
+export function isGoalSurface(
+  pad: LiveApiSchemas["WalkableSurfaceView"],
+  goal: JumpGoal,
+  fallbackFloorZ?: ReadonlyMap<number, number>,
+): boolean {
+  return isPositionAtGoal(pad.position, goal, fallbackFloorZ);
+}
+
+/** Check via `h3d`'s `indoor-path` whether a landing position has escaped an enclosed pocket toward `targetPos`. */
+async function canWalkToGoalTarget(
+  ctx: TaskContext,
+  from: LiveApiSchemas["WorldPosition"],
+  targetPos: LiveApiSchemas["WorldPosition"],
+): Promise<boolean> {
+  const preview = await ctx.client
+    .preview(
+      {
+        kind: "indoor-path",
+        from,
+        to: targetPos,
+        arrivalRadius: 1.5,
+        corridorCellIds: null,
+        avoidCellIds: null,
+        maxDropHeight: null,
+        spacing: null,
+        clearanceRadius: null,
+        includeDynamicDoors: true,
+        avoidPortals: true,
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return preview?.kind === "indoor-path" && preview.reachable;
 }
 
 function goalTargetPosition(goal: JumpGoal): LiveApiSchemas["WorldPosition"] {
@@ -283,6 +375,120 @@ function passesBallisticPrecheck(
   return distance2d(fromCoords, toCoords) <= MAX_HOP_PLANAR_M;
 }
 
+/** Filter discovered surfaces to remove starting-floor noise while keeping ledges, stepping stones, and pocket exits. */
+function filterCandidatePads(
+  surfaces: readonly LiveApiSchemas["WalkableSurfaceView"][],
+  startPos: LiveApiSchemas["WorldPosition"],
+  goal: JumpGoal,
+  dzGoal: number,
+  floorZByCell: ReadonlyMap<number, number> | undefined,
+  floorCellIds: ReadonlySet<number>,
+  trappedInStartCell: boolean,
+): LiveApiSchemas["WalkableSurfaceView"][] {
+  const climbingUp = dzGoal > 2.0;
+  return surfaces.filter((pad) => {
+    if (isGoalSurface(pad, goal, floorZByCell)) return true;
+    const dzFromStart = pad.position.coords.z - startPos.coords.z;
+    if (trappedInStartCell) {
+      return (
+        Math.abs(dzFromStart) >= 0.4 ||
+        distance3d(pad.position.coords, startPos.coords) >= MIN_ESCAPE_DISPLACEMENT_M
+      );
+    }
+    const dist2d = distance2d(pad.position.coords, startPos.coords);
+    if (climbingUp) {
+      const padCellId = toUint32(pad.position.landblockId);
+      const onStartFloorPlane =
+        Math.abs(dzFromStart) < 0.6 &&
+        (floorCellIds.size > 0 ? floorCellIds.has(padCellId) : dist2d < 3.0);
+      return !onStartFloorPlane && dzFromStart >= -1.5;
+    }
+    return Math.abs(dzFromStart) >= 0.6 || dist2d >= 3.0;
+  });
+}
+
+/** Score a candidate pad for BFS ordering: prioritize plausibly reachable goal decks, then balance hop and goal distance. */
+function scoreJumpCandidate(
+  uCoords: LiveApiSchemas["Vector3"],
+  pad: LiveApiSchemas["WalkableSurfaceView"],
+  targetPos: LiveApiSchemas["WorldPosition"],
+  goal: JumpGoal,
+  floorZByCell: ReadonlyMap<number, number> | undefined,
+): number {
+  const hopDist = distance2d(uCoords, pad.position.coords);
+  const goalDist = distance3d(pad.position.coords, targetPos.coords);
+  if (isGoalSurface(pad, goal, floorZByCell) && hopDist <= DIRECT_GOAL_PRIORITY_DIST_M) {
+    const areaBonus = pad.area >= PREFERRED_GOAL_PAD_AREA_M2 ? -4.0 : 0;
+    return -1_000 + hopDist + areaBonus;
+  }
+  return hopDist * 1.25 + goalDist;
+}
+
+/** Probe takeoff/landing candidates from `padU` (or ground) to `padV` within `remainingBudget` previews. */
+async function probeJumpBetween(
+  ctx: TaskContext,
+  padU: LiveApiSchemas["WalkableSurfaceView"] | null,
+  padV: LiveApiSchemas["WalkableSurfaceView"],
+  startPos: LiveApiSchemas["WorldPosition"],
+  floorCells: readonly WorldCell[],
+  remainingBudget: number,
+): Promise<{ hop: JumpHop | null; previewsUsed: number }> {
+  const rawTakeoffs = padU
+    ? buildPadPositionCandidates(padU, padV.position.coords)
+    : buildGroundTakeoffCandidates(startPos, padV, floorCells);
+  const alreadyFailedFromStart = !padU && padV.jump?.reachable === false;
+  let previewsUsed = 0;
+
+  for (const takeoff of rawTakeoffs) {
+    if (previewsUsed >= remainingBudget) break;
+    const landings = buildPadPositionCandidates(padV, takeoff.coords);
+    const isStartTakeoff =
+      !padU &&
+      distance2d(takeoff.coords, startPos.coords) <= 0.1 &&
+      Math.abs(takeoff.coords.z - startPos.coords.z) <= 0.1;
+    for (const landing of landings) {
+      if (previewsUsed >= remainingBudget) break;
+      // Skip re-testing `startPos -> padV.position` when batch `checkJumpReachable` already rejected it.
+      if (
+        alreadyFailedFromStart &&
+        isStartTakeoff &&
+        distance2d(landing.coords, padV.position.coords) <= 0.1
+      ) {
+        continue;
+      }
+      if (!passesBallisticPrecheck(takeoff.coords, landing.coords)) continue;
+      previewsUsed++;
+      const preview = await ctx.client
+        .preview(
+          {
+            kind: "jump-to",
+            from: takeoff,
+            target: landing,
+            normal: padV.normal,
+            power: null,
+            includeTrajectory: false,
+          },
+          ctx.signal,
+        )
+        .catch(() => null);
+      if (preview?.kind === "jump-to" && preview.reachable) {
+        return {
+          hop: {
+            takeoff,
+            takeoffOnGround: !padU,
+            target: landing,
+            normal: padV.normal,
+            power: preview.power ?? 1.0,
+            apexZ: preview.apexZ ?? null,
+          },
+          previewsUsed,
+        };
+      }
+    }
+  }
+  return { hop: null, previewsUsed };
+}
+
 /**
  * Plan a collision-verified multi-hop jump chain from `startPos` to `goal` using
  * `POST /v1/preview` (`walkable-surfaces` + `jump-to` with hypothetical `from` poses).
@@ -306,7 +512,18 @@ export async function planJumpChain(
       : indoor
         ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
         : null;
-  const floorCells = topology ? collectSameFloorCells(topology.cells, startPos) : [];
+  const floorZByCell = buildCellFloorZMap(topology);
+  const escapeCellId =
+    goal.kind === "cells" && goal.escapeFromCellId !== undefined
+      ? toUint32(goal.escapeFromCellId)
+      : null;
+  const trappedInStartCell =
+    escapeCellId !== null && escapeCellId === toUint32(startPos.landblockId);
+  // When trapped in an enclosed pocket (e.g. behind a bar), Hop 1 must launch from `startPos`
+  // rather than assuming we can walk across the room to another floor cell.
+  const floorCells =
+    topology && !trappedInStartCell ? collectSameFloorCells(topology.cells, startPos) : [];
+  const floorCellIds = new Set(floorCells.map((c) => toUint32(c.cellId)));
 
   const planarSpan =
     landblockBlock(startPos.landblockId) === landblockBlock(targetPos.landblockId)
@@ -328,8 +545,8 @@ export async function planJumpChain(
         maxZOffset,
         clearanceRadius,
         limit: 128,
-        checkJumpReachable: false,
-        from: null,
+        checkJumpReachable: true,
+        from: startPos,
       },
       ctx.signal,
     )
@@ -339,117 +556,180 @@ export async function planJumpChain(
     return null;
   }
 
-  // Filter out the starting floor plane itself when climbing upward so BFS focuses on ledges.
-  const climbingUp = dzGoal > 2.0;
-  const pads = surfaceRes.surfaces.filter((pad) => {
-    if (isGoalSurface(pad, goal)) return true;
-    const dzFromStart = pad.position.coords.z - startPos.coords.z;
-    if (climbingUp) {
-      return dzFromStart >= 0.6;
-    }
-    return Math.abs(dzFromStart) >= 0.6 || distance2d(pad.position.coords, startPos.coords) >= 3.0;
-  });
+  const pads = filterCandidatePads(
+    surfaceRes.surfaces,
+    startPos,
+    goal,
+    dzGoal,
+    floorZByCell,
+    floorCellIds,
+    trappedInStartCell,
+  );
   if (pads.length === 0) {
     return null;
   }
 
-  // BFS over pads starting at sentinel node `-1` (ground/startPos).
+  const escapeCheckCache = new Map<number, boolean>();
+  const isReachedGoalPad = async (padIdx: number): Promise<boolean> => {
+    const pad = pads[padIdx];
+    if (!pad) return false;
+    if (isGoalSurface(pad, goal, floorZByCell)) return true;
+    if (escapeCellId === null || toUint32(pad.position.landblockId) !== escapeCellId) {
+      return false;
+    }
+    if (
+      distance3d(pad.position.coords, startPos.coords) < MIN_ESCAPE_DISPLACEMENT_M ||
+      !isWithinCellFloorZ(escapeCellId, pad.position.coords.z, goal, floorZByCell)
+    ) {
+      return false;
+    }
+    const cached = escapeCheckCache.get(padIdx);
+    if (cached !== undefined) return cached;
+    const escaped = await canWalkToGoalTarget(ctx, pad.position, targetPos);
+    escapeCheckCache.set(padIdx, escaped);
+    return escaped;
+  };
+
   interface ParentEdge {
     prev: number;
     hop: JumpHop;
   }
+  interface BfsQueueItem {
+    node: number;
+    depth: number;
+    candidates?: number[];
+    cursor?: number;
+  }
   const parents = new Map<number, ParentEdge>();
-  const queue: Array<{ node: number; depth: number }> = [{ node: -1, depth: 0 }];
+  const queue: BfsQueueItem[] = [];
   let previewsEvaluated = 0;
   let goalIdx: number | null = null;
 
-  while (queue.length > 0 && previewsEvaluated < maxPreviews) {
-    const item = queue.shift();
-    if (!item || item.depth >= maxHops) continue;
-    const u = item.node;
-    const padU = u === -1 ? null : (pads[u] ?? null);
-    if (u !== -1 && !padU) continue;
-    const uCoords = padU ? padU.position.coords : startPos.coords;
-
-    // Order unvisited candidate pads so goal pads and upward/goal-directed pads are probed first.
-    const candidateIndices: number[] = [];
-    for (let v = 0; v < pads.length; v++) {
-      if (parents.has(v)) continue;
-      const padV = pads[v];
-      if (!padV) continue;
-      if (padU && !passesBallisticPrecheck(uCoords, padV.position.coords)) continue;
-      if (!padU) {
-        const dz = padV.position.coords.z - startPos.coords.z;
-        if (dz > MAX_HOP_RISE_M || dz < -MAX_HOP_DROP_M) continue;
-      }
-      candidateIndices.push(v);
-    }
-    candidateIndices.sort((a, b) => {
+  // Seed depth-1 hops from `walkable-surfaces`'s batch `checkJumpReachable` result (0 extra previews).
+  const directlyReachable = pads
+    .map((pad, idx) => (pad.jump?.reachable === true ? idx : -1))
+    .filter((idx) => idx >= 0)
+    .sort((a, b) => {
       const pa = pads[a];
       const pb = pads[b];
       if (!pa || !pb) return 0;
-      const aGoal = isGoalSurface(pa, goal) ? 0 : 1;
-      const bGoal = isGoalSurface(pb, goal) ? 0 : 1;
+      const aGoal = isGoalSurface(pa, goal, floorZByCell) ? 0 : 1;
+      const bGoal = isGoalSurface(pb, goal, floorZByCell) ? 0 : 1;
       if (aGoal !== bGoal) return aGoal - bGoal;
+      if (aGoal === 0) {
+        const aWide = pa.area >= PREFERRED_GOAL_PAD_AREA_M2 ? 0 : 1;
+        const bWide = pb.area >= PREFERRED_GOAL_PAD_AREA_M2 ? 0 : 1;
+        if (aWide !== bWide) return aWide - bWide;
+      }
       return (
         distance3d(pa.position.coords, targetPos.coords) -
         distance3d(pb.position.coords, targetPos.coords)
       );
     });
 
-    for (const v of candidateIndices) {
-      if (previewsEvaluated >= maxPreviews) break;
+  for (const v of directlyReachable) {
+    const padV = pads[v];
+    if (!padV?.jump?.reachable) continue;
+    parents.set(v, {
+      prev: -1,
+      hop: {
+        takeoff: startPos,
+        takeoffOnGround: true,
+        target: padV.position,
+        normal: padV.normal,
+        power: padV.jump.power ?? 1.0,
+        apexZ: padV.jump.apexZ ?? null,
+      },
+    });
+    if (await isReachedGoalPad(v)) {
+      goalIdx = v;
+      break;
+    }
+    queue.push({ node: v, depth: 1 });
+  }
+
+  // Expand already-verified depth-1 stepping stones before spending budget on alternate floor-cell takeoffs.
+  const hasBatchSeeds = queue.length > 0;
+  const hasAnyBatchJump = pads.some((pad) => pad.jump !== null && pad.jump !== undefined);
+  if (goalIdx === null && (!hasAnyBatchJump || floorCells.length > 1 || !hasBatchSeeds)) {
+    queue.push({ node: -1, depth: 0 });
+  }
+
+  while (goalIdx === null && queue.length > 0 && previewsEvaluated < maxPreviews) {
+    const item = queue.shift();
+    if (!item || item.depth >= maxHops) continue;
+    const u = item.node;
+    const padU = u === -1 ? null : (pads[u] ?? null);
+    if (u !== -1 && !padU) continue;
+    const uCoords = padU ? padU.position.coords : startPos.coords;
+    const nodeMaxBudget =
+      u === -1 && hasBatchSeeds
+        ? Math.min(maxPreviews, previewsEvaluated + MAX_GROUND_PROBES_WITH_SEEDS)
+        : maxPreviews;
+    const sliceStartPreviews = previewsEvaluated;
+
+    let candidateIndices = item.candidates;
+    if (!candidateIndices) {
+      candidateIndices = [];
+      for (let v = 0; v < pads.length; v++) {
+        if (parents.has(v)) continue;
+        const padV = pads[v];
+        if (!padV) continue;
+        if (padU && !passesBallisticPrecheck(uCoords, padV.position.coords)) continue;
+        if (!padU) {
+          const dz = padV.position.coords.z - startPos.coords.z;
+          if (dz > MAX_HOP_RISE_M || dz < -MAX_HOP_DROP_M) continue;
+        }
+        candidateIndices.push(v);
+      }
+      candidateIndices.sort((a, b) => {
+        const pa = pads[a];
+        const pb = pads[b];
+        if (!pa || !pb) return 0;
+        return (
+          scoreJumpCandidate(uCoords, pa, targetPos, goal, floorZByCell) -
+          scoreJumpCandidate(uCoords, pb, targetPos, goal, floorZByCell)
+        );
+      });
+    }
+
+    for (let nextCursor = item.cursor ?? 0; nextCursor < candidateIndices.length; nextCursor++) {
+      if (previewsEvaluated >= nodeMaxBudget) break;
+      if (
+        queue.length > 0 &&
+        previewsEvaluated - sliceStartPreviews >= MAX_PREVIEWS_PER_NODE_SLICE
+      ) {
+        queue.push({
+          node: u,
+          depth: item.depth,
+          candidates: candidateIndices,
+          cursor: nextCursor,
+        });
+        break;
+      }
+      const v = candidateIndices[nextCursor];
+      if (v === undefined || parents.has(v)) continue;
       const padV = pads[v];
       if (!padV) continue;
 
-      const takeoffs = padU
-        ? buildPadPositionCandidates(padU, padV.position.coords)
-        : buildGroundTakeoffCandidates(startPos, padV, floorCells);
+      const probe = await probeJumpBetween(
+        ctx,
+        padU,
+        padV,
+        startPos,
+        floorCells,
+        nodeMaxBudget - previewsEvaluated,
+      );
+      previewsEvaluated += probe.previewsUsed;
+      if (!probe.hop) continue;
 
-      let matchedHop: JumpHop | null = null;
-      for (const takeoff of takeoffs) {
-        if (previewsEvaluated >= maxPreviews || matchedHop) break;
-        const landings = buildPadPositionCandidates(padV, takeoff.coords);
-        for (const landing of landings) {
-          if (previewsEvaluated >= maxPreviews) break;
-          if (!passesBallisticPrecheck(takeoff.coords, landing.coords)) continue;
-          previewsEvaluated++;
-          const preview = await ctx.client
-            .preview(
-              {
-                kind: "jump-to",
-                from: takeoff,
-                target: landing,
-                normal: padV.normal,
-                power: null,
-                includeTrajectory: false,
-              },
-              ctx.signal,
-            )
-            .catch(() => null);
-          if (preview?.kind === "jump-to" && preview.reachable) {
-            matchedHop = {
-              takeoff,
-              takeoffOnGround: !padU,
-              target: landing,
-              normal: padV.normal,
-              power: preview.power ?? 1.0,
-              apexZ: preview.apexZ ?? null,
-            };
-            break;
-          }
-        }
-      }
-
-      if (!matchedHop) continue;
-      parents.set(v, { prev: u, hop: matchedHop });
-      if (isGoalSurface(padV, goal)) {
+      parents.set(v, { prev: u, hop: probe.hop });
+      if (await isReachedGoalPad(v)) {
         goalIdx = v;
         break;
       }
       queue.push({ node: v, depth: item.depth + 1 });
     }
-    if (goalIdx !== null) break;
   }
 
   if (goalIdx === null) {
@@ -576,6 +856,11 @@ export async function executeJumpChain(
       : initialSelf.position && isIndoorLandblock(initialSelf.position.landblockId)
         ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
         : null;
+  const floorZByCell = buildCellFloorZMap(topology);
+  const escapeCellId =
+    goal.kind === "cells" && goal.escapeFromCellId !== undefined
+      ? toUint32(goal.escapeFromCellId)
+      : null;
 
   let hopsExecuted = 0;
 
@@ -585,7 +870,7 @@ export async function executeJumpChain(
     if (!self.position) {
       return { reached: false, hopsExecuted, attempts: attempt, reason: "failed-execution" };
     }
-    if (isPositionAtGoal(self.position, goal)) {
+    if (isPositionAtGoal(self.position, goal, floorZByCell)) {
       return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
     }
 
@@ -605,7 +890,7 @@ export async function executeJumpChain(
       if (!hop) continue;
 
       let curSelf = await ctx.client.getSelf(ctx.signal);
-      if (curSelf.position && isPositionAtGoal(curSelf.position, goal)) {
+      if (curSelf.position && isPositionAtGoal(curSelf.position, goal, floorZByCell)) {
         return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
       }
       const reflex = await runSurvivalReflex(ctx, curSelf, survivalResources, survivalConfig);
@@ -631,8 +916,18 @@ export async function executeJumpChain(
 
     if (!needReplan) {
       const finalSelf = await ctx.client.getSelf(ctx.signal);
-      if (finalSelf.position && isPositionAtGoal(finalSelf.position, goal)) {
-        return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
+      if (finalSelf.position) {
+        if (isPositionAtGoal(finalSelf.position, goal, floorZByCell)) {
+          return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
+        }
+        if (
+          escapeCellId !== null &&
+          toUint32(finalSelf.position.landblockId) === escapeCellId &&
+          goal.kind === "cells" &&
+          (await canWalkToGoalTarget(ctx, finalSelf.position, goal.targetPos))
+        ) {
+          return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
+        }
       }
     }
   }

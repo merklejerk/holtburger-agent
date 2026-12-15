@@ -558,4 +558,70 @@ describe("dynamic combat positioning", () => {
     expect(shouldCastVulnAfterOpeningHit(true, 0.25)).toBe(false);
     expect(shouldCastVulnAfterOpeningHit(true, null)).toBe(false);
   });
+
+  it("escalates as stalled when melee makes no HP progress and skips redundant begin-combat calls", async () => {
+    const mob = makeEntity({
+      guid: 0x80009001,
+      wcid: 777,
+      name: "Training Golem",
+      category: "creature",
+      isHostile: true,
+      distanceToSelf: 2.0,
+      healthFraction: 1.0,
+      position: makeWorldPos(0x019a0101, 2, 0, 0),
+    });
+    const command = vi.fn(async (_cmd: LiveApiSchemas["ApiCommand"]) => ({ accepted: true }));
+    let engaged = false;
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "melee",
+            position: makeWorldPos(0x019a0101, 0, 0, 0),
+          }),
+        ),
+        getCombat: vi.fn(async () => ({
+          combatMode: "melee" as const,
+          state: engaged ? ("charging" as const) : ("idle" as const),
+          target: engaged ? mob.guid : null,
+          profile: null,
+          recentAttackers: [],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({
+          containers: [],
+          mainPack: [],
+          openWorldContainer: null,
+        })),
+        getSpells: vi.fn(async () => []),
+        getSelfSheet: vi.fn(async () => null),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getEntityDetail: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({
+          landblockId: 0x019a0000,
+          isOutdoor: false,
+          cells: [],
+        })),
+        preview: vi.fn(async () => ({ kind: "raycast" as const, results: [{ hit: false }] })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "begin-combat") engaged = true;
+          return command(cmd);
+        }),
+      },
+    });
+    ctx.sleep = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+
+    const res = await engageCombat(ctx, {
+      targetGuid: mob.guid,
+      singleOnly: true,
+      noProgressTimeoutMs: 50,
+    });
+    expect(res.reason).toBe("stalled");
+    expect(res.kills).toBe(0);
+    // `begin-combat` is sent once while `combatState.state === "idle"` and skipped once `charging`.
+    expect(command.mock.calls.filter(([cmd]) => cmd.kind === "begin-combat")).toHaveLength(1);
+  });
 });

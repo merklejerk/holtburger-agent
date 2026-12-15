@@ -40,6 +40,17 @@ export default defineTask({
       ctx.escalate("No offensive targeted spell found in spellbook for magic combat.");
       return { summary: "Aborted: no offensive spell available" };
     }
+    if (result.reason === "stalled") {
+      ctx.escalate(
+        `Combat stalled (${result.style}) with no kill or target HP progress` +
+          (result.lastTargetGuid ? ` on ${formatEntityTag("target", result.lastTargetGuid)}` : "") +
+          ".",
+      );
+      return {
+        summary: `Escalated: combat stalled (${result.kills} kills before stall)`,
+        data: { kills: result.kills, style: result.style, reason: result.reason },
+      };
+    }
 
     const summary =
       result.kills > 0

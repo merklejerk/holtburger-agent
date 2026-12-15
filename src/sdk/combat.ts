@@ -62,6 +62,15 @@ const HOLLOW_COVER_HP_THRESHOLD = 0.75;
 const HOLLOW_HEAL_THRESHOLD = 0.85;
 const COMBAT_TICK_MS = 260;
 const OBSTRUCTED_COOLDOWN_MS = 8_000;
+/** Default watchdog window with no kills or target HP drops before combat escalates as `"stalled"`. */
+export const DEFAULT_NO_PROGRESS_TIMEOUT_MS = 20_000;
+const MELEE_ARRIVAL_DIST_M = 1.8;
+const MELEE_APPROACH_THRESHOLD_M = 2.8;
+const MISSILE_ARRIVAL_DIST_M = 20;
+const MISSILE_APPROACH_THRESHOLD_M = 24;
+const APPROACH_STALL_MIN_CLOSING_M = 0.5;
+const APPROACH_STALL_MAX_TICKS = 4;
+const PHYSICAL_STEER_THROTTLE_MS = 900;
 
 /**
  * Return true if any alive hostile monster is vertically on the same floor (`|dz| <= 3.5m`),
@@ -292,12 +301,21 @@ export interface EngageCombatOptions {
   disableLoadoutSwap?: boolean;
   /** Disable automatic summoning of whitelisted / action-bar essences for this fight. */
   disableSummon?: boolean;
+  /** Maximum time without any kill or target HP reduction before escalating as stalled (default `20_000` ms). */
+  noProgressTimeoutMs?: number;
 }
 
 export interface EngageCombatResult {
   kills: number;
   style: CombatStyle;
-  reason: "cleared" | "single-done" | "max-kills" | "timed-out" | "no-spell" | "aborted";
+  reason:
+    | "cleared"
+    | "single-done"
+    | "max-kills"
+    | "timed-out"
+    | "no-spell"
+    | "stalled"
+    | "aborted";
   lastTargetGuid: number | null;
 }
 
@@ -884,6 +902,7 @@ interface CombatSessionConfig {
   readonly anchorPos: LiveApiSchemas["WorldPosition"] | null;
   readonly disableLoadoutSwap: boolean;
   readonly disableSummon: boolean;
+  readonly noProgressTimeoutMs: number;
 }
 
 interface DamageProbe {
@@ -913,6 +932,12 @@ interface CombatSessionState {
   lastOrbitFlipAt: number;
   lastSteerAt: number;
   pullRetreating: boolean;
+  /** Tracks consecutive physical-approach ticks without closing distance (e.g. target across a pit/ledge). */
+  approachStall: { guid: number; lastDist: number; ticks: number } | null;
+  /** Timestamp of the last kill or observed target HP drop for the no-progress watchdog. */
+  lastProgressAt: number;
+  /** Last observed target HP fraction for detecting damage progress. */
+  lastObservedTargetHp: { guid: number; hp: number } | null;
 }
 
 function targetIneffectiveKey(
@@ -1051,74 +1076,70 @@ async function selectCombatTarget(
     return null;
   }
 
-  // For ranged/magic styles, verify chest-height LoS (including closed doors) even on explicit
-  // targets so we never waste mana/ammo casting into walls or closed doors. For explicit targets
-  // behind a door/corner, navigate into LoS (opening doors) instead of silently dropping them.
-  if (cfg.style === "magic" || cfg.style === "missile") {
-    const batch = ranked.slice(0, 16);
-    const losMap = await checkTargetsLineOfSight(ctx, batch);
-    if (losMap.get(primary.guid) !== false) {
+  // Verify chest-height LoS (including closed doors) for all combat styles so we never waste
+  // time steering into floors/walls/closed doors at mobs on other dungeon levels. For explicit
+  // targets behind a door/corner, navigate into range (opening doors) instead of dropping them.
+  const batch = ranked.slice(0, 16);
+  const losMap = await checkTargetsLineOfSight(ctx, batch);
+  if (losMap.get(primary.guid) !== false) {
+    state.losMissStreaks.delete(primary.guid);
+    return primary;
+  }
+
+  const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
+  if (isExplicit) {
+    const nav = await navigateToEntity(ctx, primary.guid, {
+      arrivalDistance: cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : 4.5,
+      maxSteps: 6,
+      doorPolicy: "open-only",
+      survivalConfig: cfg.survivalConfig,
+    }).catch(() => null);
+    if (nav?.reached) {
       state.losMissStreaks.delete(primary.guid);
       return primary;
     }
-
-    const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
-    if (isExplicit) {
-      const nav = await navigateToEntity(ctx, primary.guid, {
-        arrivalDistance: 4.5,
-        maxSteps: 6,
-        doorPolicy: "open-only",
-        survivalConfig: cfg.survivalConfig,
-      }).catch(() => null);
-      if (nav?.reached) {
-        state.losMissStreaks.delete(primary.guid);
-        return primary;
-      }
-      // If the target died or despawned during the LoS approach (e.g. killed by a summon),
-      // keep it tracked so `checkTargetKilled` credits the kill on the next tick.
-      const detail = await ctx.client
-        .getEntityDetail(primary.guid, undefined, ctx.signal)
-        .catch(() => null);
-      if (!detail || detail.isDead) {
-        state.engagedGuids.add(primary.guid);
-        state.currentTargetGuid = primary.guid;
-        return null;
-      }
-      state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
-      state.currentTargetGuid = null;
+    // If the target died or despawned during the LoS approach (e.g. killed by a summon),
+    // keep it tracked so `checkTargetKilled` credits the kill on the next tick.
+    const detail = await ctx.client
+      .getEntityDetail(primary.guid, undefined, ctx.signal)
+      .catch(() => null);
+    if (!detail || detail.isDead) {
+      state.engagedGuids.add(primary.guid);
+      state.currentTargetGuid = primary.guid;
       return null;
     }
-
-    const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
-    if (isAlreadyEngaged) {
-      const streak = (state.losMissStreaks.get(primary.guid) ?? 0) + 1;
-      state.losMissStreaks.set(primary.guid, streak);
-      if (streak < 3) {
-        return primary;
-      }
-    }
-
-    const cooldownUntil = Date.now() + OBSTRUCTED_COOLDOWN_MS;
-    state.losMissStreaks.delete(primary.guid);
-    state.obstructedCooldowns.set(primary.guid, cooldownUntil);
-    if (isAlreadyEngaged) {
-      state.currentTargetGuid = null;
-    }
-
-    for (const candidate of batch) {
-      if (candidate.guid === primary.guid) continue;
-      if (losMap.get(candidate.guid) === true) {
-        state.losMissStreaks.delete(candidate.guid);
-        return candidate;
-      }
-      if (losMap.get(candidate.guid) === false) {
-        state.obstructedCooldowns.set(candidate.guid, cooldownUntil);
-      }
-    }
+    state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+    state.currentTargetGuid = null;
     return null;
   }
 
-  return primary;
+  const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
+  if (isAlreadyEngaged) {
+    const streak = (state.losMissStreaks.get(primary.guid) ?? 0) + 1;
+    state.losMissStreaks.set(primary.guid, streak);
+    if (streak < 3) {
+      return primary;
+    }
+  }
+
+  const cooldownUntil = Date.now() + OBSTRUCTED_COOLDOWN_MS;
+  state.losMissStreaks.delete(primary.guid);
+  state.obstructedCooldowns.set(primary.guid, cooldownUntil);
+  if (isAlreadyEngaged) {
+    state.currentTargetGuid = null;
+  }
+
+  for (const candidate of batch) {
+    if (candidate.guid === primary.guid) continue;
+    if (losMap.get(candidate.guid) === true) {
+      state.losMissStreaks.delete(candidate.guid);
+      return candidate;
+    }
+    if (losMap.get(candidate.guid) === false) {
+      state.obstructedCooldowns.set(candidate.guid, cooldownUntil);
+    }
+  }
+  return null;
 }
 
 /** Run concurrent move-while-casting positioning (cover, pull retreat, circle-strafe, or curved orbit). */
@@ -1446,27 +1467,56 @@ async function stepPhysicalAttack(
   ctx: TaskContext,
   target: LiveApiSchemas["EntitySummary"],
   dist: number,
+  combatState: LiveApiSchemas["CombatView"] | null,
   cfg: CombatSessionConfig,
   state: CombatSessionState,
 ): Promise<void> {
-  const desiredDist = cfg.style === "melee" ? 2.5 : 20;
-  if (dist > desiredDist + 2.0) {
-    await ctx.client.command(
-      {
-        kind: "steer",
-        goal: {
-          kind: "approach",
-          target: target.guid,
-          arrivalDistance: desiredDist,
-          gait: "run",
+  const arrivalDistance = cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : MISSILE_ARRIVAL_DIST_M;
+  const approachThreshold =
+    cfg.style === "melee" ? MELEE_APPROACH_THRESHOLD_M : MISSILE_APPROACH_THRESHOLD_M;
+  const now = Date.now();
+  if (dist > approachThreshold) {
+    const prev = state.approachStall;
+    if (prev && prev.guid === target.guid && dist >= prev.lastDist - APPROACH_STALL_MIN_CLOSING_M) {
+      prev.ticks += 1;
+      if (prev.ticks >= APPROACH_STALL_MAX_TICKS) {
+        state.approachStall = null;
+        state.obstructedCooldowns.set(target.guid, now + OBSTRUCTED_COOLDOWN_MS);
+        state.currentTargetGuid = null;
+        await ctx.client
+          .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
+          .catch(() => {});
+        return;
+      }
+    } else {
+      state.approachStall = { guid: target.guid, lastDist: dist, ticks: 1 };
+    }
+
+    if (now - state.lastSteerAt >= PHYSICAL_STEER_THROTTLE_MS) {
+      await ctx.client.command(
+        {
+          kind: "steer",
+          goal: {
+            kind: "approach",
+            target: target.guid,
+            arrivalDistance,
+            gait: "run",
+          },
+          maxDurationMs: 4_000,
+          stuckTimeoutMs: 2_000,
         },
-        maxDurationMs: 4_000,
-        stuckTimeoutMs: 2_000,
-      },
-      { until: "accepted" },
-      ctx.signal,
-    );
-    state.lastSteerAt = Date.now();
+        { until: "accepted" },
+        ctx.signal,
+      );
+      state.lastSteerAt = now;
+    }
+  } else {
+    state.approachStall = null;
+  }
+
+  const alreadyEngagingTarget = combatState?.target === target.guid && combatState.state !== "idle";
+  if (alreadyEngagingTarget) {
+    return;
   }
 
   const profile: LiveApiSchemas["AttackProfileSpec"] =
@@ -1540,6 +1590,7 @@ export async function engageCombat(
     anchorPos: initialSelf.position ?? null,
     disableLoadoutSwap: options.disableLoadoutSwap === true,
     disableSummon: options.disableSummon === true,
+    noProgressTimeoutMs: options.noProgressTimeoutMs ?? DEFAULT_NO_PROGRESS_TIMEOUT_MS,
   };
 
   const state: CombatSessionState = {
@@ -1563,6 +1614,9 @@ export async function engageCombat(
     lastOrbitFlipAt: Date.now(),
     lastSteerAt: 0,
     pullRetreating: false,
+    approachStall: null,
+    lastProgressAt: Date.now(),
+    lastObservedTargetHp: null,
   };
 
   let exitReason: EngageCombatResult["reason"] = "cleared";
@@ -1597,7 +1651,12 @@ export async function engageCombat(
         state.visitedCellIds.add(toUint32(self.position.landblockId));
       }
 
+      const killsBefore = state.kills;
       const quotaDone = await checkTargetKilled(ctx, entities, cfg, state);
+      if (state.kills > killsBefore) {
+        state.lastProgressAt = Date.now();
+        state.lastObservedTargetHp = null;
+      }
       if (quotaDone) {
         exitReason = quotaDone;
         break;
@@ -1622,6 +1681,26 @@ export async function engageCombat(
       state.lastTargetGuid = target.guid;
       state.engagedGuids.add(target.guid);
       const dist = target.distanceToSelf ?? 0;
+
+      // No-progress watchdog: reset timer whenever target HP drops, or escalate if stalled.
+      const observedHp = target.healthFraction;
+      if (observedHp !== null && observedHp !== undefined) {
+        const prevObs = state.lastObservedTargetHp;
+        if (prevObs && prevObs.guid === target.guid && observedHp < prevObs.hp - 0.01) {
+          state.lastProgressAt = Date.now();
+          state.lastObservedTargetHp = { guid: target.guid, hp: observedHp };
+        } else if (!prevObs || prevObs.guid !== target.guid) {
+          state.lastObservedTargetHp = { guid: target.guid, hp: observedHp };
+        }
+      }
+      if (
+        cfg.noProgressTimeoutMs > 0 &&
+        Date.now() - state.lastProgressAt >= cfg.noProgressTimeoutMs
+      ) {
+        exitReason = "stalled";
+        break;
+      }
+
       const targetIntel = await getTargetIntel(ctx, target, state);
 
       const aliveHostiles = entities.filter(
@@ -1737,7 +1816,7 @@ export async function engageCombat(
         await stepMagicAttack(ctx, self, target, targetIntel, dist, tactic, cfg, state);
         await ctx.sleep(COMBAT_TICK_MS);
       } else {
-        await stepPhysicalAttack(ctx, target, dist, cfg, state);
+        await stepPhysicalAttack(ctx, target, dist, combatState, cfg, state);
         await ctx.sleep(style === "melee" ? 600 : COMBAT_TICK_MS);
       }
     } catch (err) {

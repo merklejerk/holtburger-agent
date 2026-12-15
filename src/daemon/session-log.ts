@@ -226,6 +226,9 @@ export function computeCompactFileDiff(
   };
 }
 
+/** Window after a kill during which AC's queued-swing `ActionCancelled` notice is suppressed as benign. */
+export const POST_KILL_CANCEL_SUPPRESS_MS = 1_500;
+
 /**
  * Append-only narrative & struggle recorder owned by the bridge daemon.
  * Captures timecoded story beats, combat/nav/jump friction, Brain wakeups, and automatic
@@ -254,6 +257,7 @@ export class SessionRecorder {
   private inLowHpDip = false;
   private lastErrorKey = "";
   private lastErrorAt = 0;
+  private lastKillAt = 0;
 
   constructor(options: SessionRecorderOptions) {
     this.sessionsDir = path.join(options.rootDir, ".bot", "sessions");
@@ -278,6 +282,7 @@ export class SessionRecorder {
     this.startedAt = ts;
     this.eventCount = 0;
     this.struggleCount = 0;
+    this.lastKillAt = 0;
     this.filePath = path.join(this.sessionsDir, `${baseName}.jsonl`);
     this.framesDir = path.join(this.sessionsDir, `${baseName}-frames`);
 
@@ -682,6 +687,7 @@ export class SessionRecorder {
       case "combat-feedback": {
         const d = event.detail;
         if (d.kind === "killer-notification") {
+          this.lastKillAt = this.now();
           this.append({
             ...this.stamp(),
             kind: "combat-beat",
@@ -710,6 +716,14 @@ export class SessionRecorder {
             message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% HP)`,
           });
         } else if (d.kind === "attack-done" && !d.ok && d.error) {
+          // AC cancels a queued follow-up melee swing ~0.5-1s after a kill; ignore that benign noise.
+          if (
+            d.error === "ActionCancelled" &&
+            this.lastKillAt > 0 &&
+            this.now() - this.lastKillAt <= POST_KILL_CANCEL_SUPPRESS_MS
+          ) {
+            return;
+          }
           this.append({
             ...this.stamp(),
             kind: "struggle",

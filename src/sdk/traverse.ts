@@ -692,15 +692,26 @@ export async function traverse(
     if (nav.reason === "no-path" && policy.allowJump === true && jumpAttempts < 2) {
       jumpAttempts++;
       const indoorGoal = isIndoorLandblock(primaryDest.landblockId);
-      const topology = indoorGoal
-        ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
-        : null;
-      const jumpGoal: JumpGoal =
+      const [topology, selfNow] = await Promise.all([
+        indoorGoal
+          ? ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
+          : Promise.resolve(null),
+        ctx.client.getSelf(ctx.signal).catch(() => null),
+      ]);
+      const cellComponent =
         indoorGoal && topology
+          ? collectWalkableComponentToCell(topology.cells, primaryDest.landblockId)
+          : null;
+      const selfCellId = selfNow?.position ? toUint32(selfNow.position.landblockId) : null;
+      const trappedInGoalComponent =
+        selfCellId !== null && (cellComponent?.has(selfCellId) ?? false);
+      const jumpGoal: JumpGoal =
+        cellComponent !== null
           ? {
               kind: "cells",
-              cellIds: collectWalkableComponentToCell(topology.cells, primaryDest.landblockId),
+              cellIds: cellComponent,
               targetPos: primaryDest,
+              ...(trappedInGoalComponent ? { escapeFromCellId: selfCellId } : {}),
             }
           : {
               kind: "position",

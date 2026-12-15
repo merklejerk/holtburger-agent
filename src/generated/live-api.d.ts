@@ -2816,6 +2816,10 @@ export interface components {
             /** @constant */
             kind: "soul-emote";
             token: string;
+        } | {
+            command: string;
+            /** @constant */
+            kind: "server-command";
         };
         /**
          * @description Authoritative speaker category derived from the protocol sender GUID when available.

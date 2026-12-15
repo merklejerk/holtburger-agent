@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { formatHudStatus } from "../src/daemon/hud.js";
 import {
   computeCompactFileDiff,
+  POST_KILL_CANCEL_SUPPRESS_MS,
   type SessionEvent,
   SessionRecorder,
   slugifyLabel,
@@ -226,5 +227,80 @@ describe("session-log", () => {
     });
     expect(res.title).toBe("Lady Aerfalle Quest [MP]");
     expect(res.content).toMatch(/- \[x\] Foundry\n- \[ \] Keep\n---\n\*\*Running:\*\* travel/);
+  });
+
+  it("suppresses benign post-kill ActionCancelled noise while keeping genuine combat failures", () => {
+    const rootDir = createTempDir();
+    let clock = 1_700_000_000_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "+Jorkle",
+      now: () => clock,
+    });
+    const started = rec.startRecording({ label: "Combat Noise", keyframes: false });
+
+    // 1. Kill followed immediately by AC's queued-swing ActionCancelled -> suppressed.
+    rec.recordLiveApiEvent(
+      {
+        seq: 1,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "killer-notification", deathMessage: "You cleaved Drudge in twain!" },
+        },
+      },
+      null,
+    );
+    clock += Math.floor(POST_KILL_CANCEL_SUPPRESS_MS / 2);
+    rec.recordLiveApiEvent(
+      {
+        seq: 2,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "attack-done", ok: false, error: "ActionCancelled" },
+        },
+      },
+      null,
+    );
+
+    // 2. Non-ActionCancelled error right after a kill -> still logged!
+    rec.recordLiveApiEvent(
+      {
+        seq: 3,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "attack-done", ok: false, error: "OutOfRange" },
+        },
+      },
+      null,
+    );
+
+    // 3. ActionCancelled well after the suppression window -> still logged!
+    clock += POST_KILL_CANCEL_SUPPRESS_MS + 100;
+    rec.recordLiveApiEvent(
+      {
+        seq: 4,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "attack-done", ok: false, error: "ActionCancelled" },
+        },
+      },
+      null,
+    );
+
+    const ended = rec.stopRecording();
+    expect(ended.struggleCount).toBe(2);
+    const struggles = readJsonl(started.filePath).filter((e) => e.kind === "struggle");
+    expect(struggles.map((s) => s.summary)).toEqual([
+      "Attack failed: OutOfRange",
+      "Attack failed: ActionCancelled",
+    ]);
   });
 });

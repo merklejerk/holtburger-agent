@@ -430,4 +430,12 @@ export class LiveApiClient {
         : action;
     return this.command({ kind: "chat", action: prefixedAction }, { until: "accepted" }, signal);
   }
+
+  /**
+   * Sends a server chat command over local `Talk` using the server's `@` prefix.
+   * Accepts `/cmd ...`, `@cmd ...`, or bare `cmd ...` (normalized by Holtburger).
+   */
+  serverCommand(command: string, signal?: AbortSignal): Promise<LiveApiSchemas["CommandResponse"]> {
+    return this.chat({ kind: "server-command", command }, signal);
+  }
 }

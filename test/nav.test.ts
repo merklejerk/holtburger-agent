@@ -7,7 +7,9 @@ import {
   MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M,
   navigateToEntity,
   navigateToPosition,
+  OUTDOOR_FINE_SPACING_M,
   OUTDOOR_PORTAL_AVOID_RADIUS,
+  OUTDOOR_SLOPE_TIERS,
   TARGET_PORTAL_TELEPORT_RADIUS_M,
 } from "../src/sdk/nav.js";
 import {
@@ -1377,5 +1379,287 @@ describe("nav helpers", () => {
     });
     expect(await escapeEdgeDrop(indoorCtx, indoorLip, [deepPit], 1.5)).toBe("failed");
     expect(indoorCmd).not.toHaveBeenCalled();
+  });
+
+  it("falls back through OUTDOOR_SLOPE_TIERS to null (retail slope limit) on steep outdoor ramps", async () => {
+    const startPos = makeWorldPos(0xa8ac0009, 36.7, 23.2, 82.0);
+    const goalPos = makeWorldPos(0xa8ac0009, 51.0, 29.5, 92.5);
+    const queriedSlopes: Array<number | null | undefined> = [];
+
+    const { ctx } = createNavHarness({
+      startPos,
+      preview: (req) => {
+        if (req.kind !== "outdoor-path") return { kind: "raycast" as const, results: [] };
+        queriedSlopes.push(req.minSlopeNormalZ);
+        if (req.minSlopeNormalZ !== null) {
+          return {
+            kind: "outdoor-path" as const,
+            reachable: false,
+            reachedGoal: false,
+            failureReason: "node-budget-exceeded" as const,
+            waypoints: [],
+            totalDistance: 0,
+          };
+        }
+        return {
+          kind: "outdoor-path" as const,
+          reachable: true,
+          reachedGoal: true,
+          waypoints: [startPos, goalPos],
+          totalDistance: 16,
+        };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, goalPos);
+    expect(result.reached).toBe(true);
+    expect(queriedSlopes).toEqual([...OUTDOOR_SLOPE_TIERS]);
+  });
+
+  it("prefers ground-floor doorways over closer-XY elevated turrets and falls back across entrances", async () => {
+    const startPos = makeWorldPos(0x5b9c001f, 76.6, 153.9, 14.0);
+    const goalCellId = 0x5b9c0104;
+    const turretDoorCell = 0x5b9c0107;
+    const blockedGroundCell = 0x5b9c0105;
+    const openGroundCell = 0x5b9c0106;
+    const goalPos = makeWorldPos(goalCellId, 76.0, 140.0, 14.0);
+    const outdoorGoalsAttempted: number[] = [];
+
+    const { ctx } = createNavHarness({
+      startPos,
+      cells: [
+        // Rooftop turret is closer in XY (4m away) but 15m higher in Z!
+        makeCell(turretDoorCell, 76.6, 150.0, 29.15, [
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 76.6,
+            fy: 150.0,
+            fz: 29.15,
+            traversal: "walk",
+            inwardNormal: { x: 0, y: -1, z: 0 },
+          },
+          { otherCellId: goalCellId, fx: 76.6, fy: 145.0, fz: 20.0, traversal: "walk" },
+        ]),
+        // Closer ground-floor door whose exterior approach fails `outdoor-path`.
+        makeCell(blockedGroundCell, 82.0, 150.0, 14.15, [
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 82.0,
+            fy: 150.0,
+            fz: 14.15,
+            traversal: "walk",
+            inwardNormal: { x: 0, y: -1, z: 0 },
+          },
+          { otherCellId: goalCellId, fx: 80.0, fy: 145.0, fz: 14.15, traversal: "walk" },
+        ]),
+        // Courtyard ground-floor door slightly farther in XY, reachable outdoors!
+        makeCell(openGroundCell, 66.0, 146.0, 14.15, [
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 66.0,
+            fy: 146.0,
+            fz: 14.15,
+            traversal: "walk",
+            inwardNormal: { x: 1, y: 0, z: 0 },
+          },
+          { otherCellId: goalCellId, fx: 71.0, fy: 143.0, fz: 14.15, traversal: "walk" },
+        ]),
+        makeCell(goalCellId, 76.0, 140.0, 14.15, [
+          { otherCellId: openGroundCell, fx: 71.0, fy: 143.0, fz: 14.15, traversal: "walk" },
+        ]),
+      ],
+      preview: (req, selfPos) => {
+        if (req.kind === "outdoor-path") {
+          outdoorGoalsAttempted.push(Math.round(req.to.coords.x));
+          // Fail the blocked ground door (x ~ 82), succeed on the courtyard door (x ~ 64.2).
+          if (req.to.coords.x > 75) {
+            return {
+              kind: "outdoor-path" as const,
+              reachable: false,
+              reachedGoal: false,
+              failureReason: "node-budget-exceeded" as const,
+              waypoints: [],
+              totalDistance: 0,
+            };
+          }
+          return {
+            kind: "outdoor-path" as const,
+            reachable: true,
+            reachedGoal: true,
+            waypoints: [selfPos, req.to],
+            totalDistance: 14,
+          };
+        }
+        if (req.kind === "indoor-path") {
+          return {
+            kind: "indoor-path" as const,
+            reachable: true,
+            waypoints: [selfPos, goalPos],
+            cellIds: [openGroundCell, goalCellId],
+            totalDistance: 10,
+          };
+        }
+        return { kind: "raycast" as const, results: [] };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, goalPos);
+    expect(result.reached).toBe(true);
+    // Ground door (x=82) was attempted first (not turret x=77!), then fell back to courtyard door (x=64).
+    expect(outdoorGoalsAttempted[0]).toBe(82);
+    expect(outdoorGoalsAttempted).toContain(64);
+    expect(outdoorGoalsAttempted).not.toContain(77);
+  });
+
+  it("emits no-building-entrance instead of goal-unreachable when indoor target has no walkable doorway", async () => {
+    const startPos = makeWorldPos(0x48230031, 156.2, 11.9, 135.0);
+    const goalPos = makeWorldPos(0x48230100, 156.8, 12.6, 130.0);
+
+    const { ctx, preview } = createNavHarness({
+      startPos,
+      cells: [
+        makeCell(0x48230100, 156.8, 12.6, 130.0, [
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 156.8,
+            fy: 10.0,
+            fz: 130.0,
+            traversal: "none",
+          },
+        ]),
+      ],
+      preview: () => ({ kind: "raycast" as const, results: [] }),
+    });
+
+    const result = await navigateToPosition(ctx, goalPos);
+    expect(result.reached).toBe(false);
+    expect(result.reason).toBe("no-path");
+    expect(result.engineFailureReason).toBe("no-building-entrance");
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it("retries short/elevated outdoor legs with OUTDOOR_FINE_SPACING_M when default spacing fails", async () => {
+    const startPos = makeWorldPos(0x5b9c001f, 76.6, 153.9, 14.0);
+    const battlementPos = makeWorldPos(0x5b9c001e, 85.3, 122.5, 18.0);
+    const queriedSpacings: Array<number | null | undefined> = [];
+
+    const { ctx } = createNavHarness({
+      startPos,
+      preview: (req) => {
+        if (req.kind !== "outdoor-path") return { kind: "raycast" as const, results: [] };
+        queriedSpacings.push(req.spacing);
+        if (req.spacing !== OUTDOOR_FINE_SPACING_M) {
+          return {
+            kind: "outdoor-path" as const,
+            reachable: false,
+            reachedGoal: false,
+            failureReason: "node-budget-exceeded" as const,
+            waypoints: [],
+            totalDistance: 0,
+          };
+        }
+        return {
+          kind: "outdoor-path" as const,
+          reachable: true,
+          reachedGoal: true,
+          waypoints: [startPos, battlementPos],
+          totalDistance: 113,
+        };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, battlementPos);
+    expect(result.reached).toBe(true);
+    expect(queriedSpacings).toContain(null);
+    expect(queriedSpacings[queriedSpacings.length - 1]).toBe(OUTDOOR_FINE_SPACING_M);
+  });
+
+  it("transits outdoor -> indoor -> outdoor through a watchtower to reach a rooftop NPC", async () => {
+    const startPos = makeWorldPos(0x5b9c001f, 76.6, 153.9, 14.0);
+    const roofNpcPos = makeWorldPos(0x5b9c001f, 84.0, 159.1, 29.2);
+    const interiorCell = 0x5b9c0104;
+    const groundDoorCell = 0x5b9c0106;
+    const roofHatchCell = 0x5b9c0107;
+
+    const { ctx, steerGoals } = createNavHarness({
+      startPos,
+      cells: [
+        makeCell(groundDoorCell, 88.5, 152.9, 14.0, [
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 89.0,
+            fy: 152.9,
+            fz: 14.15,
+            traversal: "walk",
+            inwardNormal: { x: -1, y: 0, z: 0 },
+          },
+          { otherCellId: interiorCell, fx: 88.0, fy: 152.9, fz: 14.15, traversal: "walk" },
+        ]),
+        makeCell(interiorCell, 84.0, 156.0, 14.15, [
+          { otherCellId: groundDoorCell, fx: 88.0, fy: 152.9, fz: 14.15, traversal: "walk" },
+          { otherCellId: roofHatchCell, fx: 80.85, fy: 154.4, fz: 29.15, traversal: "walk" },
+        ]),
+        makeCell(roofHatchCell, 80.85, 154.4, 29.0, [
+          { otherCellId: interiorCell, fx: 80.85, fy: 154.4, fz: 29.15, traversal: "walk" },
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 80.85,
+            fy: 154.4,
+            fz: 29.15,
+            traversal: "walk",
+          },
+        ]),
+      ],
+      preview: (req, selfPos) => {
+        if (req.kind === "outdoor-path") {
+          const fromZ = req.from?.coords.z ?? selfPos.coords.z;
+          // Direct ground -> roof fails; ground -> ground entrance and roof -> roof NPC succeed.
+          if (Math.abs(fromZ - req.to.coords.z) > 4.0) {
+            return {
+              kind: "outdoor-path" as const,
+              reachable: false,
+              reachedGoal: false,
+              failureReason: "node-budget-exceeded" as const,
+              waypoints: [],
+              totalDistance: 0,
+            };
+          }
+          return {
+            kind: "outdoor-path" as const,
+            reachable: true,
+            reachedGoal: true,
+            waypoints: [req.from ?? selfPos, req.to],
+            totalDistance: 10,
+          };
+        }
+        if (req.kind === "indoor-path") {
+          return {
+            kind: "indoor-path" as const,
+            reachable: true,
+            waypoints: [selfPos, makeWorldPos(roofHatchCell, 80.85, 154.4, 29.0)],
+            cellIds: [groundDoorCell, interiorCell, roofHatchCell],
+            totalDistance: 25,
+          };
+        }
+        return { kind: "raycast" as const, results: [] };
+      },
+    });
+
+    const result = await navigateToPosition(ctx, roofNpcPos, { arrivalDistance: 3.2 });
+    expect(result.reached).toBe(true);
+    expect(result.reason).toBe("arrived");
+    expect(
+      steerGoals.some(
+        (g) =>
+          (g.kind === "move-to" && g.destination.landblockId === roofHatchCell) ||
+          (g.kind === "follow-path" && g.waypoints.some((w) => w.landblockId === roofHatchCell)),
+      ),
+    ).toBe(true);
   });
 });

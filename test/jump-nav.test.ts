@@ -5,6 +5,8 @@ import {
   collectWalkableComponentToCell,
   DEFAULT_SURFACE_CLEARANCE_M,
   executeJumpChain,
+  isGoalSurface,
+  MAX_GOAL_FLOOR_Z_DELTA_M,
   planJumpChain,
 } from "../src/sdk/jump-nav.js";
 import { makeSelfView, makeTaskContext, makeWorldPos } from "./helpers.js";
@@ -338,5 +340,201 @@ describe("jump-nav vertical surface solver", () => {
     expect(plan?.hops).toHaveLength(2);
     expect(plan?.hops[0]?.takeoff.coords.y).toBeLessThanOrEqual(-61);
     expect(plan?.hops[1]?.target.coords.y).toBeGreaterThan(-68.5);
+  });
+
+  it("uses batch checkJumpReachable to find a stepping-stone chain despite many closer unreachable goal pads", async () => {
+    const startPos = makeWorldPos(0x88020224, 60.0, -30.0, -6.5);
+    const goalCellId = 0x8802024d;
+    const goalTarget = makeWorldPos(goalCellId, 48.0, -60.0, -3.5);
+
+    // 20 unreachable far-side surfaces in the goal cell that used to starve BFS budget.
+    const farUnreachableGoalPads = Array.from({ length: 20 }, (_, i) => ({
+      ...makePad(goalCellId, 48.0 + (i % 5), -58.0 - Math.floor(i / 5), -3.5, 1.0, 1.0),
+      jump: { reachable: false, power: null, landedPosition: null, apexZ: null },
+    }));
+    const reachableGoalDeck = {
+      ...makePad(goalCellId, 48.0, -52.0, -3.5, 3.0, 3.0),
+      jump: { reachable: false, power: null, landedPosition: null, apexZ: null },
+    };
+    const fading1 = {
+      ...makePad(0x880201fa, 54.6, -34.6, -4.9, 1.0, 1.0),
+      jump: { reachable: true, power: 0.72, landedPosition: null, apexZ: -3.2 },
+    };
+    const fading2 = {
+      ...makePad(0x880201fa, 51.0, -44.0, -4.2, 1.0, 1.0),
+      jump: { reachable: false, power: null, landedPosition: null, apexZ: null },
+    };
+
+    let sawBatchFlag = false;
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "walkable-surfaces") {
+        sawBatchFlag = req.checkJumpReachable === true && req.from !== null;
+        return {
+          kind: "walkable-surfaces" as const,
+          surfaces: [...farUnreachableGoalPads, reachableGoalDeck, fading2, fading1],
+          truncated: false,
+        };
+      }
+      if (req.kind === "jump-to") {
+        const fromY = req.from?.coords.y ?? 0;
+        const toY = req.target.coords.y;
+        // fading1 (-34.6) -> fading2 (-44.0) -> reachableGoalDeck (-52.0)
+        if (Math.abs(fromY - -34.6) < 1.5 && Math.abs(toY - -44.0) < 1.5) {
+          return {
+            kind: "jump-to" as const,
+            reachable: true,
+            attempts: 1,
+            power: 0.8,
+            apexZ: -2.8,
+          };
+        }
+        if (Math.abs(fromY - -44.0) < 1.5 && Math.abs(toY - -52.0) < 4.0) {
+          return {
+            kind: "jump-to" as const,
+            reachable: true,
+            attempts: 1,
+            power: 0.85,
+            apexZ: -2.1,
+          };
+        }
+        return {
+          kind: "jump-to" as const,
+          reachable: false,
+          attempts: 1,
+          reason: "out-of-range" as const,
+        };
+      }
+      throw new Error(`Unexpected preview: ${req.kind}`);
+    });
+
+    const ctx = makeTaskContext({ client: { preview } });
+    const plan = await planJumpChain(
+      ctx,
+      startPos,
+      { kind: "cells", cellIds: new Set([goalCellId]), targetPos: goalTarget },
+      { topology: { landblockId: 0x88020000, isOutdoor: false, cells: [] }, maxPreviews: 40 },
+    );
+
+    expect(sawBatchFlag).toBe(true);
+    expect(plan).not.toBeNull();
+    expect(plan?.hops).toHaveLength(3);
+    expect(plan?.hops[0]?.target.coords.y).toBeCloseTo(-34.6, 1);
+    expect(plan?.hops[1]?.target.coords.y).toBeCloseTo(-44.0, 1);
+    expect(plan?.hops[2]?.target.landblockId).toBe(goalCellId);
+    expect(plan?.previewsEvaluated ?? 999).toBeLessThan(20);
+  });
+
+  it("rejects elevated bridge railings above cell floorPoint.z as terminal goal surfaces", () => {
+    const bridgeCell = 0x8802025e;
+    const floorZ = new Map([[bridgeCell, 0.0]]);
+    const goal = {
+      kind: "cells" as const,
+      cellIds: new Set([bridgeCell]),
+      targetPos: makeWorldPos(bridgeCell, 50, -20, 0.0),
+      cellFloorZ: floorZ,
+    };
+
+    const railingPad = makePad(bridgeCell, 50, -20, MAX_GOAL_FLOOR_Z_DELTA_M + 1.4, 0.5, 0.5);
+    const deckPad = makePad(bridgeCell, 50, -20, 0.0, 3.0, 3.0);
+
+    expect(isGoalSurface(railingPad, goal)).toBe(false);
+    expect(isGoalSurface(deckPad, goal)).toBe(true);
+  });
+
+  it("escapes an enclosed furniture pocket inside a goal-component cell via escapeFromCellId", async () => {
+    const tavernCell = 0x880202e0;
+    const hallwayCell = 0x880202eb;
+    let curPos = makeWorldPos(tavernCell, 316.4, -14.5, 0.0);
+    const otherEndBehindBar = {
+      ...makePad(tavernCell, 316.4, -10.5, 0.0, 0.8, 0.8),
+      jump: { reachable: true, power: 0.4, landedPosition: null, apexZ: 1.0 },
+    };
+    const openTavernFloor = {
+      ...makePad(tavernCell, 312.5, -14.5, 0.0, 3.0, 3.0),
+      jump: { reachable: true, power: 0.55, landedPosition: null, apexZ: 1.5 },
+    };
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      landblockId: 0x88020000,
+      isOutdoor: false,
+      cells: [
+        {
+          cellId: tavernCell,
+          origin: { x: 312, y: -14, z: 0 },
+          floorPoint: { x: 312.5, y: -14.5, z: 0 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    };
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ position: curPos })),
+        getSpells: vi.fn(async () => []),
+        getInventory: vi.fn(async () => ({
+          containers: [],
+          mainPack: [],
+          openWorldContainer: null,
+        })),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "walkable-surfaces") {
+            return {
+              kind: "walkable-surfaces" as const,
+              surfaces: [otherEndBehindBar, openTavernFloor],
+              truncated: false,
+            };
+          }
+          if (req.kind === "indoor-path") {
+            // Only the open floor (x < 314) has a walkable path to the hallway; behind-bar (x > 315) is still trapped.
+            const escaped = (req.from?.coords.x ?? 999) < 314;
+            return {
+              kind: "indoor-path" as const,
+              reachable: escaped,
+              waypoints: escaped ? [req.from ?? curPos, req.to] : [],
+              cellIds: escaped ? [tavernCell, hallwayCell] : [],
+              totalDistance: escaped ? 8 : 0,
+            };
+          }
+          if (req.kind === "jump-to") {
+            return {
+              kind: "jump-to" as const,
+              reachable: true,
+              attempts: 1,
+              power: 0.55,
+              apexZ: 1.5,
+            };
+          }
+          throw new Error(`Unexpected preview: ${req.kind}`);
+        }),
+        command: vi.fn(async (cmd: { kind: string; target?: LiveApiSchemas["WorldPosition"] }) => {
+          if (cmd.kind === "jump-to" && cmd.target) {
+            curPos = cmd.target;
+            return {
+              accepted: true,
+              outcome: { kind: "jump", outcome: "landed", position: cmd.target },
+            };
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+
+    const res = await executeJumpChain(
+      ctx,
+      {
+        kind: "cells",
+        cellIds: new Set([tavernCell, hallwayCell]),
+        targetPos: makeWorldPos(hallwayCell, 305.0, -14.5, 0.0),
+        escapeFromCellId: tavernCell,
+      },
+      { topology },
+    );
+
+    expect(res.reached).toBe(true);
+    expect(res.hopsExecuted).toBe(1);
+    expect(curPos.coords.x).toBeCloseTo(312.5, 1);
   });
 });

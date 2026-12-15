@@ -67,7 +67,30 @@ const INDOOR_CORRIDOR_CHUNK = 40;
 const MAX_FOLLOW_PATH_WAYPOINTS = 128;
 const OUTDOOR_MIN_SLOPE_Z = 0.76;
 const OUTDOOR_RELAXED_SLOPE_Z = 0.7;
-const OUTDOOR_SLOPE_TIERS: readonly number[] = [OUTDOOR_MIN_SLOPE_Z, OUTDOOR_RELAXED_SLOPE_Z];
+/**
+ * Slope tiers tried by `outdoor-path`: prefer flatter terrain (`0.76`, then `0.70`) and
+ * fall back to `null` (h3d's retail AC slope limit `~0.664`) for steep outdoor ramps.
+ */
+export const OUTDOOR_SLOPE_TIERS: readonly (number | null)[] = [
+  OUTDOOR_MIN_SLOPE_Z,
+  OUTDOOR_RELAXED_SLOPE_Z,
+  null,
+];
+/** Finer outdoor grid spacing retried when default 2.0m spacing fails on narrow fort/town staircases. */
+export const OUTDOOR_FINE_SPACING_M = 1.0;
+/** Maximum straight-line distance for the `OUTDOOR_FINE_SPACING_M` fallback (keeps overland runs fast). */
+const OUTDOOR_FINE_SPACING_MAX_DIST_M = 160;
+/** Minimum vertical delta between outdoor start and goal before probing building-transit shortcuts. */
+const BUILDING_TRANSIT_MIN_DZ_M = 2.0;
+/** Maximum vertical / horizontal offset between a rooftop/balcony exit portal and an outdoor destination. */
+const BUILDING_TRANSIT_MAX_EXIT_DZ_M = 3.5;
+const BUILDING_TRANSIT_MAX_EXIT_DIST_M = 32.0;
+/** Vertical separation penalty when ranking outdoor entrances (favors ground doors over rooftop turrets). */
+const DOORWAY_VERTICAL_PENALTY = 5.0;
+/** Maximum distinct outdoor entrance cells attempted before giving up on doorway bridging. */
+const MAX_ENTRANCE_CANDIDATES = 4;
+/** Outward offset from doorway `floorCenter` onto the exterior threshold (fits narrow ~2m tower ledges). */
+const DOORWAY_EXTERIOR_OFFSET_M = 1.8;
 const MAX_OUTDOOR_ARRIVAL_RADIUS_M = 16.0;
 /** Proximity threshold for mid-leg `entities_lifecycle` portal detour replans (h3d enforces actual portal clearance via `avoidPortals: true`). */
 export const OUTDOOR_PORTAL_AVOID_RADIUS = 7.5;
@@ -135,10 +158,11 @@ export interface NavIncident {
   elapsedMs: number;
 }
 
-/** Structured h3d failure reason surfaced by `indoor-path` or `outdoor-path`. */
+/** Structured path failure reason surfaced by `indoor-path`, `outdoor-path`, or building threshold bridging. */
 export type PathFailureReason =
   | LiveApiSchemas["IndoorPathFailureReason"]
-  | LiveApiSchemas["OutdoorPathFailureReason"];
+  | LiveApiSchemas["OutdoorPathFailureReason"]
+  | "no-building-entrance";
 
 /** Phase-level timing breakdown for diagnosing navigation bottlenecks and stalls. */
 export interface NavTiming {
@@ -242,6 +266,7 @@ interface NavRuntimeState {
   entityPushRetries: number;
   offMeshRecoveryUsed: boolean;
   frontierApproached: boolean;
+  buildingTransitAttempted: boolean;
   avoidedDoor: { guid: number; reason: BlockedDoorReason } | undefined;
   lastPreplanAt: number;
   lastWatchCheckAt: number;
@@ -419,7 +444,15 @@ function collectOutdoorDoorways(
   return doorways;
 }
 
-/** Compute outdoor distance from `startPos` to an outdoor-facing doorway portal in `destination`'s block. */
+interface OutdoorDoorway {
+  cell: LiveApiSchemas["CellTopologyView"];
+  portal: LiveApiSchemas["CellPortalView"];
+}
+
+/**
+ * Compute outdoor ranking cost from `startPos` to an outdoor-facing doorway portal in `destination`'s block.
+ * Penalizes vertical separation so ground-level courtyard entrances outrank closer-XY rooftop turrets.
+ */
 function doorwayOutdoorDistance(
   startPos: LiveApiSchemas["WorldPosition"],
   destinationBlockId: number,
@@ -430,59 +463,52 @@ function doorwayOutdoorDistance(
     coords: portal.floorCenter,
     rotation: IDENTITY_ROTATION,
   };
-  return worldDistance(startPos, portalWorldPos) ?? Number.POSITIVE_INFINITY;
+  const dist = worldDistance(startPos, portalWorldPos);
+  if (dist === null) return Number.POSITIVE_INFINITY;
+  return dist + Math.abs(portal.floorCenter.z - startPos.coords.z) * DOORWAY_VERTICAL_PENALTY;
 }
 
-/** Find the best walkable outdoor-facing doorway portal in `topology` scored by `score(cell, portal)`. */
-function findBestDoorwayPortal(
+/** Rank walkable outdoor-facing doorway portals in `topology` by ascending `score`, deduplicated per cell. */
+function rankDoorwayPortals(
   topology: LiveApiSchemas["WorldCellsView"],
   score: (
     cell: LiveApiSchemas["CellTopologyView"],
     portal: LiveApiSchemas["CellPortalView"],
   ) => number | null,
-): { cell: LiveApiSchemas["CellTopologyView"]; portal: LiveApiSchemas["CellPortalView"] } | null {
-  let best: {
-    cell: LiveApiSchemas["CellTopologyView"];
-    portal: LiveApiSchemas["CellPortalView"];
-    cost: number;
-  } | null = null;
+): OutdoorDoorway[] {
+  const bestByCell = new Map<number, OutdoorDoorway & { cost: number }>();
   for (const { cell, portal } of collectOutdoorDoorways(topology)) {
     const cost = score(cell, portal);
-    if (cost !== null && (!best || cost < best.cost)) {
-      best = { cell, portal, cost };
+    if (cost === null) continue;
+    const cellKey = toUint32(cell.cellId);
+    const prev = bestByCell.get(cellKey);
+    if (!prev || cost < prev.cost) {
+      bestByCell.set(cellKey, { cell, portal, cost });
     }
   }
-  return best ? { cell: best.cell, portal: best.portal } : null;
+  return [...bestByCell.values()]
+    .sort((a, b) => a.cost - b.cost)
+    .map(({ cell, portal }) => ({ cell, portal }));
 }
 
 /**
  * Fallback doorway lookup for behind-counter NPCs/vendors whose cells are separated by
- * `traversal: "none"` counter portals: rank outdoor doorways by proximity and ask `h3d`'s
+ * `traversal: "none"` counter portals: rank outdoor doorways by 3D-penalized proximity and ask `h3d`'s
  * `indoor-path` preview with `arrivalRadius` so `h3d` remains the single source of truth.
  */
-async function findDoorwayByArrivalRadius(
+async function findDoorwaysByArrivalRadius(
   ctx: TaskContext,
   topology: LiveApiSchemas["WorldCellsView"],
   startPos: LiveApiSchemas["WorldPosition"],
   destination: LiveApiSchemas["WorldPosition"],
   arrivalRadius: number,
   maxDropHeight: number,
-): Promise<{
-  cell: LiveApiSchemas["CellTopologyView"];
-  portal: LiveApiSchemas["CellPortalView"];
-} | null> {
-  const candidates = collectOutdoorDoorways(topology)
-    .map(({ cell, portal }) => ({
-      cell,
-      portal,
-      cost: doorwayOutdoorDistance(startPos, destination.landblockId, portal),
-    }))
-    .sort((a, b) => a.cost - b.cost);
-  const checkedCells = new Set<number>();
+): Promise<OutdoorDoorway[]> {
+  const candidates = rankDoorwayPortals(topology, (_cell, portal) =>
+    doorwayOutdoorDistance(startPos, destination.landblockId, portal),
+  );
+  const reachable: OutdoorDoorway[] = [];
   for (const candidate of candidates) {
-    const cellKey = toUint32(candidate.cell.cellId);
-    if (checkedCells.has(cellKey)) continue;
-    checkedCells.add(cellKey);
     if (
       await canReachIndoorWithArrivalRadius(
         ctx,
@@ -492,10 +518,11 @@ async function findDoorwayByArrivalRadius(
         maxDropHeight,
       )
     ) {
-      return { cell: candidate.cell, portal: candidate.portal };
+      reachable.push(candidate);
+      if (reachable.length >= MAX_ENTRANCE_CANDIDATES) break;
     }
   }
-  return null;
+  return reachable;
 }
 
 async function bridgeThresholdIfNeeded(
@@ -572,7 +599,7 @@ async function bridgeThresholdIfNeeded(
   if (!topology) return null;
 
   if (!startIndoor && goalIndoor) {
-    let entrance = findBestDoorwayPortal(topology, (cell, portal) => {
+    let entrances = rankDoorwayPortals(topology, (cell, portal) => {
       if (
         !findIndoorCellCorridor(topology.cells, cell.cellId, destination.landblockId, maxDropHeight)
       ) {
@@ -581,8 +608,8 @@ async function bridgeThresholdIfNeeded(
       return doorwayOutdoorDistance(startPos, destination.landblockId, portal);
     });
     const arrivalRadius = options.arrivalDistance ?? 0;
-    if (!entrance && arrivalRadius > 0) {
-      entrance = await findDoorwayByArrivalRadius(
+    if (entrances.length === 0 && arrivalRadius > 0) {
+      entrances = await findDoorwaysByArrivalRadius(
         ctx,
         topology,
         startPos,
@@ -591,71 +618,88 @@ async function bridgeThresholdIfNeeded(
         maxDropHeight,
       );
     }
-    if (!entrance) return null;
-
-    const normal = entrance.portal.inwardNormal ?? null;
-    const exteriorPos = makeOutdoorBlockPos(
-      destination.landblockId,
-      entrance.portal.floorCenter.x + (normal ? -normal.x * 2.2 : 0),
-      entrance.portal.floorCenter.y + (normal ? -normal.y * 2.2 : 0),
-      entrance.portal.floorCenter.z,
-    );
-    const approach = await navigateToPosition(ctx, exteriorPos, {
-      ...bridgeOptions,
-      arrivalDistance: 1.0,
-    });
-    if (!approach.reached) return approach;
+    if (entrances.length === 0) return null;
 
     const doorPolicy = options.doorPolicy ?? DEFAULT_DOOR_POLICY;
-    const entrancePortalPos: LiveApiSchemas["WorldPosition"] = {
-      landblockId: entrance.cell.cellId,
-      coords: entrance.portal.floorCenter,
-      rotation: IDENTITY_ROTATION,
-    };
-    await openNearbyClosedDoors(ctx, 4.5, doorPolicy, {
-      kind: "near-point",
-      pos: entrancePortalPos,
-      maxDistance: 2.2,
-    });
-    const insideCoords = normal
-      ? {
-          x: entrance.portal.floorCenter.x + normal.x * 2.5,
-          y: entrance.portal.floorCenter.y + normal.y * 2.5,
-          z: entrance.portal.floorCenter.z,
+    let lastFailure: NavigateResult | null = null;
+    for (const entrance of entrances.slice(0, MAX_ENTRANCE_CANDIDATES)) {
+      const normal = entrance.portal.inwardNormal ?? null;
+      const exteriorPos = makeOutdoorBlockPos(
+        destination.landblockId,
+        entrance.portal.floorCenter.x + (normal ? -normal.x * DOORWAY_EXTERIOR_OFFSET_M : 0),
+        entrance.portal.floorCenter.y + (normal ? -normal.y * DOORWAY_EXTERIOR_OFFSET_M : 0),
+        entrance.portal.floorCenter.z,
+      );
+      const approach = await navigateToPosition(ctx, exteriorPos, {
+        ...bridgeOptions,
+        arrivalDistance: 1.0,
+      });
+      if (!approach.reached) {
+        if (
+          approach.reason === "spotted-target" ||
+          approach.reason === "teleported" ||
+          approach.reason === "blocked-by-hostiles"
+        ) {
+          return approach;
         }
-      : resolveCellFloorPosition(entrance.cell).coords;
-    const stepInsideGoal = {
-      kind: "move-to" as const,
-      destination: {
-        landblockId: entrance.cell.cellId,
-        coords: insideCoords,
-        rotation: IDENTITY_ROTATION,
-      },
-      arrivalDistance: 1.0,
-      finalHeading: null,
-      gait,
-    };
-    const stepRes = await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
-    if (
-      stepRes.outcome !== "arrived" &&
-      stepRes.stuckDetail?.reason === "closed-door" &&
-      stepRes.stuckDetail.blockingEntity
-    ) {
-      const opened = await openOrPickDoor(ctx, stepRes.stuckDetail.blockingEntity, doorPolicy);
-      if (opened) {
-        await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
+        if (!lastFailure || approach.reason !== "no-path") {
+          lastFailure = approach;
+        }
+        continue;
       }
+
+      const entrancePortalPos: LiveApiSchemas["WorldPosition"] = {
+        landblockId: entrance.cell.cellId,
+        coords: entrance.portal.floorCenter,
+        rotation: IDENTITY_ROTATION,
+      };
+      await openNearbyClosedDoors(ctx, 4.5, doorPolicy, {
+        kind: "near-point",
+        pos: entrancePortalPos,
+        maxDistance: 2.2,
+      });
+      const insideCoords = normal
+        ? {
+            x: entrance.portal.floorCenter.x + normal.x * 2.5,
+            y: entrance.portal.floorCenter.y + normal.y * 2.5,
+            z: entrance.portal.floorCenter.z,
+          }
+        : resolveCellFloorPosition(entrance.cell).coords;
+      const stepInsideGoal = {
+        kind: "move-to" as const,
+        destination: {
+          landblockId: entrance.cell.cellId,
+          coords: insideCoords,
+          rotation: IDENTITY_ROTATION,
+        },
+        arrivalDistance: 1.0,
+        finalHeading: null,
+        gait,
+      };
+      const stepRes = await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
+      if (
+        stepRes.outcome !== "arrived" &&
+        stepRes.stuckDetail?.reason === "closed-door" &&
+        stepRes.stuckDetail.blockingEntity
+      ) {
+        const opened = await openOrPickDoor(ctx, stepRes.stuckDetail.blockingEntity, doorPolicy);
+        if (opened) {
+          await runSteer(ctx, stepInsideGoal, stuckTimeoutMs, 10_000);
+        }
+      }
+      const afterSelf = await ctx.client.getSelf(ctx.signal);
+      if (afterSelf.position && isIndoorLandblock(afterSelf.position.landblockId)) {
+        return navigateToPosition(ctx, destination, options);
+      }
+      lastFailure = {
+        reached: false,
+        reason: "stuck",
+        steps: approach.steps + 1,
+        completedDestinations: 0,
+        finalDistance: null,
+      };
     }
-    const afterSelf = await ctx.client.getSelf(ctx.signal);
-    return afterSelf.position && isIndoorLandblock(afterSelf.position.landblockId)
-      ? navigateToPosition(ctx, destination, options)
-      : {
-          reached: false,
-          reason: "stuck",
-          steps: approach.steps + 1,
-          completedDestinations: 0,
-          finalDistance: null,
-        };
+    return lastFailure;
   }
 
   // Indoor -> Outdoor: navigate indoors to nearest walkable exit portal, then step outside.
@@ -751,10 +795,12 @@ async function planLeg(
     maxDropHeight: number;
   },
 ): Promise<PlannedLeg> {
-  // Indoor destination while still outdoors (e.g. bridgeThresholdIfNeeded found no doorway):
-  // never pass an indoor WorldPosition to outdoor-path (h3d rejects it with 400).
+  // Never pass an indoor WorldPosition to outdoor-path (h3d rejects it with 400) or vice versa.
   if (params.indoor && !isIndoorLandblock(selfPos.landblockId)) {
-    return { kind: "unreachable", reason: "no-path", engineFailureReason: "goal-unreachable" };
+    return { kind: "unreachable", reason: "no-path", engineFailureReason: "no-building-entrance" };
+  }
+  if (!params.indoor && isIndoorLandblock(selfPos.landblockId)) {
+    return { kind: "unreachable", reason: "no-path" };
   }
   if (params.indoor && isIndoorLandblock(selfPos.landblockId)) {
     const fullCorridor = params.topology
@@ -856,7 +902,7 @@ async function planLeg(
       ? Math.min(MAX_OUTDOOR_ARRIVAL_RADIUS_M, params.arrivalRadius)
       : null;
 
-  const queryOutdoorPath = (minSlopeNormalZ: number | null) =>
+  const queryOutdoorPath = (minSlopeNormalZ: number | null, spacing: number | null = null) =>
     ctx.client.preview(
       {
         kind: "outdoor-path",
@@ -866,7 +912,7 @@ async function planLeg(
         avoidPortals: true,
         avoidPositions: avoidPositions.length > 0 ? [...avoidPositions] : null,
         clearanceRadius: null,
-        spacing: null,
+        spacing,
         minSlopeNormalZ,
         includeDynamicDoors: true,
       },
@@ -876,7 +922,7 @@ async function planLeg(
   let preview: Awaited<ReturnType<typeof queryOutdoorPath>> | null = null;
   let safeFrontier: LiveApiSchemas["WorldPosition"][] | null = null;
   for (const slopeZ of OUTDOOR_SLOPE_TIERS) {
-    preview = await queryOutdoorPath(slopeZ);
+    preview = await queryOutdoorPath(slopeZ, null);
     if (
       preview.kind !== "outdoor-path" ||
       preview.reachable ||
@@ -888,6 +934,24 @@ async function planLeg(
     // march into steeper terrain on a relaxed fallback.
     if (safeFrontier === null && preview.waypoints.length > 0) {
       safeFrontier = preview.waypoints;
+    }
+  }
+  // Retry short/elevated outdoor legs with finer 1.0m grid spacing when 2.0m steps over narrow stairs.
+  if (
+    preview?.kind === "outdoor-path" &&
+    !preview.reachable &&
+    (preview.blockedByDoor === null || preview.blockedByDoor === undefined)
+  ) {
+    const directDist = worldDistance(selfPos, destination);
+    if (directDist !== null && directDist <= OUTDOOR_FINE_SPACING_MAX_DIST_M) {
+      const finePreview = await queryOutdoorPath(null, OUTDOOR_FINE_SPACING_M);
+      if (
+        finePreview.kind === "outdoor-path" &&
+        (finePreview.reachable ||
+          (finePreview.blockedByDoor !== null && finePreview.blockedByDoor !== undefined))
+      ) {
+        preview = finePreview;
+      }
     }
   }
   if (preview?.kind !== "outdoor-path") {
@@ -1363,7 +1427,12 @@ async function tryHorizonPreplan(
     ? (state.route.remainingDestinations[0] as LiveApiSchemas["WorldPosition"])
     : state.route.destination;
   const nextIndoor = isIndoorLandblock(nextDest.landblockId);
-  if (nextIndoor !== state.route.indoor) return null;
+  if (
+    nextIndoor !== state.route.indoor ||
+    isIndoorLandblock(midSelf.position.landblockId) !== nextIndoor
+  ) {
+    return null;
+  }
 
   const nextLeg = await planLegTracked(
     ctx,
@@ -1778,6 +1847,237 @@ async function executePathLeg(
 }
 
 /**
+ * Resolve the outdoor landing position outside a building exit portal. For vertical doors, steps
+ * outward along `-inwardNormal`; for horizontal rooftop hatches (`inwardNormal === null`), picks
+ * the closest flat outdoor surface at deck elevation (`±0.5m`) to avoid parapet walls and stairwell holes.
+ */
+async function resolveRoofExitPosition(
+  ctx: TaskContext,
+  destinationBlockId: number,
+  exit: OutdoorDoorway,
+  floorCenterOutdoor: LiveApiSchemas["WorldPosition"],
+): Promise<LiveApiSchemas["WorldPosition"]> {
+  const normal = exit.portal.inwardNormal ?? null;
+  if (normal) {
+    return makeOutdoorBlockPos(
+      destinationBlockId,
+      exit.portal.floorCenter.x - normal.x * DOORWAY_EXTERIOR_OFFSET_M,
+      exit.portal.floorCenter.y - normal.y * DOORWAY_EXTERIOR_OFFSET_M,
+      exit.portal.floorCenter.z,
+    );
+  }
+  const deckSurfaces = await ctx.client
+    .preview(
+      {
+        kind: "walkable-surfaces",
+        center: floorCenterOutdoor,
+        cellIds: null,
+        radius: 6,
+        minZOffset: -0.5,
+        maxZOffset: 0.5,
+        clearanceRadius: 0.35,
+        limit: 10,
+        checkJumpReachable: false,
+        from: null,
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+  if (deckSurfaces?.kind === "walkable-surfaces") {
+    const bestDeck = deckSurfaces.surfaces
+      .filter((s) => !isIndoorLandblock(s.position.landblockId))
+      .sort(
+        (a, b) =>
+          distance3d(a.position.coords, exit.portal.floorCenter) -
+          distance3d(b.position.coords, exit.portal.floorCenter),
+      )[0];
+    if (bestDeck) {
+      return bestDeck.position;
+    }
+  }
+  return floorCenterOutdoor;
+}
+
+/**
+ * Outdoor -> Indoor -> Outdoor building-transit fallback for rooftop/balcony destinations
+ * unreachable by outdoor terrain alone (e.g. a vendor on a watchtower roof accessed via an
+ * interior spiral staircase and rooftop hatch).
+ */
+async function tryOutdoorBuildingTransit(
+  ctx: TaskContext,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  options: NavigateOptions,
+  cfg: NavRunConfig,
+): Promise<
+  | { kind: "no-cells" }
+  | { kind: "no-route" }
+  | { kind: "transited" }
+  | { kind: "terminal"; result: NavigateResult }
+> {
+  const topology = await ctx.client
+    .getWorldCells({ landblock: destination.landblockId }, ctx.signal)
+    .catch(() => null);
+  if (!topology || topology.cells.length === 0) {
+    return { kind: "no-cells" };
+  }
+
+  const allDoorways = collectOutdoorDoorways(topology);
+  const exitCandidates = rankDoorwayPortals(topology, (cell, portal) => {
+    if (Math.abs(portal.floorCenter.z - destination.coords.z) > BUILDING_TRANSIT_MAX_EXIT_DZ_M) {
+      return null;
+    }
+    const exitWorldPos = makeOutdoorBlockPos(
+      destination.landblockId,
+      portal.floorCenter.x,
+      portal.floorCenter.y,
+      portal.floorCenter.z,
+    );
+    const dist = worldDistance(exitWorldPos, destination);
+    if (dist === null || dist > BUILDING_TRANSIT_MAX_EXIT_DIST_M) return null;
+    const exitCellId = toUint32(cell.cellId);
+    const exitDzFromSelf = Math.abs(portal.floorCenter.z - selfPos.coords.z);
+    // Require a distinct entrance portal closer to our current elevation connected indoors to `cell`.
+    const hasLowerEntrance = allDoorways.some(
+      (entry) =>
+        toUint32(entry.cell.cellId) !== exitCellId &&
+        Math.abs(entry.portal.floorCenter.z - selfPos.coords.z) < exitDzFromSelf - 1.5 &&
+        findIndoorCellCorridor(topology.cells, entry.cell.cellId, exitCellId, cfg.maxDropHeight) !==
+          null,
+    );
+    return hasLowerEntrance ? dist : null;
+  });
+
+  if (exitCandidates.length === 0) {
+    return { kind: "no-route" };
+  }
+
+  const arrivalRadius =
+    cfg.arrivalDistance > 0 ? Math.min(MAX_OUTDOOR_ARRIVAL_RADIUS_M, cfg.arrivalDistance) : null;
+  const {
+    nextDestinations: _omittedNext,
+    fallbackArrivalDistance: _omittedFallback,
+    ...transitOptions
+  } = options;
+
+  for (const exit of exitCandidates.slice(0, 3)) {
+    const normal = exit.portal.inwardNormal ?? null;
+    const floorCenterOutdoor = makeOutdoorBlockPos(
+      destination.landblockId,
+      exit.portal.floorCenter.x,
+      exit.portal.floorCenter.y,
+      exit.portal.floorCenter.z,
+    );
+    const exitOutdoorPos = await resolveRoofExitPosition(
+      ctx,
+      destination.landblockId,
+      exit,
+      floorCenterOutdoor,
+    );
+
+    const previewRoof = async (spacing: number | null) =>
+      ctx.client
+        .preview(
+          {
+            kind: "outdoor-path",
+            from: exitOutdoorPos,
+            to: destination,
+            arrivalRadius,
+            avoidPortals: true,
+            avoidPositions: null,
+            clearanceRadius: null,
+            spacing,
+            minSlopeNormalZ: null,
+            includeDynamicDoors: true,
+          },
+          ctx.signal,
+        )
+        .catch(() => null);
+
+    let roofPreview = await previewRoof(null);
+    if (roofPreview?.kind === "outdoor-path" && !roofPreview.reachable) {
+      roofPreview = await previewRoof(OUTDOOR_FINE_SPACING_M);
+    }
+    if (roofPreview?.kind !== "outdoor-path" || !roofPreview.reachable) {
+      continue;
+    }
+
+    // Reuse `navigateToPosition` to the indoor exit cell: `bridgeThresholdIfNeeded` automatically
+    // picks the closest ground-level entrance, enters, and climbs the interior corridor to `exit`.
+    const indoorClimb = await navigateToPosition(ctx, resolveCellFloorPosition(exit.cell), {
+      ...transitOptions,
+      arrivalDistance: 1.5,
+    });
+    if (!indoorClimb.reached) {
+      if (
+        indoorClimb.reason === "spotted-target" ||
+        indoorClimb.reason === "teleported" ||
+        indoorClimb.reason === "blocked-by-hostiles"
+      ) {
+        return { kind: "terminal", result: indoorClimb };
+      }
+      continue;
+    }
+
+    const exitPortalPos: LiveApiSchemas["WorldPosition"] = {
+      landblockId: exit.cell.cellId,
+      coords: exit.portal.floorCenter,
+      rotation: IDENTITY_ROTATION,
+    };
+    await openNearbyClosedDoors(ctx, 4.5, cfg.doorPolicy, {
+      kind: "near-point",
+      pos: exitPortalPos,
+      maxDistance: 2.2,
+    });
+
+    // Step through the rooftop door or horizontal stairwell hatch onto the flat outdoor deck.
+    const stepTargets: LiveApiSchemas["WorldPosition"][] = normal
+      ? [
+          makeOutdoorBlockPos(
+            destination.landblockId,
+            exit.portal.floorCenter.x - normal.x * 3.0,
+            exit.portal.floorCenter.y - normal.y * 3.0,
+            exit.portal.floorCenter.z,
+          ),
+        ]
+      : [floorCenterOutdoor, exitOutdoorPos];
+    for (const stepTarget of stepTargets) {
+      await runSteer(
+        ctx,
+        {
+          kind: "move-to",
+          destination: stepTarget,
+          arrivalDistance: 0.9,
+          finalHeading: null,
+          gait: cfg.gait,
+        },
+        cfg.stuckTimeoutMs,
+        8_000,
+      );
+      const afterStep = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      if (
+        afterStep?.position &&
+        !isIndoorLandblock(afterStep.position.landblockId) &&
+        Math.abs(afterStep.position.coords.z - exit.portal.floorCenter.z) <= 2.5
+      ) {
+        // For horizontal hatches, finish stepping onto `exitOutdoorPos` (flat roof deck) if we
+        // only crossed the hatch rim so rooftop `outdoor-path` doesn't snap onto a perimeter parapet.
+        if (
+          !normal &&
+          stepTarget === floorCenterOutdoor &&
+          distance3d(afterStep.position.coords, exitOutdoorPos.coords) > 1.0
+        ) {
+          continue;
+        }
+        return { kind: "transited" };
+      }
+    }
+  }
+
+  return { kind: "no-route" };
+}
+
+/**
  * Navigate to any `WorldPosition` (indoor, outdoor, or across a building/cave doorway)
  * using `h3d`'s native `indoor-path` / `outdoor-path` + continuous streaming `follow-path`
  * steering with lookahead horizon `hot-swap` and optional PVS entity watching.
@@ -1869,6 +2169,7 @@ export async function navigateToPosition(
       entityPushRetries: 0,
       offMeshRecoveryUsed: false,
       frontierApproached: false,
+      buildingTransitAttempted: false,
       avoidedDoor: undefined,
       lastPreplanAt: 0,
       lastWatchCheckAt: Date.now(),
@@ -2017,6 +2318,32 @@ export async function navigateToPosition(
           continue;
         }
       }
+      // Outdoor -> Indoor -> Outdoor building transit (e.g. rooftop/balcony NPCs reachable only
+      // by entering a ground-floor doorway, climbing interior stairs, and stepping onto the roof).
+      if (
+        !state.route.indoor &&
+        !state.runtime.buildingTransitAttempted &&
+        Math.abs(state.route.destination.coords.z - self.position.coords.z) >=
+          BUILDING_TRANSIT_MIN_DZ_M
+      ) {
+        const transit = await tryOutdoorBuildingTransit(
+          ctx,
+          self.position,
+          state.route.destination,
+          options,
+          state.cfg,
+        );
+        if (transit.kind !== "no-cells") {
+          state.runtime.buildingTransitAttempted = true;
+        }
+        if (transit.kind === "transited") {
+          state.runtime.frontierApproached = false;
+          continue;
+        }
+        if (transit.kind === "terminal") {
+          return transit.result;
+        }
+      }
       // When outdoor-path returns a closest-frontier approach prefix for an unreachable target
       // (e.g. peak lip or pinch), walk to the frontier once before escalating so the Brain is
       // positioned right at the boundary.
@@ -2053,7 +2380,8 @@ export async function navigateToPosition(
       }
       if (
         leg.reason === "no-path" &&
-        leg.engineFailureReason === "goal-unreachable" &&
+        (leg.engineFailureReason === "goal-unreachable" ||
+          leg.engineFailureReason === "no-building-entrance") &&
         options.fallbackArrivalDistance !== undefined &&
         options.fallbackArrivalDistance > arrivalDistance
       ) {
@@ -2089,12 +2417,23 @@ export async function navigateToPosition(
     if (pathOutcome === "replan") continue;
     if (pathOutcome !== "completed") return pathOutcome;
     if (leg.isFinal) {
-      if (advanceDestinationQueue(state)) continue;
-      state.route.completedDestinations++;
       const endSelf = await ctx.client.getSelf(ctx.signal);
       const finalDist = endSelf.position
         ? worldDistance(endSelf.position, state.route.destination)
         : null;
+      const finalZDelta = endSelf.position
+        ? Math.abs(endSelf.position.coords.z - state.route.destination.coords.z)
+        : 0;
+      if (
+        finalDist !== null &&
+        finalDist > Math.max(state.cfg.arrivalDistance + 2.0, 4.0) &&
+        finalZDelta > 2.0
+      ) {
+        // Slipped off an elevated walkway/roof mid-leg; replan instead of falsely reporting arrival.
+        continue;
+      }
+      if (advanceDestinationQueue(state)) continue;
+      state.route.completedDestinations++;
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: finalDist });
     }
   }
@@ -2144,7 +2483,12 @@ export async function navigateToEntity(
       ? worldDistance(initialSelf.position, target.position)
       : null;
 
-  if (directDist !== null && directDist <= 18) {
+  if (
+    directDist !== null &&
+    directDist <= 18 &&
+    initialSelf.position &&
+    Math.abs(initialSelf.position.coords.z - target.position.coords.z) <= 2.5
+  ) {
     const directSteer = await runSteer(
       ctx,
       { kind: "approach", target: target.guid, arrivalDistance, gait },
@@ -2270,6 +2614,92 @@ async function waitForPortalTransition(
   return false;
 }
 
+/**
+ * Try a high-arc `jump-to` onto a nearby elevated portal pedestal (e.g. Hunter's Leap raised stone
+ * platform where `outdoor-path` hits `node-budget-exceeded`). If blocked against the vertical wall,
+ * steps back ~2.5m away from the portal and retries once.
+ */
+async function tryJumpOntoElevatedPortal(
+  ctx: TaskContext,
+  portalGuid: number,
+): Promise<"teleported" | "landed" | "failed"> {
+  const [self, portal] = await Promise.all([
+    ctx.client.getSelf(ctx.signal).catch(() => null),
+    ctx.client.getEntityDetail(portalGuid, undefined, ctx.signal).catch(() => null),
+  ]);
+  const selfPos = self?.position;
+  const portalPos = portal?.position;
+  if (!selfPos || !portalPos) return "failed";
+
+  const dx = portalPos.coords.x - selfPos.coords.x;
+  const dy = portalPos.coords.y - selfPos.coords.y;
+  const dz = portalPos.coords.z - selfPos.coords.z;
+  const horizDist = Math.hypot(dx, dy);
+  if (
+    landblockBlock(selfPos.landblockId) !== landblockBlock(portalPos.landblockId) ||
+    horizDist > 15 ||
+    dz < 0.3 ||
+    dz > 4.5
+  ) {
+    return "failed";
+  }
+
+  const attemptJump = async (): Promise<"teleported" | "landed" | "blocked" | "failed"> => {
+    const res = await ctx.client
+      .command(
+        { kind: "jump-to", target: portalPos, normal: null, power: null },
+        { until: "settled", timeoutMs: 8_000 },
+        ctx.signal,
+      )
+      .catch(() => null);
+    if (res?.outcome?.kind !== "jump") return "failed";
+    if (res.outcome.outcome === "teleported" || res.outcome.outcome === "landed") {
+      return res.outcome.outcome;
+    }
+    if (
+      res.outcome.outcome === "rejected-unreachable" &&
+      res.outcome.unreachableReason === "blocked"
+    ) {
+      return "blocked";
+    }
+    return "failed";
+  };
+
+  const first = await attemptJump();
+  if (first === "teleported" || first === "landed") return first;
+  if (first !== "blocked" || horizDist <= 0.25) return "failed";
+
+  // Pressed against the vertical pedestal face: step back ~2.5m and retry once.
+  const stepBack = 2.5;
+  const stepDx = (-dx / horizDist) * stepBack;
+  const stepDy = (-dy / horizDist) * stepBack;
+  const backPos = isIndoorLandblock(selfPos.landblockId)
+    ? {
+        landblockId: selfPos.landblockId,
+        coords: {
+          x: selfPos.coords.x + stepDx,
+          y: selfPos.coords.y + stepDy,
+          z: selfPos.coords.z,
+        },
+        rotation: selfPos.rotation,
+      }
+    : offsetOutdoorPosition(selfPos, stepDx, stepDy, selfPos.coords.z);
+  await runSteer(
+    ctx,
+    {
+      kind: "move-to",
+      destination: backPos,
+      arrivalDistance: 0.8,
+      gait: "run",
+      finalHeading: null,
+    },
+    1_500,
+    3_000,
+  );
+  const retry = await attemptJump();
+  return retry === "teleported" || retry === "landed" ? retry : "failed";
+}
+
 /** Navigate to a portal entity, use it if walking near it didn't auto-portal, and wait for `in-world`. */
 export async function enterPortal(
   ctx: TaskContext,
@@ -2296,11 +2726,18 @@ export async function enterPortal(
     return { entered: settled, reason: settled ? "teleported" : "portal-timeout" };
   }
   if (!nav.reached) {
-    return {
-      entered: false,
-      reason: nav.reason,
-      ...(nav.engineFailureReason ? { detail: nav.engineFailureReason } : {}),
-    };
+    const jumpResult = await tryJumpOntoElevatedPortal(ctx, portalGuid);
+    if (jumpResult === "teleported") {
+      const settled = await waitForPortalTransition(ctx, beforeBlock);
+      return { entered: settled, reason: settled ? "teleported" : "portal-timeout" };
+    }
+    if (jumpResult !== "landed") {
+      return {
+        entered: false,
+        reason: nav.reason,
+        ...(nav.engineFailureReason ? { detail: nav.engineFailureReason } : {}),
+      };
+    }
   }
 
   const midSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);

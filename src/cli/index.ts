@@ -415,6 +415,7 @@ function printHelp(): void {
       "",
       "Communication & HUD:",
       "  say <message> [--local | --fellowship | --tell <name>]  Reply to player (default --local) or fellowship",
+      "  server-cmd <command>                                    Send a server chat command (/cmd, @cmd, or bare cmd)",
       "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
       "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
       "  hud clear-markers [namespace]                           Clear 3D HUD markers",
@@ -880,6 +881,18 @@ async function main(): Promise<void> {
       ) as LiveApiSchemas["UiPrintStyle"];
       const res = await client.uiPrint(message, style);
       printJson({ ok: res.accepted, channel: "local", message });
+      return;
+    }
+
+    case "server-cmd": {
+      const command = positional.join(" ").trim();
+      if (!command) {
+        throw new Error('Usage: ./bot server-cmd "<command>" (accepts /cmd, @cmd, or bare cmd)');
+      }
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const res = await client.serverCommand(command);
+      printJson({ ok: res.accepted, command });
       return;
     }
 
