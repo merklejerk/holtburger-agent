@@ -59,6 +59,27 @@ export function forwardUnit2d(rotation: LiveApiSchemas["Quaternion"]): { x: numb
 }
 
 /**
+ * Returns true when `point` falls inside any resident indoor EnvCell's 10m x 10m planar box
+ * on the same floor band (`|floorZ - point.z| <= 2m`).
+ */
+export function hasIndoorCellAt(
+  cells: readonly LiveApiSchemas["CellTopologyView"][],
+  point: LiveApiSchemas["Vector3"],
+): boolean {
+  for (const cell of cells) {
+    const anchor = cell.floorPoint ?? cell.origin;
+    if (
+      Math.abs(point.x - cell.origin.x) <= INDOOR_CELL_HALF_EXTENT_M &&
+      Math.abs(point.y - cell.origin.y) <= INDOOR_CELL_HALF_EXTENT_M &&
+      Math.abs(point.z - anchor.z) <= INDOOR_FLOOR_Z_BAND_M
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Resolve the indoor EnvCell ID containing `(point.x, point.y, point.z)` from a `/v1/world/cells` list.
  * Prefers cells whose 10m x 10m box contains `(x, y)` on the same floor band (`|floorZ - z| <= 2m`),
  * then picks the closest cell center (`floorPoint ?? origin`). Falls back to `fallbackCellId ?? null`.

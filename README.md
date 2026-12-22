@@ -8,7 +8,7 @@ Instead of asking an LLM to drive 10–20 Hz combat or pathing turn-by-turn, `ho
 
 [![Holtburger AI driven Lady Aerfalle (low) quest run](https://img.youtube.com/vi/_LCPiZNpXQ4/maxresdefault.jpg)](https://www.youtube.com/live/_LCPiZNpXQ4)
 
-*Live end-to-end [Lady Aerfalle (low) quest run](https://www.youtube.com/live/_LCPiZNpXQ4) driven autonomously by `holtburger-agent` on `h3d`.*
+_Live end-to-end [Lady Aerfalle (low) quest run](https://www.youtube.com/live/_LCPiZNpXQ4) driven autonomously by `holtburger-agent` on `h3d`._
 
 ## Architecture (Brain vs. Spine)
 

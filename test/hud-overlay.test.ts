@@ -10,6 +10,7 @@ import {
   buildMetricRulerMarkers,
   HUD_MARKER_CAPACITY,
   HUD_MARKER_CHUNK_SIZE,
+  INDOOR_POLYLINE_MAX_STEP_M,
   type OverlayMarkerInput,
   RULER_COLORS,
   resolveOverlayMarkers,
@@ -32,9 +33,10 @@ function makeCell(
 }
 
 describe("HUD overlay helpers", () => {
-  it("resolves ergonomic overlay markers with per-point indoor EnvCell IDs", () => {
+  it("resolves ergonomic overlay markers with per-point indoor EnvCell IDs and auto-subdivides long indoor polylines", () => {
     const cells = [
       makeCell(0x880202c0, { x: 240, y: -20, z: 0 }, { x: 237.6, y: -17.4, z: 0 }),
+      makeCell(0x880202b3, { x: 230, y: -20, z: 0 }, { x: 230, y: -17.4, z: 0 }),
       makeCell(0x880202ac, { x: 220, y: -20, z: 0 }, { x: 220, y: -20, z: 0 }),
     ];
 
@@ -67,8 +69,13 @@ describe("HUD overlay helpers", () => {
     expect(poly?.namespace).toBe("roost");
     expect(poly?.ttlMs).toBeNull();
     if (poly?.geometry.shape !== "polyline") throw new Error("expected polyline");
+    // 18.2m indoor segment subdivides at <= INDOOR_POLYLINE_MAX_STEP_M so intermediate EnvCell 0x880202B3 stays resident.
+    expect(poly.geometry.points.length).toBeGreaterThanOrEqual(
+      Math.ceil(18 / INDOOR_POLYLINE_MAX_STEP_M) + 1,
+    );
     expect(poly.geometry.points[0]?.landblockId).toBe(0x880202c0);
-    expect(poly.geometry.points[1]?.landblockId).toBe(0x880202ac);
+    expect(poly.geometry.points.some((p) => p.landblockId === 0x880202b3)).toBe(true);
+    expect(poly.geometry.points.at(-1)?.landblockId).toBe(0x880202ac);
 
     const ring = resolved[1];
     if (ring?.geometry.shape !== "ring") throw new Error("expected ring");
@@ -77,30 +84,43 @@ describe("HUD overlay helpers", () => {
     expect(ring.geometry.depthTest).toBe(true);
   });
 
-  it("builds a color-coded metric ruler pointing along the player's facing direction and respects capacity", () => {
-    // Facing -X (west): w = cos(45deg), z = sin(45deg) -> forward (-1, 0)
+  it("builds crossbar metric ruler with wall-aware axis direction and respects capacity", () => {
+    const cells = [
+      makeCell(0x880202c0, { x: 240, y: -20, z: 0 }),
+      makeCell(0x880202c5, { x: 240, y: -30, z: 0 }),
+      makeCell(0x880202b3, { x: 230, y: -20, z: 0 }),
+    ];
+    // Facing -X (west): w = cos(45deg), z = sin(45deg) -> forward (-1, 0), wall to +Y, open cells to -Y.
     const built = buildMetricRulerMarkers({
       origin: { x: 239.0, y: -16.5, z: 0 },
       landblockId: 0x880202c0,
       rotation: { w: Math.SQRT1_2, x: 0, y: 0, z: Math.SQRT1_2 },
-      axes: "x",
+      cells,
+      axes: "xy",
       length: 10,
       step: 1,
       majorStep: 5,
       superMajorStep: 10,
     });
 
+    expect(built.mode).toBe("ruler");
     expect(built.xDir).toBe(-1);
+    expect(built.yDir).toBe(-1);
     expect(built.truncated).toBe(false);
-    // 1 origin + 1 spine + 10 tick rings
-    expect(built.markers).toHaveLength(12);
+    // 1 origin + 2 spines + 20 crossbar ticks
+    expect(built.markers).toHaveLength(23);
 
     const tick5 = built.markers.find((m) => m.id === "tick-x-5");
     const tick10 = built.markers.find((m) => m.id === "tick-x-10");
     expect(tick5?.color).toEqual(RULER_COLORS.major);
     expect(tick10?.color).toEqual(RULER_COLORS.superMajor);
-    if (tick10?.geometry.shape !== "ring") throw new Error("expected ring");
-    expect(tick10.geometry.position.coords.x).toBeCloseTo(229.0, 3);
+    if (tick10?.geometry.shape !== "polyline") throw new Error("expected crossbar polyline");
+    expect(tick10.geometry.points).toHaveLength(2);
+    const [p0, p1] = tick10.geometry.points;
+    if (!p0 || !p1) throw new Error("expected 2 crossbar endpoints");
+    expect(p0.coords.x).toBeCloseTo(229.0, 3);
+    expect(p1.coords.x).toBeCloseTo(229.0, 3);
+    expect(p1.coords.y - p0.coords.y).toBeGreaterThan(1.5);
 
     // Oversized ruler truncates cleanly at HUD_MARKER_CAPACITY instead of overflowing.
     const huge = buildMetricRulerMarkers({
@@ -112,6 +132,44 @@ describe("HUD overlay helpers", () => {
     });
     expect(huge.truncated).toBe(true);
     expect(huge.markers).toHaveLength(HUD_MARKER_CAPACITY);
+  });
+
+  it("builds a world-integer-snapped 2D floor grid and preserves coarse lines when truncated", () => {
+    const grid = buildMetricRulerMarkers({
+      origin: { x: 239.2, y: -16.3, z: 0 },
+      landblockId: 0x880202c0,
+      mode: "grid",
+      axes: "xy",
+      xDir: -1,
+      yDir: -1,
+      length: 10,
+      step: 1,
+      majorStep: 5,
+      superMajorStep: 10,
+    });
+
+    expect(grid.mode).toBe("grid");
+    expect(grid.truncated).toBe(false);
+    const x230 = grid.markers.find((m) => m.id === "grid-x-230");
+    const y20 = grid.markers.find((m) => m.id === "grid-y--20");
+    const y25 = grid.markers.find((m) => m.id === "grid-y--25");
+    expect(x230?.color).toEqual(RULER_COLORS.superMajor);
+    expect(y20?.color).toEqual(RULER_COLORS.superMajor);
+    expect(y25?.color).toEqual(RULER_COLORS.major);
+
+    // Oversized grid truncates at HUD_MARKER_CAPACITY while keeping 10m super-major lines first.
+    const hugeGrid = buildMetricRulerMarkers({
+      origin: { x: 0, y: 0, z: 0 },
+      landblockId: 0x880202c0,
+      mode: "grid",
+      axes: "xy",
+      length: 100,
+      step: 1,
+    });
+    expect(hugeGrid.truncated).toBe(true);
+    expect(hugeGrid.markers).toHaveLength(HUD_MARKER_CAPACITY);
+    expect(hugeGrid.markers.some((m) => m.id === "grid-x-100")).toBe(true);
+    expect(hugeGrid.markers.some((m) => m.id === "grid-y-100")).toBe(true);
   });
 
   it("chunks bulk upserts and reports residency status", async () => {
@@ -260,6 +318,23 @@ describe("HudController sticky markers", () => {
         ctx,
       ),
     ).toThrow(/at least 2 points/);
+
+    expect(() =>
+      resolveOverlayMarkers(
+        [
+          {
+            id: "poly-radius",
+            shape: "polyline",
+            points: [
+              { x: 0, y: 0, z: 0 },
+              { x: 1, y: 0, z: 0 },
+            ],
+            radius: 0.1,
+          } as unknown as OverlayMarkerInput,
+        ],
+        ctx,
+      ),
+    ).toThrow(/use 'lineWidth' instead/);
 
     expect(() =>
       resolveOverlayMarkers(

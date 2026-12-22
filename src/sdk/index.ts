@@ -1,4 +1,22 @@
-export { BotPausedError, LiveApiClient, LiveApiError } from "./client.js";
+export {
+  DEFAULT_UNPROJECT_MAX_DISTANCE_M,
+  type PixelPoint,
+  type PixelRaycastResult,
+  type ProjectedPixel,
+  projectWorldToPixel,
+  type RaycastScreenshotPixelsOptions,
+  raycastScreenshotPixels,
+  SCREENSHOT_RAYCAST_BATCH_SIZE,
+  type UnprojectedRay,
+  unprojectPixelToRay,
+} from "./camera.js";
+export {
+  BotPausedError,
+  LiveApiClient,
+  LiveApiError,
+  type ScreenshotQuery,
+  type ScreenshotResult,
+} from "./client.js";
 export {
   type CombatStyle,
   type CombatTactic,
@@ -16,6 +34,8 @@ export {
   buildMetricRulerMarkers,
   HUD_MARKER_CAPACITY,
   HUD_MARKER_CHUNK_SIZE,
+  INDOOR_POLYLINE_MAX_STEP_M,
+  type MetricRulerMode,
   type MetricRulerResult,
   type OverlayMarkerInput,
   type OverlayPointInput,
@@ -107,6 +127,7 @@ export {
   formatHexId,
   formatOutdoorCoords,
   forwardUnit2d,
+  hasIndoorCellAt,
   isIndoorLandblock,
   landblockBlock,
   landblockCell,

@@ -8,6 +8,11 @@ import type {
   LiveApiSchemas,
   WaitResponse,
 } from "../protocol/types.js";
+import {
+  DEFAULT_UNPROJECT_MAX_DISTANCE_M,
+  type PixelPoint,
+  raycastScreenshotPixels,
+} from "../sdk/camera.js";
 import { LiveApiClient } from "../sdk/client.js";
 import {
   buildMetricRulerMarkers,
@@ -424,9 +429,11 @@ function printHelp(): void {
       "  server-cmd <command>                                    Send a server chat command (/cmd, @cmd, or bare cmd)",
       "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
       "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
-      "  hud ruler [--length 20] [--step 1] [--axes xy|x|y]      Drop 1-shot 3D metric calibration ruler",
+      "  hud ruler [--grid] [--length 20] [--step 1] [--axes xy|x|y] Drop 1-shot 3D crossbar ruler or integer floor grid",
       "  hud markers <file.json|-> [--namespace <ns>] [--sticky] Upsert cell-resolved 3D markers (--sticky survives traps)",
       "  hud clear-markers [namespace]                           Clear 3D HUD markers (and matching sticky cache)",
+      "  screenshot <out.jpg> [--camera-out <cam.json>] [--max-width <px>] [--quality <q>] Capture 3D viewport + camera",
+      "  unproject <camera.json> <u1,v1> [u2,v2 ...] [--max-dist 60] [--doors] Unproject screenshot pixels via raycast",
       "  record <start|stop|mark|status> [--label <name>] [--keyframes] Record narrative/struggle session JSONL",
       "  note <text> [--kind hypothesis|diagnosis|pivot|commentary] Log behind-the-scenes Brain note to session log",
       "  cmd <json> [--settled | --wait settled] [--timeout <ms>] Send raw ApiCommand JSON via gated proxy",
@@ -839,11 +846,13 @@ async function runHudRulerCommand(
     : undefined;
   const xDir = parseDirFlag(flags, "x-dir");
   const yDir = parseDirFlag(flags, "y-dir");
+  const mode = flags.grid === true ? "grid" : "ruler";
   const built = buildMetricRulerMarkers({
     origin,
     landblockId: pos.landblockId,
     rotation: pos.rotation,
     ...(cells ? { cells } : {}),
+    mode,
     axes: axesRaw,
     length: parsePositiveNumberFlag(flags, "length", 20),
     step: parsePositiveNumberFlag(flags, "step", 1),
@@ -859,6 +868,7 @@ async function runHudRulerCommand(
   printJson({
     ok: true,
     namespace,
+    mode: built.mode,
     origin: built.origin,
     axes: built.axes,
     xDir: built.xDir,
@@ -868,8 +878,128 @@ async function runHudRulerCommand(
     majorStep: built.majorStep,
     superMajorStep: built.superMajorStep,
     truncated: built.truncated,
-    legend: "white=origin(0m), cyan=X-minor, green=Y-minor, yellow=major, red=super-major",
+    legend:
+      built.mode === "grid"
+        ? "white=origin, cyan=X-integer(1m), green=Y-integer(1m), yellow=5m, red=10m"
+        : "white=origin(0m), cyan=X-crossbar(1m), green=Y-crossbar(1m), yellow=5m, red=10m",
     ...upsert,
+  });
+}
+
+async function runScreenshotCommand(
+  client: LiveApiClient,
+  outPathRaw: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (!outPathRaw || outPathRaw.trim().length === 0) {
+    throw new Error(
+      "Usage: ./bot screenshot <out.jpg> [--camera-out <cam.json>] [--max-width <64..2560>] [--quality <0.1..1.0>]",
+    );
+  }
+  const query: { maxWidth?: number; quality?: number } = {};
+  if (flags["max-width"] !== undefined) {
+    const mw = Number(flags["max-width"]);
+    if (!Number.isInteger(mw) || mw < 64 || mw > 2560) {
+      throw new Error(
+        `Invalid --max-width "${String(flags["max-width"])}". Expected integer in [64, 2560].`,
+      );
+    }
+    query.maxWidth = mw;
+  }
+  if (flags.quality !== undefined) {
+    const q = Number(flags.quality);
+    if (!Number.isFinite(q) || q < 0.1 || q > 1.0) {
+      throw new Error(
+        `Invalid --quality "${String(flags.quality)}". Expected number in [0.1, 1.0].`,
+      );
+    }
+    query.quality = q;
+  }
+  const shot = await client.getScreenshot(query);
+  const resolvedPath = path.resolve(outPathRaw);
+  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  fs.writeFileSync(resolvedPath, shot.bytes);
+
+  let cameraPath: string | undefined;
+  if (typeof flags["camera-out"] === "string" && flags["camera-out"].trim().length > 0) {
+    if (shot.camera !== null) {
+      cameraPath = path.resolve(flags["camera-out"]);
+      fs.mkdirSync(path.dirname(cameraPath), { recursive: true });
+      fs.writeFileSync(cameraPath, JSON.stringify(shot.camera, null, 2));
+    }
+  }
+
+  printJson({
+    ok: true,
+    path: resolvedPath,
+    bytes: shot.bytes.byteLength,
+    contentType: shot.contentType,
+    camera: shot.camera,
+    ...(cameraPath ? { cameraPath } : {}),
+  });
+}
+
+function parsePixelArg(raw: string): PixelPoint {
+  const parts = raw.split(",").map((s) => Number(s.trim()));
+  if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))) {
+    throw new Error(`Invalid pixel "${raw}". Expected "u,v" (two finite numbers).`);
+  }
+  return { u: parts[0] as number, v: parts[1] as number };
+}
+
+async function runUnprojectCommand(
+  client: LiveApiClient,
+  cameraPathRaw: string | undefined,
+  pixelArgs: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (!cameraPathRaw || pixelArgs.length === 0) {
+    throw new Error(
+      "Usage: ./bot unproject <camera.json> <u1,v1> [u2,v2 ...] [--max-dist 60] [--doors]",
+    );
+  }
+  const rawText =
+    cameraPathRaw === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(cameraPathRaw, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `Invalid camera JSON from ${cameraPathRaw}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const rawCamera =
+    parsed && typeof parsed === "object" && "camera" in parsed
+      ? (parsed as { camera?: unknown }).camera
+      : parsed;
+  if (rawCamera === null || rawCamera === undefined) {
+    throw new Error(
+      `Camera JSON in ${cameraPathRaw} is null (screenshot was captured on a non-world screen).`,
+    );
+  }
+  const camera = rawCamera as LiveApiSchemas["ScreenshotCameraView"];
+
+  const pixels = pixelArgs.map(parsePixelArg);
+  const maxDistance = parsePositiveNumberFlag(flags, "max-dist", DEFAULT_UNPROJECT_MAX_DISTANCE_M);
+  const includeDynamicDoors = flags.doors === true;
+  const results = await raycastScreenshotPixels(client, camera, pixels, {
+    maxDistance,
+    includeDynamicDoors,
+  });
+
+  printJson({
+    ok: true,
+    count: results.length,
+    hits: results.map((r) => ({
+      pixel: r.pixel,
+      hit: r.hit,
+      distance: r.distance,
+      landblockId: r.position ? formatHexId(r.position.landblockId) : null,
+      coords: r.position?.coords ?? null,
+      normal: r.normal,
+      entityGuid: r.entityGuid ? formatHexId(r.entityGuid) : null,
+      uncovered: r.uncovered,
+    })),
   });
 }
 
@@ -1125,6 +1255,20 @@ async function main(): Promise<void> {
         return;
       }
       throw new Error("Usage: ./bot hud <status|toast|ruler|markers|clear-markers> ...");
+    }
+
+    case "screenshot": {
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      await runScreenshotCommand(client, positional[0], flags);
+      return;
+    }
+
+    case "unproject": {
+      const { baseUrl } = await requireLiveDaemon(rootDir);
+      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      await runUnprojectCommand(client, positional[0], positional.slice(1), flags);
+      return;
     }
 
     case "record": {

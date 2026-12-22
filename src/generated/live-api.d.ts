@@ -1133,8 +1133,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Capture a HUD-free 3D viewport screenshot (h3d only)
-         * @description Captures the next WebGL2 3D world frame without 2D HUD overlays and returns `image/jpeg` bytes (optional `maxWidth` and `quality` query parameters).
+         * Capture a HUD-free 3D viewport screenshot and camera projection (h3d only)
+         * @description Captures the next WebGL2 3D world frame without 2D HUD overlays and returns `ScreenshotView` JSON containing base64-encoded `image/jpeg` bytes plus frame-atomic AC-space pinhole camera projection (`camera`, or `null` on non-world screens). Optional `maxWidth` and `quality` query parameters.
          */
         get: {
             parameters: {
@@ -1149,7 +1149,17 @@ export interface paths {
                 cookie?: never;
             };
             requestBody?: never;
-            responses: never;
+            responses: {
+                /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ScreenshotView"];
+                    };
+                };
+            };
         };
         put?: never;
         post?: never;
@@ -4609,8 +4619,8 @@ export interface components {
              */
             remainingTtlMs?: number | null;
             /**
-             * @description Renderer portal scope key(s) projected for spatial markers (`"outdoor"` or `"0xXXXXXXXX"`),
-             *      empty for entity-anchored markers.
+             * @description Unique renderer portal scope key(s) projected for spatial markers in first-seen order
+             *      (`"outdoor"` or `"0xXXXXXXXX"`), empty for entity-anchored markers.
              */
             renderScopes: string[];
             /**
@@ -5600,6 +5610,18 @@ export interface components {
             /** @description `true` when part of the ray crossed an unloaded/uncovered landblock. */
             uncovered: boolean;
         };
+        /**
+         * @description World point accepted by `POST /v1/preview` (`kind: "raycast"`).
+         *
+         *      Accepts either a rotation-free `WorldPoint` (`{ landblockId, coords }`, such as
+         *      `ScreenshotCameraView.position`) or a full `WorldPosition` (the optional `rotation` field is
+         *      accepted and ignored so callers can also pass `self.position` or `entity.position` directly).
+         */
+        RaycastPoint: {
+            coords: components["schemas"]["Vector3"];
+            landblockId: components["schemas"]["Guid"];
+            rotation?: components["schemas"]["Quaternion"] | null;
+        };
         /** @description Result of `ApiPreviewRequest::Raycast`. */
         RaycastPreview: {
             results: components["schemas"]["RaycastHitView"][];
@@ -5617,9 +5639,9 @@ export interface components {
              * @description Start position; defaults to the local player's position + 1.5m eye height when omitted.
              * @default null
              */
-            from: components["schemas"]["WorldPosition"] | null;
+            from: components["schemas"]["RaycastPoint"] | null;
             /** @description End target position in world coordinates. */
-            to: components["schemas"]["WorldPosition"];
+            to: components["schemas"]["RaycastPoint"];
         };
         /** @description Built-in travel actions; spell casting and privileged map teleport are separate behaviors. */
         RecallDestination: "lifestone" | "marketplace" | "house" | "allegiance-housing" | "allegiance-hometown" | "pk-arena" | "pk-lite-arena";
@@ -5726,6 +5748,63 @@ export interface components {
             /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
             name: string;
         };
+        /**
+         * @description AC-space pinhole camera projection matching the exact frame captured by `GET /v1/screenshot`.
+         *
+         *      To unproject a 0-indexed pixel `(u, v)` (top-left origin, pixel center `(u + 0.5, v + 0.5)`)
+         *      into a unit ray direction in AC world axes (`+X` east, `+Y` north, `+Z` up):
+         *      - `ndcX = ((u + 0.5) / width) * 2.0 - 1.0`
+         *      - `ndcY = 1.0 - ((v + 0.5) / height) * 2.0`
+         *      - `tanHalfFov = tan(fovYDeg * PI / 360.0)`
+         *      - `dir = normalize(forward + right * (ndcX * tanHalfFov * aspect) + up * (ndcY * tanHalfFov))`
+         *
+         *      Pass `position` directly as `from` and `{ landblockId: position.landblockId, coords: position.coords + dir * maxDistance }`
+         *      as `to` in `POST /v1/preview` (`kind: "raycast"`).
+         */
+        ScreenshotCameraView: {
+            /**
+             * Format: float
+             * @description Exact renderer projection aspect ratio (`renderWidth / renderHeight`), preserved even if
+             *      `maxWidth` rounding introduces sub-pixel aspect drift between `width` and `height`.
+             */
+            aspect: number;
+            /**
+             * Format: float
+             * @description Far clip plane distance in meters.
+             */
+            far: number;
+            /** @description Unit camera forward axis in AC world space (`+X` east, `+Y` north, `+Z` up). */
+            forward: components["schemas"]["Vector3"];
+            /**
+             * Format: float
+             * @description Vertical field of view in degrees.
+             */
+            fovYDeg: number;
+            /**
+             * Format: uint32
+             * @description Encoded image height in pixels (after `maxWidth` scaling).
+             */
+            height: number;
+            /**
+             * Format: float
+             * @description Near clip plane distance in meters.
+             */
+            near: number;
+            /**
+             * @description Camera eye position in AC world space (`landblockId` is the eye's indoor EnvCell when
+             *      indoors, or the outdoor landblock owner `0xXXXXFFFF` when outdoors).
+             */
+            position: components["schemas"]["WorldPoint"];
+            /** @description Unit camera right axis in AC world space. */
+            right: components["schemas"]["Vector3"];
+            /** @description Unit camera up axis in AC world space. */
+            up: components["schemas"]["Vector3"];
+            /**
+             * Format: uint32
+             * @description Encoded image width in pixels (after `maxWidth` scaling).
+             */
+            width: number;
+        };
         ScreenshotQuery: {
             /**
              * Format: uint32
@@ -5739,6 +5818,18 @@ export interface components {
              * @default 0.800000011920929
              */
             quality: number;
+        };
+        /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
+        ScreenshotView: {
+            /**
+             * @description Frame-atomic AC-space camera projection for the rendered world frame, or `null` when
+             *      captured on a non-world screen (such as character selection).
+             */
+            camera?: components["schemas"]["ScreenshotCameraView"] | null;
+            /** @description MIME type of the encoded image (e.g. `"image/jpeg"`). */
+            contentType: string;
+            /** @description Standard base64-encoded image bytes. */
+            dataBase64: string;
         };
         /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
         SelectionView: {

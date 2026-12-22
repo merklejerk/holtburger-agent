@@ -52,6 +52,29 @@ describe("daemon gated /v1/* proxy", () => {
         return;
       }
 
+      if (req.url?.startsWith("/v1/screenshot") && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            contentType: "image/jpeg",
+            dataBase64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+            camera: {
+              width: 640,
+              height: 360,
+              position: { landblockId: 0x880202c0, coords: { x: 239, y: -16, z: 2.5 } },
+              forward: { x: -1, y: 0, z: 0 },
+              right: { x: 0, y: 1, z: 0 },
+              up: { x: 0, y: 0, z: 1 },
+              fovYDeg: 75,
+              aspect: 1.777778,
+              near: 0.1,
+              far: 2000,
+            },
+          }),
+        );
+        return;
+      }
+
       if (req.url === "/v1/command" && req.method === "POST") {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
@@ -123,9 +146,14 @@ describe("daemon gated /v1/* proxy", () => {
     );
     expect(receivedCommands).toEqual([]);
 
-    // Reads and HUD/ui-print must still pass through while paused.
+    // Reads, screenshots (+ frame-atomic camera projection), and HUD/ui-print must still pass through while paused.
     const info = await proxyClient.getInfo();
     expect(info.client).toBe("h3d");
+
+    const shot = await proxyClient.getScreenshot({ maxWidth: 640, quality: 0.7 });
+    expect(shot.contentType).toBe("image/jpeg");
+    expect(Array.from(shot.bytes)).toEqual([0xff, 0xd8, 0xff, 0xd9]);
+    expect(shot.camera).toMatchObject({ width: 640, height: 360, fovYDeg: 75 });
 
     await proxyClient.uiPrint("still visible while paused");
     await proxyClient.hudSetStatus("paused panel", "holtburger-agent");

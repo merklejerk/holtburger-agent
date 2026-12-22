@@ -326,9 +326,14 @@ export class SessionRecorder {
         signal: AbortSignal.timeout(3_000),
       });
       if (!res.ok) return undefined;
-      const bytes = Buffer.from(await res.arrayBuffer());
+      const view = (await res.json()) as { contentType?: string; dataBase64?: string };
+      if (typeof view.dataBase64 !== "string" || view.dataBase64.length === 0) {
+        return undefined;
+      }
+      const bytes = Buffer.from(view.dataBase64, "base64");
+      const ext = view.contentType === "image/png" ? "png" : "jpg";
       fs.mkdirSync(this.framesDir, { recursive: true });
-      const fileName = `${String(tMs).padStart(8, "0")}-${slugifyLabel(tag)}.png`;
+      const fileName = `${String(tMs).padStart(8, "0")}-${slugifyLabel(tag)}.${ext}`;
       const fullPath = path.join(this.framesDir, fileName);
       fs.writeFileSync(fullPath, bytes);
       return path.relative(this.sessionsDir, fullPath);

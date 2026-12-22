@@ -1,12 +1,21 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
-import { forwardUnit2d, isIndoorLandblock, resolveIndoorCellId, toUint32 } from "./spatial.js";
+import {
+  forwardUnit2d,
+  hasIndoorCellAt,
+  isIndoorLandblock,
+  resolveIndoorCellId,
+  toUint32,
+} from "./spatial.js";
 
 /** Maximum markers per `hud-upsert-markers` command batch to keep payloads compact. */
 export const HUD_MARKER_CHUNK_SIZE = 40;
 
 /** Maximum concurrent 3D HUD markers retained by h3d before oldest entries are evicted. */
 export const HUD_MARKER_CAPACITY = 128;
+
+/** Maximum planar step (meters) between consecutive indoor polyline vertices so traversed 10m EnvCells stay resident. */
+export const INDOOR_POLYLINE_MAX_STEP_M = 5.0;
 
 const DEFAULT_OVERLAY_COLOR: readonly [number, number, number, number] = [0.2, 0.85, 1.0, 0.9];
 
@@ -76,6 +85,9 @@ export interface OverlayResolutionContext {
   cells?: readonly LiveApiSchemas["CellTopologyView"][];
 }
 
+/** Measurement overlay mode: 1D crossbar ruler along axes, or world-integer-snapped 2D coordinate grid. */
+export type MetricRulerMode = "ruler" | "grid";
+
 /** Options for `buildMetricRulerMarkers`. */
 export interface BuildMetricRulerOptions {
   origin: LiveApiSchemas["Vector3"];
@@ -83,19 +95,21 @@ export interface BuildMetricRulerOptions {
   /** Optional player rotation quaternion used to point ruler axes forward when xDir/yDir are omitted. */
   rotation?: LiveApiSchemas["Quaternion"];
   cells?: readonly LiveApiSchemas["CellTopologyView"][];
+  /** Overlay mode: `"ruler"` (default crossbar axes) or `"grid"` (world-integer 2D floor grid). */
+  mode?: MetricRulerMode;
   /** Axis selection: `"xy"` (default), `"x"`, or `"y"`. */
   axes?: "x" | "y" | "xy";
   /** Length of each ruler arm in meters (default `20`). */
   length?: number;
-  /** Spacing between tick rings in meters (default `1`). */
+  /** Spacing between tick crossbars or grid lines in meters (default `1`). */
   step?: number;
-  /** Major tick interval in meters (yellow, default `5`). */
+  /** Major interval in meters (yellow, default `5`). */
   majorStep?: number;
-  /** Super-major tick interval in meters (red, default `10`). */
+  /** Super-major interval in meters (red, default `10`). */
   superMajorStep?: number;
-  /** Direction along X (`1` = east, `-1` = west). Auto-inferred from `rotation` if omitted. */
+  /** Direction along X (`1` = east, `-1` = west). Auto-inferred from facing / open indoor cells if omitted. */
   xDir?: 1 | -1;
-  /** Direction along Y (`1` = north, `-1` = south). Auto-inferred from `rotation` if omitted. */
+  /** Direction along Y (`1` = north, `-1` = south). Auto-inferred from facing / open indoor cells if omitted. */
   yDir?: 1 | -1;
   /** Height lift above `origin.z` in meters (default `0.08`). */
   zOffset?: number;
@@ -108,6 +122,7 @@ export interface BuildMetricRulerOptions {
 /** Result returned by `buildMetricRulerMarkers`. */
 export interface MetricRulerResult {
   markers: LiveApiSchemas["HudMarkerSpec"][];
+  mode: MetricRulerMode;
   origin: LiveApiSchemas["Vector3"];
   axes: "x" | "y" | "xy";
   xDir: 1 | -1;
@@ -263,11 +278,23 @@ export function resolveOverlayMarkers(
     }
 
     if (shape === "polyline") {
+      if (geomSource.radius !== undefined) {
+        throw new Error(`${label}: polyline does not support 'radius'; use 'lineWidth' instead.`);
+      }
       if (!Array.isArray(geomSource.points) || geomSource.points.length < 2) {
         throw new Error(`${label}: polyline requires at least 2 points.`);
       }
       const lineWidth = geomSource.lineWidth === undefined ? 6.0 : Number(geomSource.lineWidth);
       assertPositiveFinite(lineWidth, `${label}.lineWidth`);
+      const resolvedPoints = geomSource.points.map((pt, ptIdx) =>
+        resolvePoint(pt, context, `${label}.points[${ptIdx}]`),
+      );
+      const points =
+        isIndoorLandblock(toUint32(context.fallbackLandblockId)) &&
+        context.cells &&
+        context.cells.length > 0
+          ? subdivideIndoorPolyline(resolvedPoints, context)
+          : resolvedPoints;
       return {
         id,
         namespace,
@@ -275,9 +302,7 @@ export function resolveOverlayMarkers(
         ttlMs,
         geometry: {
           shape: "polyline",
-          points: geomSource.points.map((pt, ptIdx) =>
-            resolvePoint(pt, context, `${label}.points[${ptIdx}]`),
-          ),
+          points,
           lineWidth,
           depthTest: geomSource.depthTest !== false,
         },
@@ -310,17 +335,242 @@ export function resolveOverlayMarkers(
   });
 }
 
+function subdivideIndoorPolyline(
+  points: readonly LiveApiSchemas["WorldPoint"][],
+  context: OverlayResolutionContext,
+): LiveApiSchemas["WorldPoint"][] {
+  if (points.length < 2 || !context.cells || context.cells.length === 0) {
+    return [...points];
+  }
+  const fallback = toUint32(context.fallbackLandblockId);
+  const out: LiveApiSchemas["WorldPoint"][] = [points[0] as LiveApiSchemas["WorldPoint"]];
+
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1] as LiveApiSchemas["WorldPoint"];
+    const next = points[i] as LiveApiSchemas["WorldPoint"];
+    const segLen = Math.hypot(next.coords.x - prev.coords.x, next.coords.y - prev.coords.y);
+    if (segLen > INDOOR_POLYLINE_MAX_STEP_M + 1e-6) {
+      const steps = Math.ceil(segLen / INDOOR_POLYLINE_MAX_STEP_M);
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const coords: LiveApiSchemas["Vector3"] = {
+          x: Number((prev.coords.x + (next.coords.x - prev.coords.x) * t).toFixed(3)),
+          y: Number((prev.coords.y + (next.coords.y - prev.coords.y) * t).toFixed(3)),
+          z: Number((prev.coords.z + (next.coords.z - prev.coords.z) * t).toFixed(3)),
+        };
+        const resolved = resolveIndoorCellId(context.cells, coords, fallback) ?? fallback;
+        out.push({ landblockId: resolved, coords });
+      }
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+function inferRulerAxisDir(
+  origin: LiveApiSchemas["Vector3"],
+  axis: "x" | "y",
+  fwdComponent: number,
+  cells?: readonly LiveApiSchemas["CellTopologyView"][],
+): 1 | -1 {
+  // Strongly aligned with player's facing direction -> honor facing.
+  if (Math.abs(fwdComponent) >= 0.35) {
+    return fwdComponent < 0 ? -1 : 1;
+  }
+  // When nearly perpendicular to the player's gaze indoors, aim toward open resident cells instead of an adjacent wall.
+  if (cells && cells.length > 0) {
+    let posHits = 0;
+    let negHits = 0;
+    for (const d of [2, 4, 6, 8, 10]) {
+      if (
+        hasIndoorCellAt(cells, {
+          x: axis === "x" ? origin.x + d : origin.x,
+          y: axis === "y" ? origin.y + d : origin.y,
+          z: origin.z,
+        })
+      ) {
+        posHits++;
+      }
+      if (
+        hasIndoorCellAt(cells, {
+          x: axis === "x" ? origin.x - d : origin.x,
+          y: axis === "y" ? origin.y - d : origin.y,
+          z: origin.z,
+        })
+      ) {
+        negHits++;
+      }
+    }
+    if (posHits !== negHits) {
+      return posHits > negHits ? 1 : -1;
+    }
+  }
+  return fwdComponent < -0.15 ? -1 : 1;
+}
+
 function isMultiple(value: number, divisor: number): boolean {
   if (divisor <= 0) return false;
   const ratio = value / divisor;
   return Math.abs(ratio - Math.round(ratio)) < 1e-4;
 }
 
+type StepTier = "super" | "major" | "minor";
+
+function classifyStepTier(value: number, majorStep: number, superMajorStep: number): StepTier {
+  if (isMultiple(value, superMajorStep)) return "super";
+  if (isMultiple(value, majorStep)) return "major";
+  return "minor";
+}
+
+function colorForStepTier(
+  tier: StepTier,
+  axis: "x" | "y",
+  minorAlpha?: number,
+): [number, number, number, number] {
+  if (tier === "super") return [...RULER_COLORS.superMajor];
+  if (tier === "major") return [...RULER_COLORS.major];
+  const base = axis === "x" ? RULER_COLORS.xMinor : RULER_COLORS.yMinor;
+  return [base[0], base[1], base[2], minorAlpha ?? base[3]];
+}
+
+interface RulerBuildContext {
+  origin: LiveApiSchemas["Vector3"];
+  activeAxes: readonly ("x" | "y")[];
+  xDir: 1 | -1;
+  yDir: 1 | -1;
+  length: number;
+  step: number;
+  majorStep: number;
+  superMajorStep: number;
+  namespace: string;
+  ttlMs: number | null;
+  makeLinePoints: (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ) => LiveApiSchemas["WorldPoint"][];
+}
+
+function appendGridLines(
+  markers: LiveApiSchemas["HudMarkerSpec"][],
+  rc: RulerBuildContext,
+): boolean {
+  const minX = Math.min(rc.origin.x, rc.origin.x + rc.xDir * rc.length);
+  const maxX = Math.max(rc.origin.x, rc.origin.x + rc.xDir * rc.length);
+  const minY = Math.min(rc.origin.y, rc.origin.y + rc.yDir * rc.length);
+  const maxY = Math.max(rc.origin.y, rc.origin.y + rc.yDir * rc.length);
+
+  type GridCandidate = {
+    priority: 0 | 1 | 2;
+    spec: LiveApiSchemas["HudMarkerSpec"];
+  };
+  const candidates: GridCandidate[] = [];
+
+  for (const axis of rc.activeAxes) {
+    const lo = axis === "x" ? minX : minY;
+    const hi = axis === "x" ? maxX : maxY;
+    const startIdx = Math.ceil(lo / rc.step - 1e-6);
+    const endIdx = Math.floor(hi / rc.step + 1e-6);
+    for (let idx = startIdx; idx <= endIdx; idx++) {
+      const coord = Number((idx * rc.step).toFixed(4));
+      const tier = classifyStepTier(coord, rc.majorStep, rc.superMajorStep);
+      const points =
+        axis === "x"
+          ? rc.makeLinePoints(coord, minY, coord, maxY)
+          : rc.makeLinePoints(minX, coord, maxX, coord);
+      candidates.push({
+        priority: tier === "super" ? 0 : tier === "major" ? 1 : 2,
+        spec: {
+          id: `grid-${axis}-${coord}`,
+          namespace: rc.namespace,
+          ttlMs: rc.ttlMs,
+          color: colorForStepTier(tier, axis, 0.55),
+          geometry: {
+            shape: "polyline",
+            points,
+            lineWidth: tier === "super" ? 5.0 : tier === "major" ? 3.5 : 2.0,
+            depthTest: true,
+          },
+        },
+      });
+    }
+  }
+
+  // Emit super-major (10m) and major (5m) grid lines before minor (1m) lines so truncation keeps coarse references intact.
+  candidates.sort((a, b) => a.priority - b.priority);
+  for (const { spec } of candidates) {
+    if (markers.length >= HUD_MARKER_CAPACITY) {
+      return true;
+    }
+    markers.push(spec);
+  }
+  return false;
+}
+
+function appendRulerCrossbars(
+  markers: LiveApiSchemas["HudMarkerSpec"][],
+  rc: RulerBuildContext,
+): boolean {
+  for (const axis of rc.activeAxes) {
+    const dir = axis === "x" ? rc.xDir : rc.yDir;
+    const endX = axis === "x" ? rc.origin.x + dir * rc.length : rc.origin.x;
+    const endY = axis === "y" ? rc.origin.y + dir * rc.length : rc.origin.y;
+    markers.push({
+      id: `axis-${axis}`,
+      namespace: rc.namespace,
+      ttlMs: rc.ttlMs,
+      color: colorForStepTier("minor", axis),
+      geometry: {
+        shape: "polyline",
+        points: rc.makeLinePoints(rc.origin.x, rc.origin.y, endX, endY),
+        lineWidth: 3.0,
+        depthTest: true,
+      },
+    });
+  }
+
+  const tickCount = Math.floor(rc.length / rc.step + 1e-6);
+  for (let i = 1; i <= tickCount; i++) {
+    const dist = Number((i * rc.step).toFixed(4));
+    const tier = classifyStepTier(dist, rc.majorStep, rc.superMajorStep);
+    const halfSpan = tier === "super" ? 1.05 : tier === "major" ? 0.65 : 0.35;
+    const lineWidth = tier === "super" ? 6.5 : tier === "major" ? 4.5 : 2.5;
+    for (const axis of rc.activeAxes) {
+      if (markers.length >= HUD_MARKER_CAPACITY) {
+        return true;
+      }
+      const dir = axis === "x" ? rc.xDir : rc.yDir;
+      const cx = axis === "x" ? rc.origin.x + dir * dist : rc.origin.x;
+      const cy = axis === "y" ? rc.origin.y + dir * dist : rc.origin.y;
+      const points =
+        axis === "x"
+          ? rc.makeLinePoints(cx, cy - halfSpan, cx, cy + halfSpan)
+          : rc.makeLinePoints(cx - halfSpan, cy, cx + halfSpan, cy);
+      markers.push({
+        id: `tick-${axis}-${i}`,
+        namespace: rc.namespace,
+        ttlMs: rc.ttlMs,
+        color: colorForStepTier(tier, axis),
+        geometry: {
+          shape: "polyline",
+          points,
+          lineWidth,
+          depthTest: true,
+        },
+      });
+    }
+  }
+  return false;
+}
+
 /**
- * Build a world-space metric calibration ruler (origin ring, axis spines, and color-coded tick rings)
- * so floor-tile pitch, grid origins, or jump gaps can be read off a single screenshot.
+ * Build a world-space metric calibration overlay:
+ * - `"ruler"` (default): origin ring, axis spines, and perpendicular crossbar ticks aligned to floor seams.
+ * - `"grid"`: world-integer-snapped 2D coordinate grid (1m/5m/10m) for two-axis pitch and origin verification.
  */
 export function buildMetricRulerMarkers(options: BuildMetricRulerOptions): MetricRulerResult {
+  const mode: MetricRulerMode = options.mode ?? "ruler";
   const axes = options.axes ?? "xy";
   const length = assertPositiveFinite(options.length ?? 20, "ruler length");
   const step = assertPositiveFinite(options.step ?? 1, "ruler step");
@@ -331,8 +581,8 @@ export function buildMetricRulerMarkers(options: BuildMetricRulerOptions): Metri
   const ttlMs = options.ttlMs !== undefined ? options.ttlMs : 120_000;
 
   const fwd = options.rotation ? forwardUnit2d(options.rotation) : { x: 1, y: 1 };
-  const xDir: 1 | -1 = options.xDir ?? (fwd.x < -0.15 ? -1 : 1);
-  const yDir: 1 | -1 = options.yDir ?? (fwd.y < -0.15 ? -1 : 1);
+  const xDir: 1 | -1 = options.xDir ?? inferRulerAxisDir(options.origin, "x", fwd.x, options.cells);
+  const yDir: 1 | -1 = options.yDir ?? inferRulerAxisDir(options.origin, "y", fwd.y, options.cells);
 
   const origin: LiveApiSchemas["Vector3"] = {
     x: Number(options.origin.x.toFixed(3)),
@@ -346,105 +596,62 @@ export function buildMetricRulerMarkers(options: BuildMetricRulerOptions): Metri
     ...(options.cells ? { cells: options.cells } : {}),
   };
 
-  const markers: LiveApiSchemas["HudMarkerSpec"][] = [];
   const makePoint = (x: number, y: number): LiveApiSchemas["WorldPoint"] =>
     resolvePoint(
       { x: Number(x.toFixed(3)), y: Number(y.toFixed(3)), z: origin.z },
       resolveCtx,
       "ruler",
     );
+  const hasIndoorCells =
+    isIndoorLandblock(toUint32(options.landblockId)) &&
+    options.cells !== undefined &&
+    options.cells.length > 0;
+  const makeLinePoints = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): LiveApiSchemas["WorldPoint"][] => {
+    const endpoints = [makePoint(x0, y0), makePoint(x1, y1)];
+    return hasIndoorCells ? subdivideIndoorPolyline(endpoints, resolveCtx) : endpoints;
+  };
 
-  // Origin ring (spinning white beacon at 0m).
-  markers.push({
-    id: "origin",
-    namespace,
-    ttlMs,
-    color: [...RULER_COLORS.origin],
-    geometry: {
-      shape: "ring",
-      position: makePoint(origin.x, origin.y),
-      radius: 0.34,
-      lineWidth: 0.1,
-      spin: true,
-      depthTest: true,
-    },
-  });
-
-  const activeAxes: Array<"x" | "y"> = axes === "xy" ? ["x", "y"] : [axes];
-  const tickCount = Math.floor(length / step + 1e-6);
-  let truncated = false;
-
-  // Sample spine vertices every <= 5m so h3d registers every traversed 10m indoor EnvCell in renderScopes.
-  const spineStep = Math.min(5, Math.max(step, 2));
-  for (const axis of activeAxes) {
-    const dir = axis === "x" ? xDir : yDir;
-    const spinePoints: LiveApiSchemas["WorldPoint"][] = [];
-    for (let d = 0; d < length - 1e-6; d += spineStep) {
-      const px = axis === "x" ? origin.x + dir * d : origin.x;
-      const py = axis === "y" ? origin.y + dir * d : origin.y;
-      spinePoints.push(makePoint(px, py));
-    }
-    spinePoints.push(
-      makePoint(
-        axis === "x" ? origin.x + dir * length : origin.x,
-        axis === "y" ? origin.y + dir * length : origin.y,
-      ),
-    );
-
-    markers.push({
-      id: `axis-${axis}`,
+  const markers: LiveApiSchemas["HudMarkerSpec"][] = [
+    {
+      id: "origin",
       namespace,
       ttlMs,
-      color: axis === "x" ? [...RULER_COLORS.xMinor] : [...RULER_COLORS.yMinor],
+      color: [...RULER_COLORS.origin],
       geometry: {
-        shape: "polyline",
-        points: spinePoints,
-        lineWidth: 3.0,
+        shape: "ring",
+        position: makePoint(origin.x, origin.y),
+        radius: 0.34,
+        lineWidth: 0.1,
+        spin: true,
         depthTest: true,
       },
-    });
-  }
+    },
+  ];
 
-  for (let i = 1; i <= tickCount; i++) {
-    const dist = Number((i * step).toFixed(4));
-    for (const axis of activeAxes) {
-      if (markers.length >= HUD_MARKER_CAPACITY) {
-        truncated = true;
-        break;
-      }
-      const dir = axis === "x" ? xDir : yDir;
-      const px = axis === "x" ? origin.x + dir * dist : origin.x;
-      const py = axis === "y" ? origin.y + dir * dist : origin.y;
-      const isSuper = isMultiple(dist, superMajorStep);
-      const isMajor = !isSuper && isMultiple(dist, majorStep);
-      const color = isSuper
-        ? RULER_COLORS.superMajor
-        : isMajor
-          ? RULER_COLORS.major
-          : axis === "x"
-            ? RULER_COLORS.xMinor
-            : RULER_COLORS.yMinor;
-
-      markers.push({
-        id: `tick-${axis}-${i}`,
-        namespace,
-        ttlMs,
-        color: [...color],
-        geometry: {
-          shape: "ring",
-          position: makePoint(px, py),
-          radius: isSuper ? 0.32 : isMajor ? 0.23 : 0.14,
-          lineWidth: isSuper ? 0.1 : isMajor ? 0.08 : 0.05,
-          spin: false,
-          depthTest: true,
-        },
-      });
-    }
-    if (truncated) break;
-  }
+  const rc: RulerBuildContext = {
+    origin,
+    activeAxes: axes === "xy" ? ["x", "y"] : [axes],
+    xDir,
+    yDir,
+    length,
+    step,
+    majorStep,
+    superMajorStep,
+    namespace,
+    ttlMs,
+    makeLinePoints,
+  };
+  const truncated =
+    mode === "grid" ? appendGridLines(markers, rc) : appendRulerCrossbars(markers, rc);
 
   return {
     markers,
+    mode,
     origin,
     axes,
     xDir,

@@ -34,6 +34,15 @@ export type SpellComponentsQuery = NonNullable<
 >;
 export type WorldCellsQuery = NonNullable<paths["/v1/world/cells"]["get"]["parameters"]["query"]>;
 export type EventsQuery = NonNullable<paths["/v1/events"]["get"]["parameters"]["query"]>;
+export type ScreenshotQuery = NonNullable<paths["/v1/screenshot"]["get"]["parameters"]["query"]>;
+
+/** Decoded viewport capture returned by `LiveApiClient.getScreenshot`, plus frame-atomic camera projection. */
+export interface ScreenshotResult {
+  bytes: Uint8Array;
+  contentType: string;
+  /** Frame-atomic AC-space pinhole camera projection, or `null` on non-world screens. */
+  camera: LiveApiSchemas["ScreenshotCameraView"] | null;
+}
 
 export interface LiveApiClientOptions {
   /** Base URL for either a Holtburger client (`http://127.0.0.1:<port>`) or the daemon's gated `/v1/*` proxy. */
@@ -295,6 +304,22 @@ export class LiveApiClient {
       undefined,
       signal,
     );
+  }
+
+  /** Capture a HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`, h3d only). */
+  async getScreenshot(query?: ScreenshotQuery, signal?: AbortSignal): Promise<ScreenshotResult> {
+    const view = await this.requestJson<LiveApiSchemas["ScreenshotView"]>(
+      "GET",
+      `/v1/screenshot${buildQueryString(query as Record<string, string | number | boolean | null | undefined>)}`,
+      undefined,
+      signal,
+    );
+    const bytes = new Uint8Array(Buffer.from(view.dataBase64, "base64"));
+    return {
+      bytes,
+      contentType: view.contentType,
+      camera: view.camera ?? null,
+    };
   }
 
   getEvents(query?: EventsQuery, signal?: AbortSignal): Promise<LiveApiSchemas["EventsPage"]> {
