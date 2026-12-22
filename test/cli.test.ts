@@ -1,13 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  filterChatMessages,
   isDaemonStale,
   isSafeWorldUseTarget,
   MAX_SAFE_CROSS_CELL_USE_DISTANCE_M,
   MAX_SAFE_RAW_WORLD_USE_DISTANCE_M,
   parseFlags,
+  readChatMessages,
 } from "../src/cli/index.js";
 import { MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../src/sdk/nav.js";
 import { makeWorldPos } from "./helpers.js";
@@ -36,6 +38,143 @@ describe("CLI parseFlags", () => {
     const res = parseFlags(["--local", "--", "--not-a-flag"], new Set(["local"]));
     expect(res.flags).toEqual({ local: true });
     expect(res.positional).toEqual(["--not-a-flag"]);
+  });
+});
+
+describe("CLI filterChatMessages", () => {
+  it("filters chat, tells, speaker, channel, and returns the most recent tail", () => {
+    const envelopes = [
+      {
+        seq: 1,
+        timestampMs: 1000,
+        topic: "chat" as const,
+        event: {
+          kind: "chat" as const,
+          channel: "local",
+          speaker: { kind: "non-player" as const, name: "Town Crier" },
+          message: "Welcome to Holtburg!",
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 2000,
+        topic: "chat" as const,
+        event: {
+          kind: "tell" as const,
+          speaker: { kind: "player" as const, name: "HoltBuffs" },
+          message: "Queue #1: whisper b7, arch, mage, or melee.",
+        },
+      },
+      {
+        seq: 3,
+        timestampMs: 3000,
+        topic: "chat" as const,
+        event: {
+          kind: "channel-message" as const,
+          channel: "fellowship" as const,
+          speaker: { kind: "player" as const, name: "Buddy" },
+          message: "omw",
+        },
+      },
+      {
+        seq: 4,
+        timestampMs: 4000,
+        topic: "chat" as const,
+        event: {
+          kind: "tell" as const,
+          speaker: { kind: "player" as const, name: "HoltBuffs" },
+          message: "Buffs complete!",
+        },
+      },
+    ];
+
+    expect(filterChatMessages(envelopes, { tellsOnly: true, from: "holtbuffs" })).toEqual([
+      {
+        seq: 2,
+        ts: 2000,
+        kind: "tell",
+        channel: "tell",
+        speaker: "HoltBuffs",
+        message: "Queue #1: whisper b7, arch, mage, or melee.",
+      },
+      {
+        seq: 4,
+        ts: 4000,
+        kind: "tell",
+        channel: "tell",
+        speaker: "HoltBuffs",
+        message: "Buffs complete!",
+      },
+    ]);
+    expect(filterChatMessages(envelopes, { tellsOnly: true, limit: 1 })).toHaveLength(1);
+    expect(filterChatMessages(envelopes, { tellsOnly: true, limit: 1 })[0]?.seq).toBe(4);
+    expect(filterChatMessages(envelopes, { channel: "fellowship" })[0]?.speaker).toBe("Buddy");
+  });
+
+  it("readChatMessages keeps polling past non-matching chat noise when --since and --wait are set", async () => {
+    const getEvents = vi
+      .fn()
+      // Initial drain after cursor 100: only a magic buff line (not a tell).
+      .mockResolvedValueOnce({
+        nextSeq: 101,
+        events: [
+          {
+            seq: 101,
+            timestampMs: 1000,
+            topic: "chat",
+            event: {
+              kind: "chat",
+              channel: "magic",
+              speaker: null,
+              message: "HoltBuffs casts Strength Other VII on you.",
+            },
+          },
+        ],
+      })
+      // First long-poll: still magic buff chatter.
+      .mockResolvedValueOnce({
+        nextSeq: 102,
+        events: [
+          {
+            seq: 102,
+            timestampMs: 2000,
+            topic: "chat",
+            event: {
+              kind: "chat",
+              channel: "magic",
+              speaker: null,
+              message: "HoltBuffs casts Coordination Other VII on you.",
+            },
+          },
+        ],
+      })
+      // Second long-poll: the actual completion tell arrives!
+      .mockResolvedValueOnce({
+        nextSeq: 103,
+        events: [
+          {
+            seq: 103,
+            timestampMs: 3000,
+            topic: "chat",
+            event: {
+              kind: "tell",
+              speaker: { kind: "player", name: "HoltBuffs" },
+              message: "Buffs complete!",
+            },
+          },
+        ],
+      });
+
+    const res = await readChatMessages(getEvents, {
+      tellsOnly: true,
+      from: "holtbuffs",
+      since: 100,
+      waitMs: 5_000,
+    });
+    expect(getEvents).toHaveBeenCalledTimes(3);
+    expect(res.nextSeq).toBe(103);
+    expect(res.count).toBe(1);
+    expect(res.messages[0]?.message).toBe("Buffs complete!");
   });
 });
 

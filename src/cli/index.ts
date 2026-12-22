@@ -119,11 +119,128 @@ const BOOLEAN_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
   attach: new Set(["multiplayer", "mp"]),
   snapshot: new Set(["full"]),
   say: new Set(["local", "fellowship"]),
+  chat: new Set(["tells"]),
   cmd: new Set(["settled"]),
   weakness: new Set(["guid", "type"]),
   loadout: new Set(["preferred"]),
   record: new Set(["keyframes"]),
 };
+
+/** Normalized chat/tell/channel line returned by `./bot chat`. */
+export interface FormattedChatMessage {
+  seq: number;
+  ts: number;
+  kind: "chat" | "tell" | "channel-message";
+  channel: string;
+  speaker: string | null;
+  message: string;
+}
+
+/** Filter options for reading recent or long-polled chat/tell events. */
+export interface ChatReadOptions {
+  tellsOnly?: boolean;
+  channel?: string | null;
+  from?: string | null;
+  limit?: number;
+  since?: number;
+  waitMs?: number;
+}
+
+/** Extract, filter, and tail-slice chat/tell events from `/v1/events` envelopes. */
+export function filterChatMessages(
+  envelopes: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  options: Pick<ChatReadOptions, "tellsOnly" | "channel" | "from" | "limit"> = {},
+): FormattedChatMessage[] {
+  const channelNeedle = options.channel?.toLowerCase() ?? null;
+  const fromNeedle = options.from?.toLowerCase() ?? null;
+  const out: FormattedChatMessage[] = [];
+
+  for (const env of envelopes) {
+    const ev = env.event;
+    let entry: FormattedChatMessage | null = null;
+    if (ev.kind === "tell") {
+      entry = {
+        seq: env.seq,
+        ts: env.timestampMs,
+        kind: "tell",
+        channel: "tell",
+        speaker: ev.speaker.name,
+        message: ev.message,
+      };
+    } else if (ev.kind === "chat") {
+      entry = {
+        seq: env.seq,
+        ts: env.timestampMs,
+        kind: "chat",
+        channel: ev.channel,
+        speaker: ev.speaker?.name ?? null,
+        message: ev.message,
+      };
+    } else if (ev.kind === "channel-message") {
+      entry = {
+        seq: env.seq,
+        ts: env.timestampMs,
+        kind: "channel-message",
+        channel: ev.channel,
+        speaker: ev.speaker.name,
+        message: ev.message,
+      };
+    }
+    if (!entry) continue;
+    if (options.tellsOnly && entry.kind !== "tell") continue;
+    if (channelNeedle && entry.channel.toLowerCase() !== channelNeedle) continue;
+    if (fromNeedle && !(entry.speaker ?? "").toLowerCase().includes(fromNeedle)) continue;
+    out.push(entry);
+  }
+
+  const limit = Math.max(1, options.limit ?? 20);
+  return out.length > limit ? out.slice(out.length - limit) : out;
+}
+
+const MAX_CHAT_POLL_STEP_MS = 30_000;
+const MAX_CHAT_DRAIN_PAGES = 5;
+
+/**
+ * Read recent chat/tell messages from `/v1/events?topics=chat` and optionally long-poll until at
+ * least one matching message arrives (continuing past non-matching chat noise up to `waitMs`).
+ */
+export async function readChatMessages(
+  getEvents: Pick<LiveApiClient, "getEvents">["getEvents"],
+  options: ChatReadOptions = {},
+): Promise<{ nextSeq: number; count: number; messages: FormattedChatMessage[] }> {
+  let cursor = options.since ?? 0;
+  const collected: LiveApiSchemas["ApiEventEnvelope"][] = [];
+
+  // Drain currently buffered pages so we always evaluate the true recent tail before waiting.
+  for (let i = 0; i < MAX_CHAT_DRAIN_PAGES; i++) {
+    const page = await getEvents({ topics: "chat", limit: 500, since: cursor });
+    collected.push(...page.events);
+    cursor = page.nextSeq;
+    if (page.events.length < 500) break;
+  }
+
+  let messages = filterChatMessages(collected, options);
+  const waitMs = Math.max(0, options.waitMs ?? 0);
+  if (messages.length === 0 && waitMs > 0) {
+    const deadline = Date.now() + waitMs;
+    while (messages.length === 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const page = await getEvents({
+        topics: "chat",
+        limit: 100,
+        since: cursor,
+        waitMs: Math.min(MAX_CHAT_POLL_STEP_MS, Math.max(100, remainingMs)),
+      });
+      cursor = page.nextSeq;
+      if (page.events.length === 0) break;
+      collected.push(...page.events);
+      messages = filterChatMessages(collected, options);
+    }
+  }
+
+  return { nextSeq: cursor, count: messages.length, messages };
+}
 
 /** Parse CLI positional arguments and `--flag` / `--flag=value` options cleanly. */
 export function parseFlags(
@@ -426,6 +543,7 @@ function printHelp(): void {
       "",
       "Communication & HUD:",
       "  say <message> [--local | --fellowship | --tell <name>]  Reply to player (default --local) or fellowship",
+      "  chat [--tells] [--channel <ch>] [--from <name>] [--limit 20] [--since <seq>] [--wait <sec>] Inspect recent chat/tells",
       "  server-cmd <command>                                    Send a server chat command (/cmd, @cmd, or bare cmd)",
       "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
       "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
@@ -1267,6 +1385,23 @@ async function main(): Promise<void> {
       ) as LiveApiSchemas["UiPrintStyle"];
       const res = await client.uiPrint(message, style);
       printJson({ ok: res.accepted, channel: "local", message });
+      return;
+    }
+
+    case "chat": {
+      const { client } = await requireCliClient(rootDir, flags);
+      const waitSec = typeof flags.wait === "string" ? parseNumberArg(flags.wait, 0, 0) : 0;
+      const result = await readChatMessages((q) => client.getEvents(q), {
+        tellsOnly: flags.tells === true,
+        channel: typeof flags.channel === "string" ? flags.channel : null,
+        from: typeof flags.from === "string" ? flags.from : null,
+        limit: Math.min(200, Math.round(parseNumberArg(flags.limit, 20, 1))),
+        ...(typeof flags.since === "string"
+          ? { since: Math.round(parseNumberArg(flags.since, 0, 0)) }
+          : {}),
+        waitMs: Math.min(120_000, Math.round(waitSec * 1_000)),
+      });
+      printJson(result);
       return;
     }
 
