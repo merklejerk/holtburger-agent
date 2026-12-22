@@ -1058,6 +1058,7 @@ interface CombatSessionState {
   loadoutSession: LoadoutSwapSession;
   lastDamageProbe: DamageProbe | null;
   currentTargetGuid: number | null;
+  currentTargetName: string | null;
   lastTargetGuid: number | null;
   kills: number;
   orbitSign: 1 | -1;
@@ -1159,12 +1160,67 @@ async function checkTargetKilled(
   }
 
   state.kills++;
+  const killedName = prev?.name ?? state.currentTargetName ?? formatHexId(prevGuid);
+  ctx.beat?.("combat", `Cleared ${killedName} (kill #${state.kills})`, {
+    targetGuid: formatHexId(prevGuid),
+    target: killedName,
+    kills: state.kills,
+  });
   state.engagedGuids.delete(prevGuid);
   state.currentTargetGuid = null;
+  state.currentTargetName = null;
   state.pullRetreating = false;
   await ctx.client.command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal);
   if (cfg.singleOnly) return "single-done";
   if (state.kills >= cfg.maxKills) return "max-kills";
+  return null;
+}
+
+/**
+ * Approach an obstructed target (explicit target behind a door/corner, or outdoor target across
+ * a hillside ridge) without swallowing pause/abort interrupts. Credits a death/despawn cleanly if
+ * the target dies during approach (e.g. finished off by a summon pet).
+ */
+async function tryApproachObstructedTarget(
+  ctx: TaskContext,
+  primary: LiveApiSchemas["EntitySummary"],
+  options: { arrivalDistance: number; ignoreHostileBlockers: boolean; allowPartialClose: boolean },
+  cfg: CombatSessionConfig,
+  state: CombatSessionState,
+): Promise<LiveApiSchemas["EntitySummary"] | null> {
+  const beforeDist = primary.distanceToSelf ?? Number.POSITIVE_INFINITY;
+  let nav = null;
+  try {
+    nav = await navigateToEntity(ctx, primary.guid, {
+      arrivalDistance: options.arrivalDistance,
+      maxSteps: 6,
+      doorPolicy: "open-only",
+      ignoreHostileBlockers: options.ignoreHostileBlockers,
+      survivalConfig: cfg.survivalConfig,
+    });
+  } catch (err) {
+    if (err instanceof PausedInterruptedError || ctx.signal.aborted) {
+      throw err;
+    }
+  }
+  const closedEnough =
+    options.allowPartialClose &&
+    nav?.finalDistance !== null &&
+    nav?.finalDistance !== undefined &&
+    beforeDist - nav.finalDistance >= 4;
+  if (nav?.reached || closedEnough) {
+    state.losMissStreaks.delete(primary.guid);
+    return primary;
+  }
+  const detail = await ctx.client
+    .getEntityDetail(primary.guid, undefined, ctx.signal)
+    .catch(() => null);
+  if (!detail || detail.isDead) {
+    state.engagedGuids.add(primary.guid);
+    state.currentTargetGuid = primary.guid;
+    state.currentTargetName = primary.name;
+    return null;
+  }
   return null;
 }
 
@@ -1220,28 +1276,22 @@ async function selectCombatTarget(
 
   const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
   if (isExplicit) {
-    const nav = await navigateToEntity(ctx, primary.guid, {
-      arrivalDistance: cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : 4.5,
-      maxSteps: 6,
-      doorPolicy: "open-only",
-      survivalConfig: cfg.survivalConfig,
-    }).catch(() => null);
-    if (nav?.reached) {
-      state.losMissStreaks.delete(primary.guid);
-      return primary;
+    const approached = await tryApproachObstructedTarget(
+      ctx,
+      primary,
+      {
+        arrivalDistance: cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : 4.5,
+        ignoreHostileBlockers: false,
+        allowPartialClose: false,
+      },
+      cfg,
+      state,
+    );
+    if (approached) return approached;
+    if (state.currentTargetGuid !== primary.guid) {
+      state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+      state.currentTargetGuid = null;
     }
-    // If the target died or despawned during the LoS approach (e.g. killed by a summon),
-    // keep it tracked so `checkTargetKilled` credits the kill on the next tick.
-    const detail = await ctx.client
-      .getEntityDetail(primary.guid, undefined, ctx.signal)
-      .catch(() => null);
-    if (!detail || detail.isDead) {
-      state.engagedGuids.add(primary.guid);
-      state.currentTargetGuid = primary.guid;
-      return null;
-    }
-    state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
-    state.currentTargetGuid = null;
     return null;
   }
 
@@ -1254,19 +1304,50 @@ async function selectCombatTarget(
     }
   }
 
+  for (const candidate of batch) {
+    if (candidate.guid === primary.guid) continue;
+    if (losMap.get(candidate.guid) === true) {
+      state.losMissStreaks.delete(candidate.guid);
+      state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+      if (isAlreadyEngaged) {
+        state.currentTargetGuid = null;
+      }
+      return candidate;
+    }
+  }
+
+  // Outdoors on rolling hills, a terrain crest can block chest-height LoS to every in-range
+  // target even though the pack is trivially reachable on foot. Crest the ridge toward the
+  // highest-priority candidate instead of exiting with "No hostiles in range."
+  if (self.position && !isIndoorLandblock(self.position.landblockId)) {
+    const approached = await tryApproachObstructedTarget(
+      ctx,
+      primary,
+      {
+        arrivalDistance:
+          cfg.style === "melee"
+            ? MELEE_ARRIVAL_DIST_M
+            : Math.min(18, Math.max(8, cfg.maxRange * 0.6)),
+        ignoreHostileBlockers: true,
+        allowPartialClose: true,
+      },
+      cfg,
+      state,
+    );
+    if (approached) return approached;
+    if (state.currentTargetGuid === primary.guid && !isAlreadyEngaged) {
+      return null;
+    }
+  }
+
   const cooldownUntil = Date.now() + OBSTRUCTED_COOLDOWN_MS;
   state.losMissStreaks.delete(primary.guid);
   state.obstructedCooldowns.set(primary.guid, cooldownUntil);
   if (isAlreadyEngaged) {
     state.currentTargetGuid = null;
   }
-
   for (const candidate of batch) {
     if (candidate.guid === primary.guid) continue;
-    if (losMap.get(candidate.guid) === true) {
-      state.losMissStreaks.delete(candidate.guid);
-      return candidate;
-    }
     if (losMap.get(candidate.guid) === false) {
       state.obstructedCooldowns.set(candidate.guid, cooldownUntil);
     }
@@ -1732,6 +1813,7 @@ export async function engageCombat(
     loadoutSession: createLoadoutSwapSession(effectiveLoadout ?? ctx.state),
     lastDamageProbe: null,
     currentTargetGuid: cfg.explicitGuid,
+    currentTargetName: cfg.explicitName,
     lastTargetGuid: cfg.explicitGuid,
     kills: 0,
     orbitSign: 1,
@@ -1806,6 +1888,7 @@ export async function engageCombat(
 
       const isNewTarget = state.currentTargetGuid !== target.guid;
       state.currentTargetGuid = target.guid;
+      state.currentTargetName = target.name;
       state.lastTargetGuid = target.guid;
       state.engagedGuids.add(target.guid);
       const dist = target.distanceToSelf ?? 0;

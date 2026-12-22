@@ -377,7 +377,7 @@ async function handleLiveApiEvent(
         }
         standbyDefense.lastTriggeredAt = now;
         await supervisor
-          .runTask("combat", { defensive: true, single: true, range: "20" })
+          .runTask("combat", { defensive: true, single: true, range: "20" }, "standby-defense")
           .catch(() => {});
       } finally {
         standbyDefense.inFlight = false;

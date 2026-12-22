@@ -26,6 +26,7 @@ import {
   formatHexId,
   formatOutdoorCoords,
   isIndoorLandblock,
+  outdoorGlobalXY,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -805,23 +806,37 @@ export interface FleeResult {
   remainingHostiles: number;
 }
 
+const FLEE_HEADING_OFFSETS_RAD = [
+  0,
+  Math.PI / 3,
+  -Math.PI / 3,
+  (2 * Math.PI) / 3,
+  (-2 * Math.PI) / 3,
+  Math.PI,
+] as const;
+const MIN_FLEE_HOP_PROGRESS_M = 10;
+
 /**
  * Compute an outdoor flee target `hopDistanceM` meters away from the distance-weighted centroid
- * of nearby hostiles (closer threats repel more strongly).
+ * of nearby hostiles (closer threats repel more strongly), optionally rotated by `angleOffsetRad`
+ * when retrying around steep cliffs or unwalkable terrain.
  */
 export function chooseFleeDestination(
   selfPos: LiveApiSchemas["WorldPosition"],
   hostiles: readonly LiveApiSchemas["EntitySummary"][],
   hopDistanceM = 85,
+  angleOffsetRad = 0,
 ): LiveApiSchemas["WorldPosition"] {
+  const selfGlobal = outdoorGlobalXY(selfPos);
   let rx = 0;
   let ry = 0;
   for (const h of hostiles) {
-    if (!h.position) continue;
+    if (!h.position || isIndoorLandblock(h.position.landblockId)) continue;
     const dist = worldDistance(selfPos, h.position);
     if (dist === null) continue;
-    const dx = selfPos.coords.x - h.position.coords.x;
-    const dy = selfPos.coords.y - h.position.coords.y;
+    const hGlobal = outdoorGlobalXY(h.position);
+    const dx = selfGlobal.x - hGlobal.x;
+    const dy = selfGlobal.y - hGlobal.y;
     const len = Math.hypot(dx, dy);
     if (len < 0.05) continue;
     const weight = 1 / Math.max(dist, 2.0);
@@ -829,8 +844,12 @@ export function chooseFleeDestination(
     ry += (dy / len) * weight;
   }
   const rLen = Math.hypot(rx, ry);
-  const ux = rLen > 0.05 ? rx / rLen : 0;
-  const uy = rLen > 0.05 ? ry / rLen : -1;
+  const baseUx = rLen > 0.05 ? rx / rLen : 0;
+  const baseUy = rLen > 0.05 ? ry / rLen : -1;
+  const cos = Math.cos(angleOffsetRad);
+  const sin = Math.sin(angleOffsetRad);
+  const ux = baseUx * cos - baseUy * sin;
+  const uy = baseUx * sin + baseUy * cos;
   return offsetOutdoorPosition(selfPos, ux * hopDistanceM, uy * hopDistanceM, selfPos.coords.z);
 }
 
@@ -885,6 +904,7 @@ export async function fleeToSafety(
     if (!self.position) break;
     await runSurvivalReflex(ctx, self, survivalResources, survivalConfig);
 
+    const indoor = isIndoorLandblock(self.position.landblockId);
     const selfZ = self.position.coords.z;
     const nearbyThreats = monsters.filter(
       (m) =>
@@ -892,7 +912,7 @@ export async function fleeToSafety(
         !m.isDead &&
         m.position != null &&
         (m.distanceToSelf ?? 999) <= safeRadiusM &&
-        Math.abs(m.position.coords.z - selfZ) <= 3.5,
+        (!indoor || Math.abs(m.position.coords.z - selfZ) <= 3.5),
     );
     remainingHostiles = nearbyThreats.length;
     const attackers = combat?.recentAttackers?.length ?? 0;
@@ -904,8 +924,12 @@ export async function fleeToSafety(
     if (hop >= maxHops) break;
 
     hops++;
-    let escapeDest: LiveApiSchemas["WorldPosition"] | null = null;
-    if (isIndoorLandblock(self.position.landblockId)) {
+    ctx.hud.setProgress([
+      `- [ ] Fleeing aggro (hop **${hops}/${maxHops}**, ${remainingHostiles} nearby hostiles)...`,
+    ]);
+
+    if (indoor) {
+      let escapeDest: LiveApiSchemas["WorldPosition"] | null = null;
       const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
       if (topology) {
         let bestScore = Number.NEGATIVE_INFINITY;
@@ -922,22 +946,53 @@ export async function fleeToSafety(
           }
         }
       }
+      if (!escapeDest) break;
+      await navigateToPosition(ctx, escapeDest, {
+        arrivalDistance: 2.0,
+        ignoreHostileBlockers: true,
+        survivalConfig,
+        maxSteps: 12,
+        doorPolicy: "open-only",
+      }).catch((err) => {
+        if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
+      });
     } else {
       const repellers = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
-      escapeDest = chooseFleeDestination(self.position, repellers, hopDistanceM);
+      let hopMoved = false;
+      for (const angleOffset of FLEE_HEADING_OFFSETS_RAD) {
+        await ctx.checkpoint();
+        if (ctx.signal.aborted) break;
+        const escapeDest = chooseFleeDestination(
+          self.position,
+          repellers,
+          hopDistanceM,
+          angleOffset,
+        );
+        const nav = await navigateToPosition(ctx, escapeDest, {
+          arrivalDistance: 12.0,
+          ignoreHostileBlockers: true,
+          survivalConfig,
+          maxSteps: 12,
+          doorPolicy: "open-only",
+        }).catch((err) => {
+          if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
+          return null;
+        });
+        if (nav?.reached) {
+          hopMoved = true;
+          break;
+        }
+        const afterHop = await ctx.client.getSelf(ctx.signal).catch(() => null);
+        const moved = afterHop?.position
+          ? (worldDistance(self.position, afterHop.position) ?? 0)
+          : 0;
+        if (moved >= MIN_FLEE_HOP_PROGRESS_M) {
+          hopMoved = true;
+          break;
+        }
+      }
+      if (!hopMoved) break;
     }
-
-    if (!escapeDest) break;
-    ctx.hud.setProgress([
-      `- [ ] Fleeing aggro (hop **${hops}/${maxHops}**, ${remainingHostiles} nearby hostiles)...`,
-    ]);
-    await navigateToPosition(ctx, escapeDest, {
-      arrivalDistance: isIndoorLandblock(escapeDest.landblockId) ? 2.0 : 12.0,
-      ignoreHostileBlockers: true,
-      survivalConfig,
-      maxSteps: 12,
-      doorPolicy: "open-only",
-    }).catch(() => {});
   }
 
   // Brief recovery pause once safe so standby-defense or follow-up fights don't catch us limping.
@@ -954,10 +1009,13 @@ export async function fleeToSafety(
           )
           .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
       ]);
+      const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
       const selfZ = self.position?.coords.z ?? 0;
-      if (hasSameFloorHostile(monsters, selfZ)) {
+      const livingHostiles = monsters.filter((m) => m.isHostile && !m.isDead);
+      const threatened = indoor ? hasSameFloorHostile(monsters, selfZ) : livingHostiles.length > 0;
+      if (threatened) {
         escaped = false;
-        remainingHostiles = monsters.filter((m) => m.isHostile && !m.isDead).length;
+        remainingHostiles = livingHostiles.length;
         break;
       }
       await runSurvivalReflex(ctx, self, survivalResources, DEFAULT_SURVIVAL_CONFIG);

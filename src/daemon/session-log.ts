@@ -15,6 +15,9 @@ export const BRAIN_NOTE_KINDS = ["hypothesis", "diagnosis", "pivot", "commentary
 /** Category of behind-the-scenes Brain note logged to the session timeline. */
 export type BrainNoteKind = (typeof BRAIN_NOTE_KINDS)[number];
 
+/** Origin of a launched task worker (`cli` = Brain/player command, `standby-defense` = daemon reflex). */
+export type TaskStartOrigin = "cli" | "standby-defense";
+
 /** Type guard verifying a user-supplied note kind against `BRAIN_NOTE_KINDS`. */
 export function isBrainNoteKind(value: unknown): value is BrainNoteKind {
   return typeof value === "string" && (BRAIN_NOTE_KINDS as readonly string[]).includes(value);
@@ -151,6 +154,7 @@ export type SessionEvent =
       task: string;
       filePath: string;
       args: Record<string, string | boolean>;
+      origin?: TaskStartOrigin;
     })
   | (SessionEventBase & {
       kind: "task-finish";
@@ -330,6 +334,8 @@ export function computeCompactFileDiff(
 
 /** Window after a kill during which AC's queued-swing `ActionCancelled` notice is suppressed as benign. */
 export const POST_KILL_CANCEL_SUPPRESS_MS = 1_500;
+/** Minimum fraction of max HP lost in a single hit/spell to emit a `combat-beat` (`heavy-hit`). */
+const HEAVY_HIT_HP_FRACTION = 0.2;
 
 /** Classify a server chat line as a progression milestone, or `null` if regular dialog. */
 function classifyProgressionMessage(
@@ -416,6 +422,17 @@ export class SessionRecorder {
     this.lastKillAt = 0;
     this.filePath = path.join(this.sessionsDir, `${baseName}.jsonl`);
     this.framesDir = path.join(this.sessionsDir, `${baseName}-frames`);
+
+    // Baseline any pre-existing dirty workspace files so only edits made during this session diff.
+    for (const dirtyPath of this.listModifiedWorkspaceFiles()) {
+      if (!this.fileSnapshots.has(dirtyPath)) {
+        try {
+          this.fileSnapshots.set(dirtyPath, fs.readFileSync(dirtyPath, "utf8"));
+        } catch {
+          // Ignore deleted or unreadable working-tree entries.
+        }
+      }
+    }
 
     this.append({
       ts,
@@ -513,6 +530,7 @@ export class SessionRecorder {
 
   finalizeCurrentSession(): void {
     if (!this.filePath) return;
+    this.flushCodeEdits("session-end");
     this.append({
       ...this.stamp(),
       kind: "session-end",
@@ -607,12 +625,35 @@ export class SessionRecorder {
     });
   }
 
+  private readGitHeadContent(filePath: string): string | null {
+    if (!fs.existsSync(path.join(this.rootDir, ".git"))) {
+      return null;
+    }
+    const rel = path.relative(this.rootDir, filePath).split(path.sep).join("/");
+    // Only tracked `src/` files exist in HEAD; `local-tasks/` is gitignored.
+    if (!rel.startsWith("src/")) return null;
+    try {
+      return execFileSync("git", ["show", `HEAD:${rel}`], {
+        cwd: this.rootDir,
+        timeout: 400,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return null;
+    }
+  }
+
   private diffAndTrackFile(task: string, filePath: string): void {
+    if (!fs.existsSync(filePath)) {
+      this.fileSnapshots.delete(filePath);
+      return;
+    }
     try {
       const currentContent = fs.readFileSync(filePath, "utf8");
-      const previousContent = this.fileSnapshots.get(filePath);
+      const previousContent = this.fileSnapshots.get(filePath) ?? this.readGitHeadContent(filePath);
       this.fileSnapshots.set(filePath, currentContent);
-      if (previousContent !== undefined) {
+      if (previousContent !== null) {
         const diff = computeCompactFileDiff(previousContent, currentContent);
         if (diff) {
           this.append({
@@ -655,6 +696,18 @@ export class SessionRecorder {
     }
   }
 
+  /** Emit `brain-code-edit` diffs for tracked or modified workspace `.ts` files since last snapshot. */
+  flushCodeEdits(contextLabel: string, extraPaths: readonly string[] = []): void {
+    const trackedPaths = new Set<string>([
+      ...this.fileSnapshots.keys(),
+      ...extraPaths,
+      ...this.listModifiedWorkspaceFiles(),
+    ]);
+    for (const candidate of trackedPaths) {
+      this.diffAndTrackFile(contextLabel, candidate);
+    }
+  }
+
   /**
    * Record task launch and automatically emit `brain-code-edit` diffs for the launched task
    * file and any modified workspace `.ts` files under `src/` or `local-tasks/` since the previous run.
@@ -663,11 +716,9 @@ export class SessionRecorder {
     task: string,
     filePath: string,
     args: Record<string, string | boolean>,
+    origin: TaskStartOrigin = "cli",
   ): SessionEvent {
-    const trackedPaths = new Set<string>([filePath, ...this.listModifiedWorkspaceFiles()]);
-    for (const candidate of trackedPaths) {
-      this.diffAndTrackFile(task, candidate);
-    }
+    this.flushCodeEdits(task, [filePath]);
 
     return this.append({
       ...this.stamp(),
@@ -675,6 +726,7 @@ export class SessionRecorder {
       task,
       filePath,
       args,
+      origin,
     });
   }
 
@@ -774,6 +826,21 @@ export class SessionRecorder {
           message: text,
           ...(ambient ? { ambient: true } : {}),
         });
+        if (!ambient && event.channel === "magic" && self && self.healthMax > 0) {
+          const spellHit = /\byou for (\d+) points? with /i.exec(text);
+          if (spellHit?.[1]) {
+            const damage = Number.parseInt(spellHit[1], 10);
+            const pct = damage / self.healthMax;
+            if (pct >= HEAVY_HIT_HP_FRACTION) {
+              this.append({
+                ...this.stamp(),
+                kind: "combat-beat",
+                beat: "heavy-hit",
+                message: `${text} (${Math.round(pct * 100)}% of max HP)`,
+              });
+            }
+          }
+        }
         return;
       }
 
@@ -922,7 +989,7 @@ export class SessionRecorder {
           });
         } else if (
           d.kind === "defender-notification" &&
-          (d.healthPercent >= 0.2 || (d.criticalHit && d.damage >= 15))
+          (d.healthPercent >= HEAVY_HIT_HP_FRACTION || (d.criticalHit && d.damage >= 15))
         ) {
           this.append({
             ...this.stamp(),

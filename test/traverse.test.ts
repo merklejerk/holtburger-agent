@@ -27,6 +27,7 @@ vi.mock("../src/sdk/combat.js", async (importOriginal) => {
 import {
   chooseFleeDestination,
   escalateWithPayload,
+  fleeToSafety,
   survivalConfigForPosture,
   traverse,
 } from "../src/sdk/traverse.js";
@@ -316,17 +317,95 @@ describe("traverse policy coordinator", () => {
     );
   });
 
-  it("chooseFleeDestination points away from the distance-weighted hostile centroid", () => {
-    const selfPos = makeWorldPos(0x312f0010, 96, 96, 10);
-    // Pack is directly north (+Y) of self -> flee destination must move south (-Y).
+  it("chooseFleeDestination points away from the distance-weighted hostile centroid across landblock seams and supports rotation", () => {
+    const selfPos = makeWorldPos(0x31310010, 4, 96, 10);
+    // Pack sits across the western landblock seam (0x3031, x=190 -> 6m west of self).
+    // Flee destination must move east (+X), not wrap west by 186m.
     const dest = chooseFleeDestination(
       selfPos,
       [
-        makeEntity({ guid: 1, position: makeWorldPos(0x312f0010, 96, 104, 10), isHostile: true }),
-        makeEntity({ guid: 2, position: makeWorldPos(0x312f0010, 98, 108, 10), isHostile: true }),
+        makeEntity({ guid: 1, position: makeWorldPos(0x30310010, 190, 96, 10), isHostile: true }),
+        makeEntity({ guid: 2, position: makeWorldPos(0x30310010, 188, 98, 10), isHostile: true }),
       ],
       60,
     );
-    expect(dest.coords.y).toBeLessThan(selfPos.coords.y - 50);
+    expect(dest.landblockId >>> 16).toBe(0x3131);
+    expect(dest.coords.x).toBeGreaterThan(selfPos.coords.x + 50);
+
+    // Rotating by +90 deg turns an east (+X) heading into north (+Y).
+    const rotated = chooseFleeDestination(
+      selfPos,
+      [makeEntity({ guid: 1, position: makeWorldPos(0x30310010, 190, 96, 10), isHostile: true })],
+      60,
+      Math.PI / 2,
+    );
+    expect(rotated.coords.y).toBeGreaterThan(selfPos.coords.y + 50);
+  });
+
+  it("fleeToSafety rotates heading after an unreachable 0m direction instead of repeating it", async () => {
+    const startPos = makeWorldPos(0x31310010, 96, 96, 10);
+    const safePos = makeWorldPos(0x31310018, 160, 150, 10);
+    let escapedYet = false;
+
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: false,
+        reason: "no-path",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 85,
+      })
+      .mockImplementationOnce(async () => {
+        escapedYet = true;
+        return {
+          reached: true,
+          reason: "arrived",
+          steps: 1,
+          completedDestinations: 1,
+          finalDistance: 4,
+        };
+      });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn().mockImplementation(async () =>
+          makeSelfView({
+            combatMode: "peace",
+            position: escapedYet ? safePos : startPos,
+          }),
+        ),
+        getCombat: vi.fn().mockImplementation(async () => ({
+          combatMode: "peace",
+          state: "idle",
+          target: null,
+          profile: null,
+          recentAttackers: escapedYet ? [] : [99],
+        })),
+        getEntities: vi.fn().mockImplementation(async () =>
+          escapedYet
+            ? []
+            : [
+                makeEntity({
+                  guid: 99,
+                  position: makeWorldPos(0x31310010, 96, 104, 10),
+                  isHostile: true,
+                  distanceToSelf: 8,
+                }),
+              ],
+        ),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const res = await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false });
+    expect(res.escaped).toBe(true);
+    expect(res.hops).toBe(1);
+    expect(mockNavigateToPosition).toHaveBeenCalledTimes(2);
+    const firstDest = mockNavigateToPosition.mock.calls[0]?.[1];
+    const secondDest = mockNavigateToPosition.mock.calls[1]?.[1];
+    expect(secondDest).not.toEqual(firstDest);
   });
 });

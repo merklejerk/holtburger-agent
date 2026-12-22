@@ -11,7 +11,7 @@ import type {
 import { TASK_ROOTS } from "../sdk/task-runtime.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
-import type { SessionRecorder } from "./session-log.js";
+import type { SessionRecorder, TaskStartOrigin } from "./session-log.js";
 import { createTaskTypechecker, type TaskValidator } from "./task-typecheck.js";
 
 /** Minimal handle abstracting a task worker child process so supervisor logic is unit-testable. */
@@ -125,6 +125,7 @@ interface ActiveWorkerState {
   stderrTail: string[];
   stoppingIntentional: boolean;
   completedGracefully: boolean;
+  escalated: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
 }
@@ -408,13 +409,18 @@ export class TaskSupervisor {
   /**
    * Launch a task worker. Automatically stops and replaces any currently running task.
    */
-  runTask(task: string, args: Record<string, string | boolean> = {}): Promise<ActiveTaskSummary> {
-    return this.enqueueTransition(() => this.runTaskInternal(task, args));
+  runTask(
+    task: string,
+    args: Record<string, string | boolean> = {},
+    origin: TaskStartOrigin = "cli",
+  ): Promise<ActiveTaskSummary> {
+    return this.enqueueTransition(() => this.runTaskInternal(task, args, origin));
   }
 
   private async runTaskInternal(
     task: string,
     args: Record<string, string | boolean> = {},
+    origin: TaskStartOrigin = "cli",
   ): Promise<ActiveTaskSummary> {
     if (!this.proxyUrl) {
       throw new Error("Supervisor proxyUrl is not configured");
@@ -432,7 +438,7 @@ export class TaskSupervisor {
       await this.stopTaskInternal("replaced-by-new-task", false);
     }
 
-    this.sessionLog?.recordTaskStart(taskName, filePath, args);
+    this.sessionLog?.recordTaskStart(taskName, filePath, args, origin);
 
     const summary: ActiveTaskSummary = {
       id: `task-${this.taskCounter++}`,
@@ -462,6 +468,7 @@ export class TaskSupervisor {
       stderrTail: [],
       stoppingIntentional: false,
       completedGracefully: false,
+      escalated: false,
       exitPromise,
       resolveExit,
     };
@@ -551,6 +558,7 @@ export class TaskSupervisor {
         this.sessionLog?.recordTaskBeat(state.summary.name, msg.category, msg.summary, msg.data);
         break;
       case "escalate":
+        state.escalated = true;
         this.sessionLog?.recordTaskEscalate(state.summary.name, msg.reason, msg.details);
         this.sessionLog?.recordBrainWake("task-escalated", `${state.summary.name}: ${msg.reason}`);
         this.inbox.push({
@@ -581,7 +589,12 @@ export class TaskSupervisor {
           this._lastTaskFinishedAt = Date.now();
         }
         this.sessionLog?.recordTaskFinish(state.summary.name, msg.summary, msg.data);
-        this.sessionLog?.recordBrainWake("task-finished", `${state.summary.name}: ${msg.summary}`);
+        if (!state.escalated) {
+          this.sessionLog?.recordBrainWake(
+            "task-finished",
+            `${state.summary.name}: ${msg.summary}`,
+          );
+        }
         this.inbox.push({
           kind: "task-finished",
           source: { kind: "system" },

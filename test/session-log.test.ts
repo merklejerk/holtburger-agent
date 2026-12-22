@@ -471,4 +471,90 @@ describe("session-log", () => {
     expect(dialogs[2]).toMatchObject({ message: "I collect only phyntos wasp wings." });
     expect(dialogs[2]?.kind === "dialog" ? dialogs[2].ambient : undefined).toBeUndefined();
   });
+
+  it("logs spell heavy-hits, task-start origin, and flushes pending edits on session end", () => {
+    const rootDir = createTempDir();
+    let clock = 1_700_000_000_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "+Lucia",
+      now: () => clock,
+    });
+    const started = rec.startRecording({ label: "Polish", keyframes: false });
+
+    const taskFile = path.join(rootDir, "local-tasks", "farm.ts");
+    fs.mkdirSync(path.dirname(taskFile), { recursive: true });
+    fs.writeFileSync(taskFile, "export const v = 1;\n", "utf8");
+    rec.recordTaskStart("combat", taskFile, { defensive: true }, "standby-defense");
+
+    const selfSummary = {
+      guid: 1,
+      name: "+Lucia",
+      lifecycle: "in-world",
+      health: 28,
+      healthMax: 238,
+      stamina: 340,
+      staminaMax: 375,
+      mana: 330,
+      manaMax: 330,
+      combatMode: "missile",
+      outdoorCoords: null,
+      landblockId: "0x31310021",
+      burden: 0.7,
+    };
+
+    // Heavy spell nuke (>= 20% max HP) emits a heavy-hit combat-beat; self-heal does not.
+    rec.recordLiveApiEvent(
+      {
+        seq: 1,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "magic",
+          speaker: null,
+          message: "Peerless Drudge depletes you for 171 points with Martyr's Hecatomb V.",
+        },
+      },
+      selfSummary,
+    );
+    rec.recordLiveApiEvent(
+      {
+        seq: 2,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "magic",
+          speaker: null,
+          message: "You heal yourself for 176 Health points.",
+        },
+      },
+      selfSummary,
+    );
+
+    // Edit file AFTER the last task-start -> stopRecording() flushes brain-code-edit before session-end.
+    clock += 2_000;
+    fs.writeFileSync(taskFile, "export const v = 2;\n", "utf8");
+    rec.stopRecording();
+
+    const events = readJsonl(started.filePath);
+    const startEvt = events.find((e) => e.kind === "task-start");
+    expect(startEvt).toMatchObject({
+      kind: "task-start",
+      task: "combat",
+      origin: "standby-defense",
+    });
+
+    const heavyHits = events.filter((e) => e.kind === "combat-beat" && e.beat === "heavy-hit");
+    expect(heavyHits).toHaveLength(1);
+    expect(heavyHits[0]?.kind === "combat-beat" ? heavyHits[0].message : "").toContain(
+      "72% of max HP",
+    );
+
+    const editIdx = events.findIndex((e) => e.kind === "brain-code-edit");
+    const endIdx = events.findIndex((e) => e.kind === "session-end");
+    expect(editIdx).toBeGreaterThan(-1);
+    expect(editIdx).toBeLessThan(endIdx);
+  });
 });
