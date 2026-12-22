@@ -188,13 +188,18 @@ export function formatEntityTag(label: string, guid: number): string {
   return `[${safeLabel}](${formatHexId(unsigned)})`;
 }
 
-/** Format outdoor AC coordinates into a clickable h3d waypoint string (e.g. `42.3N, 15.8E`). */
+/** Format outdoor AC coordinates into a clickable h3d waypoint string (e.g. `42.3N, 15.8E`), matching AC truncation toward zero. */
 export function formatOutdoorCoords(
-  coords: Pick<LiveApiSchemas["OutdoorCoordsView"], "lat" | "lon">,
+  coords: Pick<LiveApiSchemas["OutdoorCoordsView"], "lat" | "lon"> & { label?: string },
 ): string {
-  const nsVal = Math.abs(coords.lat).toFixed(1);
+  if (coords.label) {
+    return coords.label;
+  }
+  const truncTenths = (value: number): string =>
+    (Math.floor(Math.abs(value) * 10 + 1e-6) / 10).toFixed(1);
+  const nsVal = truncTenths(coords.lat);
   const nsDir = coords.lat >= 0 ? "N" : "S";
-  const ewVal = Math.abs(coords.lon).toFixed(1);
+  const ewVal = truncTenths(coords.lon);
   const ewDir = coords.lon >= 0 ? "E" : "W";
   return `${nsVal}${nsDir}, ${ewVal}${ewDir}`;
 }

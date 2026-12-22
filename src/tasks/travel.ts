@@ -396,9 +396,9 @@ export default defineTask({
               ? args.label.trim().slice(0, 64)
               : coordLabel;
           await ctx.hud.setWaypoint?.({
-            coords: coordLabel,
+            coords: null,
             label: waypointLabel,
-            position: null,
+            position: resolved.position,
           });
           const result = await runTraverseAndFinalize(ctx, [resolved.position], {
             goalLabel: coordLabel,
@@ -455,12 +455,14 @@ export default defineTask({
             arrivalDistance: entityArrival,
             fallbackArrivalDistance,
             maxAcceptableArrival,
+            allowOutdoorWindowReach,
           } = resolveEntityArrivalPlan(target, explicitDistance);
           const res = await traverse(ctx, [target.position], {
             goalLabel: target.name,
             policy,
             arrivalDistance: Math.max(entityArrival, 2.5),
             ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
+            allowOutdoorWindowReach,
             gait,
             maxSteps,
             maxDropHeight,

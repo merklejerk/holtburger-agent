@@ -64,6 +64,11 @@ describe("spatial helpers", () => {
 
     expect(formatOutdoorCoords({ lat: 42.34, lon: 15.81 })).toBe("42.3N, 15.8E");
     expect(formatOutdoorCoords({ lat: -12.5, lon: -88.04 })).toBe("12.5S, 88.0W");
+    // Truncates toward zero like AC radar labels instead of rounding up on >= 0.05.
+    expect(formatOutdoorCoords({ lat: -61.8919, lon: 82.1655 })).toBe("61.8S, 82.1E");
+    expect(formatOutdoorCoords({ lat: -61.95, lon: 82.15, label: "61.9S, 82.1E" })).toBe(
+      "61.9S, 82.1E",
+    );
   });
 
   it("extracts horizontal forward vectors from AC quaternions", () => {

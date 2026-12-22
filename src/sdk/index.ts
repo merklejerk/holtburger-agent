@@ -98,6 +98,7 @@ export {
   type EnterPortalResult,
   enterPortal,
   escapeEdgeDrop,
+  hasInteractionLineOfSight,
   MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M,
   matchPortalEntity,
   type NavIncident,

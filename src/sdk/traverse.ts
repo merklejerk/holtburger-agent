@@ -107,6 +107,7 @@ export interface TraverseOptions
     NavigateOptions,
     | "arrivalDistance"
     | "fallbackArrivalDistance"
+    | "allowOutdoorWindowReach"
     | "gait"
     | "maxSteps"
     | "stuckTimeoutMs"
@@ -523,6 +524,9 @@ export async function traverse(
     ...(options.arrivalDistance !== undefined ? { arrivalDistance: options.arrivalDistance } : {}),
     ...(options.fallbackArrivalDistance !== undefined
       ? { fallbackArrivalDistance: options.fallbackArrivalDistance }
+      : {}),
+    ...(options.allowOutdoorWindowReach !== undefined
+      ? { allowOutdoorWindowReach: options.allowOutdoorWindowReach }
       : {}),
     ...(options.gait !== undefined ? { gait: options.gait } : {}),
     ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),

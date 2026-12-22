@@ -10,8 +10,10 @@ import {
   escapeSteepSlopeDownhill,
   findCrowdBlockers,
   findIndoorCellCorridor,
+  hasInteractionLineOfSight,
   IDENTITY_ROTATION,
   jumpOffDropLip,
+  MAX_OUTDOOR_WINDOW_DZ_M,
   makePathGoal,
   type NavWatchSpec,
   offsetOutdoorPosition,
@@ -32,6 +34,7 @@ import {
   type SurvivalConfig,
 } from "./reflex.js";
 import {
+  distance2d,
   distance3d,
   isIndoorLandblock,
   landblockBlock,
@@ -46,6 +49,7 @@ export {
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   escapeEdgeDrop,
+  hasInteractionLineOfSight,
   matchPortalEntity,
   type NavWatchSpec,
   resolveCellFloorPosition,
@@ -91,6 +95,11 @@ const DOORWAY_VERTICAL_PENALTY = 5.0;
 const MAX_ENTRANCE_CANDIDATES = 4;
 /** Outward offset from doorway `floorCenter` onto the exterior threshold (fits narrow ~2m tower ledges). */
 const DOORWAY_EXTERIOR_OFFSET_M = 1.8;
+/** Minimum portal height (meters) for an outdoor-facing walk-up service window/counter aperture. */
+const MIN_OUTDOOR_WINDOW_HEIGHT_M = 0.8;
+/** Preferred and minimum exterior stand-off distances (meters) in front of an outdoor service window. */
+const WINDOW_EXTERIOR_OFFSET_M = 1.2;
+const MIN_WINDOW_EXTERIOR_OFFSET_M = 0.6;
 const MAX_OUTDOOR_ARRIVAL_RADIUS_M = 16.0;
 /** Proximity threshold for mid-leg `entities_lifecycle` portal detour replans (h3d enforces actual portal clearance via `avoidPortals: true`). */
 export const OUTDOOR_PORTAL_AVOID_RADIUS = 7.5;
@@ -123,6 +132,12 @@ export interface NavigateOptions {
    * `goal-unreachable` at `arrivalDistance` (e.g. indoor vendors standing behind deep shop counters).
    */
   fallbackArrivalDistance?: number;
+  /**
+   * When true, an outdoor caller targeting an indoor entity may stop at an exterior walk-up
+   * service window/counter within arrival range if torso-height line of sight is unobstructed
+   * and walking to the window is no longer than entering through a walkable doorway.
+   */
+  allowOutdoorWindowReach?: boolean;
   /** Movement gait (default `"run"`). */
   gait?: LiveApiSchemas["Gait"];
   /** Maximum planning/steering legs before giving up (default `60`). */
@@ -300,15 +315,18 @@ interface ActiveLegCursor {
 /**
  * Single source of truth for entity arrival tolerances across `navigateToEntity` and `travel --entity`:
  * indoor vendors try `DEFAULT_VENDOR_ARRIVAL_DISTANCE_M` first and fall back to
- * `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M` behind deep shop counters when no explicit override is set.
+ * `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M` behind deep shop counters when no explicit override is set,
+ * and indoor vendors/NPCs behind exterior service windows opt into `allowOutdoorWindowReach`.
  */
 export function resolveEntityArrivalPlan(
-  target: Pick<LiveApiSchemas["EntitySummary"], "isVendor" | "position">,
+  target: Pick<LiveApiSchemas["EntitySummary"], "isVendor" | "position"> &
+    Partial<Pick<LiveApiSchemas["EntitySummary"], "category">>,
   explicitDistance?: number | null,
 ): {
   arrivalDistance: number;
   fallbackArrivalDistance?: number;
   maxAcceptableArrival: number;
+  allowOutdoorWindowReach: boolean;
 } {
   const hasExplicit = explicitDistance !== undefined && explicitDistance !== null;
   const arrivalDistance = hasExplicit
@@ -316,18 +334,20 @@ export function resolveEntityArrivalPlan(
     : target.isVendor
       ? DEFAULT_VENDOR_ARRIVAL_DISTANCE_M
       : 2.0;
+  const targetIndoor = target.position != null && isIndoorLandblock(target.position.landblockId);
   const fallbackArrivalDistance =
     !hasExplicit &&
     target.isVendor &&
-    target.position != null &&
-    isIndoorLandblock(target.position.landblockId) &&
+    targetIndoor &&
     MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M > arrivalDistance
       ? MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M
       : undefined;
+  const allowOutdoorWindowReach = targetIndoor && (target.isVendor || target.category === "npc");
   return {
     arrivalDistance,
     ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
     maxAcceptableArrival: fallbackArrivalDistance ?? arrivalDistance,
+    allowOutdoorWindowReach,
   };
 }
 
@@ -442,6 +462,178 @@ function collectOutdoorDoorways(
     }
   }
   return doorways;
+}
+
+interface OutdoorWindowCandidate {
+  exteriorPos: LiveApiSchemas["WorldPosition"];
+  distFromTarget: number;
+}
+
+/**
+ * Find exterior stand-points right outside walk-up service windows/stalls connected to
+ * `destination`'s indoor cell (directly or via a 1-hop counter/window cell) within `maxReachRadius`.
+ */
+function collectOutdoorWindowCandidates(
+  topology: LiveApiSchemas["WorldCellsView"],
+  destination: LiveApiSchemas["WorldPosition"],
+  maxReachRadius: number,
+): OutdoorWindowCandidate[] {
+  if (maxReachRadius <= MIN_WINDOW_EXTERIOR_OFFSET_M) return [];
+  const cellById = new Map<number, LiveApiSchemas["CellTopologyView"]>();
+  for (const cell of topology.cells) {
+    cellById.set(toUint32(cell.cellId), cell);
+  }
+  const destCell = cellById.get(toUint32(destination.landblockId));
+  if (!destCell) return [];
+
+  const adjacentCells: LiveApiSchemas["CellTopologyView"][] = [destCell];
+  const seenCellIds = new Set<number>([toUint32(destCell.cellId)]);
+  for (const portal of destCell.portals) {
+    if (portal.otherCellId == null) continue;
+    const neighborId = toUint32(portal.otherCellId);
+    if (seenCellIds.has(neighborId)) continue;
+    const neighbor = cellById.get(neighborId);
+    if (neighbor) {
+      seenCellIds.add(neighborId);
+      adjacentCells.push(neighbor);
+    }
+  }
+
+  const candidates: OutdoorWindowCandidate[] = [];
+  for (const cell of adjacentCells) {
+    for (const portal of cell.portals) {
+      if (!portal.isOutdoor || portal.height < MIN_OUTDOOR_WINDOW_HEIGHT_M) continue;
+      if (Math.abs(portal.floorCenter.z - destination.coords.z) > MAX_OUTDOOR_WINDOW_DZ_M) continue;
+      const distToPortal = distance2d(destination.coords, portal.floorCenter);
+      const maxOffset = maxReachRadius - distToPortal - 0.25;
+      if (maxOffset < MIN_WINDOW_EXTERIOR_OFFSET_M) continue;
+
+      let ox = 0;
+      let oy = 0;
+      if (portal.inwardNormal) {
+        const nLen = Math.hypot(portal.inwardNormal.x, portal.inwardNormal.y);
+        if (nLen > 0.05) {
+          ox = -portal.inwardNormal.x / nLen;
+          oy = -portal.inwardNormal.y / nLen;
+        }
+      }
+      if (ox === 0 && oy === 0) {
+        const dx = portal.floorCenter.x - destination.coords.x;
+        const dy = portal.floorCenter.y - destination.coords.y;
+        const len = Math.hypot(dx, dy);
+        if (len <= 0.05) continue;
+        ox = dx / len;
+        oy = dy / len;
+      }
+
+      const offset = Math.min(WINDOW_EXTERIOR_OFFSET_M, maxOffset);
+      const standX = portal.floorCenter.x + ox * offset;
+      const standY = portal.floorCenter.y + oy * offset;
+      // Measure distance in `destination`'s block frame before `makeOutdoorBlockPos` wraps across landblock edges.
+      const distFromTarget = Math.hypot(
+        standX - destination.coords.x,
+        standY - destination.coords.y,
+      );
+      if (distFromTarget > maxReachRadius) continue;
+      const exteriorPos = makeOutdoorBlockPos(
+        destination.landblockId,
+        standX,
+        standY,
+        destination.coords.z,
+      );
+      candidates.push({ exteriorPos, distFromTarget });
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Attempt to reach an indoor interactable entity from outdoors via an exterior walk-up service
+ * window/counter when torso-height line of sight is unobstructed and no longer than entering
+ * through the nearest walkable doorway. Returns `null` to fall back to normal doorway entry.
+ */
+async function tryReachOutdoorWindow(
+  ctx: TaskContext,
+  topology: LiveApiSchemas["WorldCellsView"],
+  startPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  entrances: readonly OutdoorDoorway[],
+  options: Omit<NavigateOptions, "nextDestinations">,
+): Promise<NavigateResult | null> {
+  const arrivalRadius = options.arrivalDistance ?? 0;
+  const primaryReach = arrivalRadius > 0 ? arrivalRadius : DEFAULT_VENDOR_ARRIVAL_DISTANCE_M;
+  const maxReach = Math.max(primaryReach, options.fallbackArrivalDistance ?? 0);
+
+  const directDist = worldDistance(startPos, destination);
+  if (
+    directDist !== null &&
+    directDist <= primaryReach &&
+    (await hasInteractionLineOfSight(ctx.client, startPos, destination, ctx.signal))
+  ) {
+    return {
+      reached: true,
+      reason: "arrived",
+      steps: 0,
+      completedDestinations: 1,
+      finalDistance: directDist,
+    };
+  }
+
+  const bestDoorway = entrances[0];
+  const bestDoorwayCost = bestDoorway
+    ? doorwayOutdoorDistance(startPos, destination.landblockId, bestDoorway.portal) +
+      distance3d(bestDoorway.portal.floorCenter, destination.coords)
+    : Number.POSITIVE_INFINITY;
+  const windowCandidates = collectOutdoorWindowCandidates(topology, destination, maxReach)
+    .map((c) => ({
+      ...c,
+      walkDist: worldDistance(startPos, c.exteriorPos) ?? Number.POSITIVE_INFINITY,
+    }))
+    .filter((c) => c.walkDist <= bestDoorwayCost)
+    .sort((a, b) => a.walkDist - b.walkDist);
+
+  for (const candidate of windowCandidates) {
+    if (
+      !(await hasInteractionLineOfSight(ctx.client, candidate.exteriorPos, destination, ctx.signal))
+    ) {
+      continue;
+    }
+    const approachArrival = Math.max(0.25, Math.min(0.8, maxReach - candidate.distFromTarget));
+    const approach = await navigateToPosition(ctx, candidate.exteriorPos, {
+      ...options,
+      allowOutdoorWindowReach: false,
+      arrivalDistance: approachArrival,
+    });
+    if (!approach.reached) {
+      if (
+        approach.reason === "spotted-target" ||
+        approach.reason === "teleported" ||
+        approach.reason === "blocked-by-hostiles"
+      ) {
+        return approach;
+      }
+      continue;
+    }
+    const afterSelf = await ctx.client.getSelf(ctx.signal);
+    const finalDist = afterSelf.position ? worldDistance(afterSelf.position, destination) : null;
+    if (
+      afterSelf.position &&
+      finalDist !== null &&
+      finalDist <= maxReach &&
+      (await hasInteractionLineOfSight(ctx.client, afterSelf.position, destination, ctx.signal))
+    ) {
+      return {
+        reached: true,
+        reason: "arrived",
+        steps: approach.steps,
+        completedDestinations: 1,
+        finalDistance: finalDist,
+        ...(approach.incidents ? { incidents: approach.incidents } : {}),
+        ...(approach.timing ? { timing: approach.timing } : {}),
+      };
+    }
+  }
+  return null;
 }
 
 interface OutdoorDoorway {
@@ -618,6 +810,21 @@ async function bridgeThresholdIfNeeded(
         maxDropHeight,
       );
     }
+
+    // For interactable indoor vendors/NPCs with an exterior walk-up service window, prefer
+    // standing directly outside the window over detouring around the building through a doorway.
+    if (options.allowOutdoorWindowReach) {
+      const windowResult = await tryReachOutdoorWindow(
+        ctx,
+        topology,
+        startPos,
+        destination,
+        entrances,
+        bridgeOptions,
+      );
+      if (windowResult) return windowResult;
+    }
+
     if (entrances.length === 0) return null;
 
     const doorPolicy = options.doorPolicy ?? DEFAULT_DOOR_POLICY;
@@ -2470,8 +2677,12 @@ export async function navigateToEntity(
     };
   }
 
-  const { arrivalDistance, fallbackArrivalDistance, maxAcceptableArrival } =
-    resolveEntityArrivalPlan(target, options.arrivalDistance);
+  const {
+    arrivalDistance,
+    fallbackArrivalDistance,
+    maxAcceptableArrival,
+    allowOutdoorWindowReach,
+  } = resolveEntityArrivalPlan(target, options.arrivalDistance);
   const gait = options.gait ?? "run";
   const stuckTimeoutMs = options.stuckTimeoutMs ?? 2_500;
 
@@ -2522,6 +2733,7 @@ export async function navigateToEntity(
     ...options,
     arrivalDistance: Math.max(arrivalDistance, 2.5),
     ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
+    allowOutdoorWindowReach: options.allowOutdoorWindowReach ?? allowOutdoorWindowReach,
   });
   if (navResult.reason === "teleported" || !navResult.reached) {
     return navResult;

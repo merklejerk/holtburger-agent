@@ -54,8 +54,19 @@ describe("CLI isSafeWorldUseTarget", () => {
         MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M - 0.5,
       ),
     ).toBe(true);
-    // Reject when standing outdoors trying to reach an indoor vendor, or beyond counter range.
+    // Reject when standing outdoors trying to reach an indoor vendor without verified window LoS, or beyond counter range.
     expect(isSafeWorldUseTarget("use-entity", 0xa9b40029, vendor, 3.0)).toBe(false);
+    // Allow when torso-height LoS across an open exterior service window has been verified.
+    expect(isSafeWorldUseTarget("use-entity", 0xa9b40029, vendor, 3.0, true)).toBe(true);
+    expect(
+      isSafeWorldUseTarget(
+        "use-entity",
+        0xa9b40029,
+        vendor,
+        MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M + 0.5,
+        true,
+      ),
+    ).toBe(false);
     expect(
       isSafeWorldUseTarget(
         "use-entity",

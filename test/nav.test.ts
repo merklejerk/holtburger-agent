@@ -48,6 +48,7 @@ function makeCell(
     fy: number;
     fz?: number;
     isOutdoor?: boolean;
+    height?: number;
     inwardNormal?: { x: number; y: number; z: number };
     traversal?: "walk" | "drop" | "none";
     dropHeight?: number | null;
@@ -63,7 +64,7 @@ function makeCell(
     portals: portals.map((p) => ({
       center: { x: p.fx, y: p.fy, z: (p.fz ?? z) + 1 },
       floorCenter: { x: p.fx, y: p.fy, z: p.fz ?? z },
-      height: 3,
+      height: p.height ?? 3,
       minZ: p.fz ?? z,
       isOutdoor: p.isOutdoor ?? false,
       otherCellId: p.otherCellId,
@@ -1665,5 +1666,154 @@ describe("nav helpers", () => {
           (g.kind === "follow-path" && g.waypoints.some((w) => w.landblockId === roofHatchCell)),
       ),
     ).toBe(true);
+  });
+
+  it("navigateToEntity stops outside an exterior walk-up service window only when LoS is clear and shorter than the doorway", async () => {
+    const shopCellId = 0xe6320118;
+    const windowCellId = 0xe632012f;
+    const northDoorCellId = 0xe6320119;
+    const vendorGuid = 0x7e632010;
+    const vendorPos = makeWorldPos(shopCellId, 39.24, 28.32, 28.0);
+
+    const cells: LiveApiSchemas["CellTopologyView"][] = [
+      makeCell(
+        shopCellId,
+        36.11,
+        35.85,
+        28.0,
+        [
+          { otherCellId: northDoorCellId, fx: 39.11, fy: 35.85, fz: 28.15, traversal: "walk" },
+          {
+            otherCellId: windowCellId,
+            fx: 39.61,
+            fy: 27.61,
+            fz: 29.15,
+            height: 1.5,
+            traversal: "none",
+          },
+        ],
+        { x: 38.58, y: 35.58, z: 28.0 },
+      ),
+      makeCell(windowCellId, 36.11, 35.85, 28.0, [
+        {
+          otherCellId: shopCellId,
+          fx: 39.61,
+          fy: 27.61,
+          fz: 29.15,
+          height: 1.5,
+          traversal: "none",
+        },
+        {
+          otherCellId: null,
+          isOutdoor: true,
+          fx: 39.61,
+          fy: 27.11,
+          fz: 29.15,
+          height: 1.5,
+          traversal: "none",
+          inwardNormal: { x: 0, y: 1, z: 0 },
+        },
+      ]),
+      makeCell(
+        northDoorCellId,
+        36.11,
+        35.85,
+        28.0,
+        [
+          { otherCellId: shopCellId, fx: 39.11, fy: 35.85, fz: 28.15, traversal: "walk" },
+          {
+            otherCellId: null,
+            isOutdoor: true,
+            fx: 39.11,
+            fy: 36.35,
+            fz: 28.15,
+            height: 2.5,
+            traversal: "walk",
+            inwardNormal: { x: 0, y: -1, z: 0 },
+          },
+        ],
+        { x: 39.11, y: 36.1, z: 28.0 },
+      ),
+    ];
+
+    const runScenario = async (opts: {
+      startPos: LiveApiSchemas["WorldPosition"];
+      windowBlocked: boolean;
+    }) => {
+      const { ctx, steerGoals } = createNavHarness({
+        startPos: opts.startPos,
+        cells,
+        entities: () => [
+          makeEntity({
+            guid: vendorGuid,
+            name: "Xi Hau-Lai the Weaponsmith",
+            category: "vendor",
+            isVendor: true,
+            position: vendorPos,
+            distanceToSelf: 7.0,
+          }),
+        ],
+        preview: (req, selfPos) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: req.rays.map(() => ({ hit: opts.windowBlocked, uncovered: false })),
+            };
+          }
+          if (req.kind === "outdoor-path") {
+            return {
+              kind: "outdoor-path" as const,
+              reachable: true,
+              reachedGoal: true,
+              waypoints: [req.from ?? selfPos, req.to],
+              totalDistance: 5.4,
+            };
+          }
+          if (req.kind === "indoor-path") {
+            return {
+              kind: "indoor-path" as const,
+              reachable: true,
+              waypoints: [selfPos, makeWorldPos(shopCellId, 39.24, 30.0, 28.0)],
+              cellIds: [northDoorCellId, shopCellId],
+              totalDistance: 6.5,
+            };
+          }
+          throw new Error(`Unexpected preview kind: ${req.kind}`);
+        },
+      });
+      const result = await navigateToEntity(ctx, vendorGuid);
+      const enteredNorthDoor = steerGoals.some(
+        (g) => g.kind === "move-to" && g.destination.landblockId === northDoorCellId,
+      );
+      return { result, steerGoals, enteredNorthDoor };
+    };
+
+    // 1. South side with clear window LoS: stays outdoors right at the service window.
+    const southClear = await runScenario({
+      startPos: makeWorldPos(0xe6320009, 35.46, 22.43, 28.0),
+      windowBlocked: false,
+    });
+    expect(southClear.result.reached).toBe(true);
+    expect(southClear.result.finalDistance ?? 99).toBeLessThanOrEqual(
+      DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
+    );
+    expect(southClear.enteredNorthDoor).toBe(false);
+    expect(southClear.steerGoals.some((g) => g.kind === "approach")).toBe(false);
+
+    // 2. South side with blocked window (shutter/solid wall): falls back to entering the doorway.
+    const southBlocked = await runScenario({
+      startPos: makeWorldPos(0xe6320009, 35.46, 22.43, 28.0),
+      windowBlocked: true,
+    });
+    expect(southBlocked.result.reached).toBe(true);
+    expect(southBlocked.enteredNorthDoor).toBe(true);
+
+    // 3. North side right outside the doorway: enters the doorway instead of circling to the south window.
+    const northDoor = await runScenario({
+      startPos: makeWorldPos(0xe632000a, 39.11, 38.5, 28.0),
+      windowBlocked: false,
+    });
+    expect(northDoor.result.reached).toBe(true);
+    expect(northDoor.enteredNorthDoor).toBe(true);
   });
 });

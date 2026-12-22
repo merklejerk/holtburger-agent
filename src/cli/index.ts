@@ -31,7 +31,7 @@ import {
   upsertLoadoutItem,
   whitelistEquippedLoadout,
 } from "../sdk/loadout.js";
-import { MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../sdk/nav.js";
+import { hasInteractionLineOfSight, MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../sdk/nav.js";
 import {
   formatHexId,
   isIndoorLandblock,
@@ -702,15 +702,44 @@ export const MAX_SAFE_RAW_WORLD_USE_DISTANCE_M = 4.5;
 export const MAX_SAFE_CROSS_CELL_USE_DISTANCE_M = 3.5;
 
 /**
+ * True when an outdoor caller is targeting a same-block indoor vendor/NPC within interaction
+ * range via `use-entity` or `inventory` (`give`) and therefore qualifies for a live LoS check
+ * across an exterior walk-up service window.
+ */
+function isOutdoorWindowUseCandidate(
+  commandKind: LiveApiSchemas["ApiCommand"]["kind"],
+  selfCell: number,
+  target: Pick<LiveApiSchemas["EntitySummary"], "category" | "isVendor" | "position">,
+  dist: number,
+): boolean {
+  if (!target.position) return false;
+  if (commandKind !== "use-entity" && commandKind !== "inventory") return false;
+  if (!target.isVendor && target.category !== "npc") return false;
+  const selfUnsigned = toUint32(selfCell);
+  const targetCell = toUint32(target.position.landblockId);
+  const maxDist = target.isVendor
+    ? MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M
+    : MAX_SAFE_RAW_WORLD_USE_DISTANCE_M;
+  return (
+    !isIndoorLandblock(selfUnsigned) &&
+    isIndoorLandblock(targetCell) &&
+    landblockBlock(selfUnsigned) === landblockBlock(targetCell) &&
+    dist <= maxDist
+  );
+}
+
+/**
  * Pure predicate deciding whether a raw CLI world-target interaction is safe from AC's blind
  * walk-to-use behavior. Allows same-building indoor vendor interactions across deep shop counters
- * up to `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M`.
+ * up to `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M`, as well as LoS-verified outdoor walk-up service
+ * windows for indoor vendors/NPCs.
  */
 export function isSafeWorldUseTarget(
   commandKind: LiveApiSchemas["ApiCommand"]["kind"],
   selfCell: number,
   target: Pick<LiveApiSchemas["EntitySummary"], "category" | "isVendor" | "position">,
   dist: number,
+  hasOutdoorWindowLos = false,
 ): boolean {
   if (!target.position) return true;
   const selfUnsigned = toUint32(selfCell);
@@ -728,6 +757,12 @@ export function isSafeWorldUseTarget(
     landblockBlock(selfUnsigned) === landblockBlock(targetCell) &&
     dist <= MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M
   ) {
+    return true;
+  }
+
+  // Outdoor walk-up service windows/stalls: allow use-entity or give on an indoor vendor/NPC
+  // when torso-height LoS across the open window has been verified empirically.
+  if (hasOutdoorWindowLos && isOutdoorWindowUseCandidate(commandKind, selfUnsigned, target, dist)) {
     return true;
   }
 
@@ -772,7 +807,17 @@ async function assertSafeWorldUseTarget(
   const selfCell = toUint32(self.position.landblockId);
   const targetCell = toUint32(target.position.landblockId);
 
-  if (!isSafeWorldUseTarget(command.kind, selfCell, target, dist)) {
+  let safe = isSafeWorldUseTarget(command.kind, selfCell, target, dist);
+  if (!safe && isOutdoorWindowUseCandidate(command.kind, selfCell, target, dist)) {
+    const hasOutdoorWindowLos = await hasInteractionLineOfSight(
+      client,
+      self.position,
+      target.position,
+    );
+    safe = isSafeWorldUseTarget(command.kind, selfCell, target, dist, hasOutdoorWindowLos);
+  }
+
+  if (!safe) {
     throw new Error(
       `Refusing raw ${command.kind} on world target "${target.name}" (${formatHexId(target.guid)}) from ${dist.toFixed(1)}m away (${formatHexId(selfCell)} -> ${formatHexId(targetCell)}): AC walk-to-use walks blindly into walls/corners. Navigate there first with \`./bot run travel --entity ${formatHexId(target.guid)}\` (or pass --force to override).`,
     );

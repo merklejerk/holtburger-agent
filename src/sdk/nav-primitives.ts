@@ -1,4 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
+import type { LiveApiClient } from "./client.js";
 import {
   isIndoorLandblock,
   landblockBlock,
@@ -1184,6 +1185,53 @@ export async function unpinchOutdoorStart(
     }
   }
   return false;
+}
+
+/** Torso/counter-window height offset (meters) above feet elevation for interaction line-of-sight rays. */
+const INTERACTION_LOS_HEIGHT_OFFSET_M = 1.4;
+
+/** Maximum elevation delta (meters) between an outdoor caller and an indoor counter/window target. */
+export const MAX_OUTDOOR_WINDOW_DZ_M = 2.0;
+
+/**
+ * Check whether `from` and `to` share unobstructed torso-height line of sight (respecting
+ * closed dynamic doors and rejecting uncovered non-resident ray segments).
+ */
+export async function hasInteractionLineOfSight(
+  client: Pick<LiveApiClient, "preview">,
+  from: LiveApiSchemas["WorldPosition"],
+  to: LiveApiSchemas["WorldPosition"],
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (Math.abs(from.coords.z - to.coords.z) > MAX_OUTDOOR_WINDOW_DZ_M) {
+    return false;
+  }
+  const preview = await client
+    .preview(
+      {
+        kind: "raycast",
+        includeDynamicDoors: true,
+        rays: [
+          {
+            from: {
+              ...from,
+              coords: { ...from.coords, z: from.coords.z + INTERACTION_LOS_HEIGHT_OFFSET_M },
+            },
+            to: {
+              ...to,
+              coords: { ...to.coords, z: to.coords.z + INTERACTION_LOS_HEIGHT_OFFSET_M },
+            },
+          },
+        ],
+      },
+      signal,
+    )
+    .catch(() => null);
+  if (preview?.kind !== "raycast") {
+    return false;
+  }
+  const hit = preview.results[0];
+  return hit !== undefined && !hit.hit && !hit.uncovered;
 }
 
 /** Return living hostiles physically crowding the player (`<= 2.5m`), closest first. */
