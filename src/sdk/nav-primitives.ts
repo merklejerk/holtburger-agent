@@ -994,13 +994,13 @@ export async function escapeEdgeDrop(
     const results = raycast?.kind === "raycast" ? raycast.results : [];
     for (let i = 0; i < probes.length; i++) {
       const hit = results[i];
-      if (!hit?.hit || !hit.point || (hit.normal?.z ?? 0) < 0.664) continue;
-      const drop = pos.coords.z - hit.point.z;
+      if (!hit?.hit || !hit.position || (hit.normal?.z ?? 0) < 0.664) continue;
+      const drop = pos.coords.z - hit.position.coords.z;
       if (drop > allowedDrop || drop < -0.5) continue;
       const base = probes[i] as LiveApiSchemas["WorldPosition"];
       candidates.push({
         ...base,
-        coords: { x: base.coords.x, y: base.coords.y, z: hit.point.z },
+        coords: { x: base.coords.x, y: base.coords.y, z: hit.position.coords.z },
       });
     }
   }
@@ -1084,11 +1084,11 @@ export async function escapeSteepSlopeDownhill(
 
   for (let i = 0; i < probes.length; i++) {
     const hit = results[i];
-    if (!hit?.hit || !hit.point || (hit.normal?.z ?? 0) < 0.664) continue;
+    if (!hit?.hit || !hit.position || (hit.normal?.z ?? 0) < 0.664) continue;
     const base = probes[i] as LiveApiSchemas["WorldPosition"];
     const candidate: LiveApiSchemas["WorldPosition"] = {
       ...base,
-      coords: { x: base.coords.x, y: base.coords.y, z: hit.point.z },
+      coords: { x: base.coords.x, y: base.coords.y, z: hit.position.coords.z },
     };
     const preview = await previewJumpTo(ctx, candidate, null);
     if (!preview?.reachable) continue;

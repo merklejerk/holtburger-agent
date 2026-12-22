@@ -12,6 +12,20 @@ export {
   VULN_MIN_HP_FRACTION,
 } from "./combat.js";
 export {
+  type BuildMetricRulerOptions,
+  buildMetricRulerMarkers,
+  HUD_MARKER_CAPACITY,
+  HUD_MARKER_CHUNK_SIZE,
+  type MetricRulerResult,
+  type OverlayMarkerInput,
+  type OverlayPointInput,
+  type OverlayResolutionContext,
+  RULER_COLORS,
+  resolveOverlayMarkers,
+  type UpsertWorldMarkersResult,
+  upsertWorldMarkers,
+} from "./hud-overlay.js";
+export {
   clampPointIntoPad,
   collectWalkableComponentToCell,
   type ExecuteJumpChainOptions,
@@ -92,9 +106,12 @@ export {
   formatEntityTag,
   formatHexId,
   formatOutdoorCoords,
+  forwardUnit2d,
   isIndoorLandblock,
   landblockBlock,
+  landblockCell,
   parseUint32Id,
+  resolveIndoorCellId,
   toUint32,
   worldDistance,
 } from "./spatial.js";

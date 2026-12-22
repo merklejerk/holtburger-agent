@@ -14,6 +14,9 @@ function makeFakeHud(): HudController {
     toast: vi.fn().mockResolvedValue(undefined),
     playCue: vi.fn().mockResolvedValue(undefined),
     clearMarkers: vi.fn().mockResolvedValue(undefined),
+    clearStickyMarkers: vi.fn(),
+    getStickyMarkerSummary: vi.fn().mockReturnValue([]),
+    setStickyMarkers: vi.fn(),
     printLocal: vi.fn().mockResolvedValue(undefined),
   } as unknown as HudController;
 }

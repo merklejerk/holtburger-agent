@@ -1338,7 +1338,7 @@ describe("nav helpers", () => {
             return {
               kind: "raycast" as const,
               results: [
-                { hit: true, point: groundHit.coords, normal: { x: 0, y: 0, z: 1 } },
+                { hit: true, position: groundHit, normal: { x: 0, y: 0, z: 1 } },
                 { hit: false },
               ],
             };
@@ -1367,7 +1367,11 @@ describe("nav helpers", () => {
             return {
               kind: "raycast" as const,
               results: [
-                { hit: true, point: { x: 30.0, y: -51.2, z: -36.0 }, normal: { x: 0, y: 0, z: 1 } },
+                {
+                  hit: true,
+                  position: makeWorldPos(0x019a0237, 30.0, -51.2, -36.0),
+                  normal: { x: 0, y: 0, z: 1 },
+                },
                 { hit: false },
               ],
             };

@@ -174,6 +174,10 @@ async function main(): Promise<void> {
           await supervisor.clearPauseReason("client-paused");
         }
         await supervisor.syncHud();
+        if (info.lifecycle === "in-world" && hud.hasStickyMarkers()) {
+          await liveBridge.refreshSelf();
+          await hud.syncStickyMarkersForLocation(liveBridge.self?.position?.landblockId ?? null);
+        }
         await hud.printLocal(
           `holtburger-agent attached (${info.characterName ?? info.lifecycle}). Use /bot <request>.`,
         );
@@ -421,6 +425,10 @@ async function handleLiveApiEvent(
     }
 
     case "lifecycle-changed": {
+      if (event.lifecycle.kind === "in-world" && hud.hasStickyMarkers()) {
+        await bridge.refreshSelf();
+        await hud.syncStickyMarkersForLocation(bridge.self?.position?.landblockId ?? null);
+      }
       inbox.push({
         kind: "lifecycle-changed",
         source: { kind: "system" },

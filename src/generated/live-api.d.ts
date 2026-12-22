@@ -616,8 +616,8 @@ export interface paths {
                  * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
                  *
                  *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
-                 *      at the top level alongside appraisal profiles, cached `inspection`, and optional raw
-                 *      `properties`.
+                 *      at the top level alongside appraisal profiles, cached `inspection`, opened `book` contents,
+                 *      and optional raw `properties`.
                  */
                 200: {
                     headers: {
@@ -819,6 +819,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/housing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get player housing state, crystal profile, guest access, and search results */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Complete housing snapshot returned by `GET /v1/housing` and `ApiEvent::HousingUpdated`. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["HousingView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/social": {
         parameters: {
             query?: never;
@@ -918,6 +954,45 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["WaypointView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hud/markers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get active 3D HUD markers (h3d only)
+         * @description Returns all active non-expired 3D HUD markers mirrored by h3d (with ID, namespace, configured and remaining TTL, projected portal scope keys, and authoritative residency status) plus the maximum marker capacity.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Read-only snapshot of active 3D HUD markers (`GET /v1/hud/markers`, h3d only). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["HudMarkersView"];
                     };
                 };
             };
@@ -1527,6 +1602,21 @@ export interface components {
             /** @constant */
             kind: "corpse-consent";
         } | {
+            action: components["schemas"]["ProgressionCommandSpec"];
+            /** @constant */
+            kind: "progression";
+        } | {
+            /** @constant */
+            kind: "set-character-title";
+            /** Format: uint32 */
+            titleId: number;
+        } | {
+            /** @constant */
+            kind: "suicide";
+        } | {
+            /** @constant */
+            kind: "enter-pk-lite";
+        } | {
             /** Format: uint32 */
             id: number;
             /** @constant */
@@ -1652,6 +1742,10 @@ export interface components {
              */
             sells: components["schemas"]["Guid"][];
             vendor: components["schemas"]["Guid"];
+        } | {
+            action: components["schemas"]["HousingCommandSpec"];
+            /** @constant */
+            kind: "housing";
         } | {
             goal: components["schemas"]["LocalSteeringGoal"];
             /** @constant */
@@ -1827,6 +1921,10 @@ export interface components {
             /** @constant */
             kind: "character-sheet-updated";
         } | {
+            feedback: components["schemas"]["ProgressionFeedbackView"];
+            /** @constant */
+            kind: "progression-feedback";
+        } | {
             guid: components["schemas"]["Guid"];
             /** @constant */
             kind: "entity-spawned";
@@ -1902,6 +2000,22 @@ export interface components {
             kind: "vendor-trade-finished";
             result: components["schemas"]["VendorTradeResultView"];
         } | {
+            housing: components["schemas"]["HousingView"];
+            /** @constant */
+            kind: "housing-updated";
+        } | {
+            crystal: components["schemas"]["HousingCrystalView"];
+            /** @constant */
+            kind: "housing-crystal-opened";
+        } | {
+            /** @constant */
+            kind: "housing-payment-finished";
+            result: components["schemas"]["HousingPaymentResultView"];
+        } | {
+            /** @constant */
+            kind: "housing-management-finished";
+            result: components["schemas"]["HousingManagementResult"];
+        } | {
             channel: string;
             /** @constant */
             kind: "chat";
@@ -1961,6 +2075,23 @@ export interface components {
             kind: "user-message";
             text: string;
         } | {
+            book: components["schemas"]["BookView"];
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "book-opened";
+            name: string;
+        } | {
+            book: components["schemas"]["BookView"];
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "book-page-updated";
+        } | {
+            cause: components["schemas"]["SummonEndCause"];
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "summon-ended";
+            owner: components["schemas"]["Guid"];
+        } | {
             guid: components["schemas"]["Guid"];
             /** @constant */
             kind: "sound-cue";
@@ -1982,7 +2113,7 @@ export interface components {
          * @description Subscription topics for `GET /v1/events` and `WS /v1/ws`.
          * @enum {string}
          */
-        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation";
+        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "books" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "housing" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation";
         /** @description Top-level metadata returned by `GET /v1/info`. */
         ApiInfo: {
             accountName: string;
@@ -2000,6 +2131,12 @@ export interface components {
             lifecycle: components["schemas"]["LifecyclePhase"];
             /** @description Full tagged lifecycle payload carrying phase-specific metadata (e.g. character slots or portal cause). */
             lifecycleDetail: components["schemas"]["LifecyclePhaseView"];
+            /**
+             * @description Deterministic 16-hex-char fingerprint of the canonicalized OpenAPI 3.1 contract
+             *      (matches `GET /v1/openapi.json`'s `ETag`). Changes automatically whenever any route,
+             *      command, preview, event, or schema field changes.
+             */
+            schemaHash?: string | null;
             /** Format: uint64 */
             worldGeneration: number;
             worldName?: string | null;
@@ -2034,6 +2171,30 @@ export interface components {
             kind: "spell-inspection";
             /** Format: uint32 */
             spellId: number;
+        } | {
+            intents: components["schemas"]["ProgressionCommandSpec"][];
+            /** @constant */
+            kind: "progression";
+        } | {
+            /** @description Source identity; container transfers also accept accessible external contents. */
+            item: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "inventory";
+            /** @description User-selected target identity or equipment location. */
+            target: components["schemas"]["InventoryTarget"];
+        } | {
+            crystal: components["schemas"]["Guid"];
+            /** @default [] */
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "housing-payment";
+            /**
+             * @default {
+             *       "kind": "quote"
+             *     }
+             */
+            operation: components["schemas"]["HousingPreviewOperation"];
+            purpose: components["schemas"]["HousingPaymentPurpose"];
         } | {
             /**
              * @description When `true`, also tests ray occlusion against solid closed dynamic doors.
@@ -2312,6 +2473,17 @@ export interface components {
             outcome: components["schemas"]["SpellInspectionPreview"];
         } | ({
             /** @constant */
+            kind: "progression";
+        } & components["schemas"]["ProgressionPreview"]) | {
+            /** @constant */
+            kind: "inventory";
+            outcome: components["schemas"]["InventoryPreviewView"];
+        } | {
+            /** @constant */
+            kind: "housing-payment";
+            outcome: components["schemas"]["HousingPreviewOutcome"];
+        } | ({
+            /** @constant */
             kind: "raycast";
         } & components["schemas"]["RaycastPreview"]) | ({
             /** @constant */
@@ -2402,6 +2574,9 @@ export interface components {
             kind: "vendor";
         } | {
             /** @constant */
+            kind: "housing";
+        } | {
+            /** @constant */
             kind: "social";
         } | {
             /** @constant */
@@ -2409,6 +2584,9 @@ export interface components {
         } | {
             /** @constant */
             kind: "waypoint";
+        } | {
+            /** @constant */
+            kind: "hud-markers";
         } | {
             /** @constant */
             kind: "hud-status";
@@ -2536,6 +2714,34 @@ export interface components {
          * @enum {string}
          */
         AutoMergeStatus: "completed" | "rejected" | "stopped";
+        /** @description Settlement outcome of `read-book-page`. */
+        BookPageOutcome: {
+            authorName: string;
+            book: components["schemas"]["Guid"];
+            error?: string | null;
+            /** Format: uint32 */
+            pageIndex: number;
+            text?: string | null;
+        };
+        /** @description One page entry inside a book, note, or scroll (`EntityDetail.book.pages`). */
+        BookPageView: {
+            authorName: string;
+            /**
+             * Format: uint32
+             * @description Zero-based page index accepted by `read-book-page`.
+             */
+            index: number;
+            /** @description Page body text once fetched (`null` when only page metadata has arrived so far). */
+            text?: string | null;
+        };
+        /** @description Authoritative book, note, or scroll contents populated after opening (`use-entity` / `use-item`). */
+        BookView: {
+            authorName?: string | null;
+            inscription?: string | null;
+            /** Format: uint */
+            pageCount: number;
+            pages: components["schemas"]["BookPageView"][];
+        };
         BusyOperationKind: ("use" | "use-with-target" | "spell-cast" | "buy" | "sell") | "housing-purchase" | "housing-maintenance" | "housing-management" | "recall";
         /** @description Settlement outcome of a busy operation (`use-entity`, `cast-spell`, `recall`, `salvage`, etc.). */
         BusyOperationOutcome: {
@@ -2763,6 +2969,13 @@ export interface components {
             /** @constant */
             kind: "failed";
         });
+        /** @description Settlement outcome of `set-character-title`. */
+        CharacterTitleOutcome: {
+            error?: string | null;
+            succeeded: boolean;
+            /** Format: uint32 */
+            titleId: number;
+        };
         /** @description One character vital pool (`CharacterSheetView.vitals`). */
         CharacterVitalView: {
             /** Format: uint32 */
@@ -2973,11 +3186,29 @@ export interface components {
             kind: "appraisal";
         } & components["schemas"]["AppraisalOutcome"]) | ({
             /** @constant */
+            kind: "book-page";
+        } & components["schemas"]["BookPageOutcome"]) | ({
+            /** @constant */
+            kind: "progression";
+        } & components["schemas"]["ProgressionOutcome"]) | ({
+            /** @constant */
+            kind: "character-title";
+        } & components["schemas"]["CharacterTitleOutcome"]) | ({
+            /** @constant */
             kind: "item-use";
         } & components["schemas"]["ItemUseOutcome"]) | ({
             /** @constant */
             kind: "vendor-trade";
         } & components["schemas"]["VendorTradeResultView"]) | ({
+            /** @constant */
+            kind: "housing-payment";
+        } & components["schemas"]["HousingPaymentResultView"]) | ({
+            /** @constant */
+            kind: "housing-management";
+        } & components["schemas"]["HousingManagementResult"]) | ({
+            /** @constant */
+            kind: "housing-query";
+        } & components["schemas"]["HousingQueryOutcome"]) | ({
             /** @constant */
             kind: "auto-merge";
         } & components["schemas"]["AutoMergeOutcome"]) | ({
@@ -3201,6 +3432,13 @@ export interface components {
          * @enum {string}
          */
         ControlSource: "user" | "automation";
+        /**
+         * @description Outgoing (`grant`/`revoke`) and incoming (`list-received`/`clear-received`/`remove-received`)
+         *      corpse-looting consent operations.
+         *
+         *      Note: `list-received` asks the server to print incoming permissions as system chat text rather
+         *      than returning a structured roster packet.
+         */
         CorpseConsentCommandSpec: {
             /** @constant */
             kind: "grant";
@@ -3208,6 +3446,16 @@ export interface components {
         } | {
             /** @constant */
             kind: "revoke";
+            playerName: string;
+        } | {
+            /** @constant */
+            kind: "list-received";
+        } | {
+            /** @constant */
+            kind: "clear-received";
+        } | {
+            /** @constant */
+            kind: "remove-received";
             playerName: string;
         };
         /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
@@ -3267,8 +3515,8 @@ export interface components {
          * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
          *
          *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
-         *      at the top level alongside appraisal profiles, cached `inspection`, and optional raw
-         *      `properties`.
+         *      at the top level alongside appraisal profiles, cached `inspection`, opened `book` contents,
+         *      and optional raw `properties`.
          */
         EntityDetail: {
             properties?: components["schemas"]["EntityPropertiesView"] | null;
@@ -3278,6 +3526,8 @@ export interface components {
              *      or without a registered spatial body.
              */
             bodyPosition?: components["schemas"]["WorldPosition"] | null;
+            /** @description Opened book/note/scroll metadata and fetched pages, populated after opening the object. */
+            book?: components["schemas"]["BookView"] | null;
             category: string;
             container?: components["schemas"]["Guid"] | null;
             creatureProfile?: unknown;
@@ -3700,6 +3950,488 @@ export interface components {
         };
         /** Format: uint32 */
         Guid: number;
+        /** @description Effective-home query knowledge. Unqueried is distinct from an authoritative absence. */
+        HomeKnowledge: {
+            /** @constant */
+            kind: "unqueried";
+        } | {
+            /** @constant */
+            kind: "none";
+        } | {
+            /** @description Current authoritative home data and derived maintenance facts. */
+            home: components["schemas"]["HousingHome"];
+            /** @constant */
+            kind: "owned";
+        };
+        /** @description Retained permission facts do not establish which account character may administer them. */
+        HousingAccessRecords: {
+            /** @description Absent when an older wire format did not disclose allegiance rules. */
+            allegiance?: components["schemas"]["HousingAllegianceAccess"] | null;
+            /** @description Named guest entries; hash bucket metadata has no game permission meaning. */
+            guests: components["schemas"]["HousingGuestAccess"][];
+            /** @description Public entry, distinct from storage permission. */
+            publicEntry: boolean;
+            /** @description Account roommates, excluding the owner; absent when not disclosed by that wire version. */
+            roommates?: components["schemas"]["Guid"][] | null;
+        };
+        /** @description Access replacement state is independent of tab lifetime and query dispatch. */
+        HousingAccessSnapshot: {
+            /**
+             * Format: uint64
+             * @description Local effective-home epoch guards administrative requests against stale reviewed facts.
+             */
+            generation: number;
+            /** @description Last accepted records, absent until queried or after home invalidation. */
+            records?: components["schemas"]["HousingAccessRecords"] | null;
+            /** @description Covers initialization, scheduled delays, and outstanding permission replies. */
+            refreshing: boolean;
+        };
+        /** @description Versioned HAR provides these facts; legacy records leave the whole disclosure absent. */
+        HousingAllegianceAccess: {
+            /** @description Storage permission also implies entry, per server access flag construction. */
+            entryAllowed: boolean;
+            /** @description Server-disclosed monarch; this is not the effective-home owner. */
+            monarch: components["schemas"]["Guid"];
+            /** @description Allegiance storage permission is explicitly disclosed. */
+            storageAllowed: boolean;
+        };
+        /** @description Housing sub-commands accepted by `ApiCommand::Housing`. */
+        HousingCommandSpec: {
+            /** @constant */
+            kind: "refresh";
+        } | {
+            /** @constant */
+            kind: "query-access";
+        } | {
+            /** Format: uint32 */
+            houseType: number;
+            /** @constant */
+            kind: "search";
+        } | {
+            crystal: components["schemas"]["Guid"];
+            /** @default [] */
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "pay";
+            purpose: components["schemas"]["HousingPaymentPurpose"];
+        } | {
+            /** @constant */
+            kind: "manage";
+            operation: components["schemas"]["HousingManagementActionSpec"];
+        };
+        /** @description One crystal's authoritative profile; account relationship is classified in core. */
+        HousingCrystal: {
+            /** @description Whether the server allows transactions at this dwelling. */
+            active: boolean;
+            /** @description Validated purchase requirements with derived remaining amounts. */
+            buy: components["schemas"]["HousingRequirement"][];
+            /** @description Crystal object used for wire payment actions. */
+            crystal: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @description Authored dwelling ID, distinct from the crystal object identity.
+             */
+            dwellingId: number;
+            /**
+             * Format: uint32
+             * @description Raw house type, retaining unknown values.
+             */
+            houseType: number;
+            /** @description Maintenance exemption disclosed by the crystal profile. */
+            maintenanceFree: boolean;
+            /** @description All maintenance requirements have been credited in this accepted profile. */
+            maintenancePaid: boolean;
+            /**
+             * Format: int32
+             * @description Maximum purchase allegiance rank; -1 is unbounded.
+             */
+            maxAllegianceRank: number;
+            /**
+             * Format: int32
+             * @description Maximum purchase level; -1 is the wire's unbounded sentinel.
+             */
+            maxLevel: number;
+            /**
+             * Format: int32
+             * @description Minimum purchase allegiance rank; -1 is unbounded.
+             */
+            minAllegianceRank: number;
+            /**
+             * Format: int32
+             * @description Minimum purchase level; -1 is the wire's unbounded sentinel.
+             */
+            minLevel: number;
+            /** @description Owning character, or Guid::NULL when available. */
+            owner: components["schemas"]["Guid"];
+            /** @description Display name of the owner, without inferring account identity. */
+            ownerName: string;
+            /** @description Validated maintenance requirements with derived remaining amounts. */
+            rent: components["schemas"]["HousingRequirement"][];
+            /** @description Whether purchase requires a monarch. */
+            requiresMonarch: boolean;
+        };
+        /** @description Crystal facts with the core-owned account relationship already resolved. */
+        HousingCrystalView: {
+            /** @description Accepted authoritative profile and payment requirements. */
+            crystal: components["schemas"]["HousingCrystal"];
+            /** @description Account relationship, independent of server-specific action eligibility. */
+            ownership: components["schemas"]["HousingOwnership"];
+        };
+        /** @description Named entry permission and optional storage grant, independent of nearby occupants. */
+        HousingGuestAccess: {
+            /** @description Permitted character, not the house owner. */
+            character: components["schemas"]["Guid"];
+            /** @description Server-provided name accepted by guest/storage/boot actions. */
+            name: string;
+            /** @description This named guest can also use storage. */
+            storageAllowed: boolean;
+        };
+        /** @description Own-home information; the wire contract does not disclose its owner or dwelling ID. */
+        HousingHome: {
+            /**
+             * Format: uint32
+             * @description Known landscape purchase date; ACE does not set apartment purchase dates.
+             */
+            boughtAt?: number | null;
+            /** @description Historical purchase requirements. */
+            buy: components["schemas"]["HousingRequirement"][];
+            /**
+             * Format: uint32
+             * @description Raw house type, retaining unknown types without inventing maintenance rules.
+             */
+            houseType: number;
+            /** @description Maintenance exemption disclosed by the effective-home query. */
+            maintenanceFree: boolean;
+            /** @description True when every maintenance requirement has been satisfied. */
+            maintenancePaid: boolean;
+            /** @description Known maintenance timing, absent for unknown house types. */
+            period?: components["schemas"]["HousingMaintenancePeriod"] | null;
+            /** @description Exact home position, also retained for apartments without map presentation. */
+            position: components["schemas"]["WorldPosition"];
+            /** @description Current-period maintenance requirements. */
+            rent: components["schemas"]["HousingRequirement"][];
+        };
+        /** @description Current maintenance interval and next deadline, calculated at the world boundary. */
+        HousingMaintenancePeriod: {
+            /**
+             * Format: uint64
+             * @description End of the current period, in Unix seconds.
+             */
+            end: number;
+            /**
+             * Format: uint64
+             * @description Next due date; no date is due while maintenance is explicitly free.
+             */
+            nextDue?: number | null;
+            /**
+             * Format: uint32
+             * @description Beginning of the server's current period, in Unix seconds.
+             */
+            start: number;
+        };
+        /** @description Administrative action targeting the active character's effective home (`housing` `manage`). */
+        HousingManagementActionSpec: {
+            /** @constant */
+            kind: "add-guest";
+            name: string;
+        } | {
+            /** @constant */
+            kind: "remove-guest";
+            name: string;
+        } | {
+            allowed: boolean;
+            /** @constant */
+            kind: "storage";
+            name: string;
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "public-entry";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "allegiance-entry";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "allegiance-storage";
+        } | {
+            /** @constant */
+            kind: "remove-all-guests";
+        } | {
+            /** @constant */
+            kind: "add-all-storage";
+        } | {
+            /** @constant */
+            kind: "remove-all-storage";
+        } | {
+            /** @constant */
+            kind: "boot-guest";
+            name: string;
+        } | {
+            /** @constant */
+            kind: "boot-everyone";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "hooks";
+        } | {
+            /** @constant */
+            kind: "abandon";
+        };
+        /** @description Distinguish confirmed abandonment from dispatched requests and local uncertainty. */
+        HousingManagementOutcome: {
+            /** @constant */
+            kind: "confirmed";
+        } | {
+            /** @constant */
+            kind: "requested";
+        } | {
+            /** @constant */
+            kind: "rejected";
+            /** @description One admission or server refusal reason. */
+            reason: string;
+        } | {
+            /** @constant */
+            kind: "unresolved";
+            /** @description Missing/contradictory evidence that prevents confirmation. */
+            reason: string;
+        };
+        /** @description Terminal outcome stays correlated independently of panel lifetime. */
+        HousingManagementResult: {
+            /**
+             * Format: uint64
+             * @description Matches its reviewed home epoch.
+             */
+            generation: number;
+            /** @description Exact terminal evidence classification. */
+            outcome: components["schemas"]["HousingManagementOutcome"];
+            /**
+             * Format: uint32
+             * @description Matches the submitted local sequence.
+             */
+            sequence: number;
+        };
+        /** @description Relationship to a crystal owner; this does not grant management permissions. */
+        HousingOwnership: "available" | "character" | "account" | "other";
+        /** @description One physical source consumed for a quoted requirement. */
+        HousingPaymentConsumption: {
+            /** @description Inventory object whose stack will be consumed or split. */
+            item: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @description Expected number of physical items consumed from that object.
+             */
+            quantity: number;
+            /**
+             * Format: uint64
+             * @description Value consumed; denomination rounding may exceed the credited contribution.
+             */
+            value: number;
+        };
+        /** @description Requirement-specific consumption and shortfall, in server requirement order. */
+        HousingPaymentLine: {
+            /** @description Physical sources in ACE's consumption order. */
+            consumption: components["schemas"]["HousingPaymentConsumption"][];
+            /**
+             * Format: uint32
+             * @description Contribution credited toward the outstanding requirement.
+             */
+            credited: number;
+            /**
+             * Format: uint64
+             * @description Already-paid progress plus this draft's effective contribution, for compact progress UI.
+             */
+            effectivePaid: number;
+            /**
+             * Format: uint64
+             * @description Consumed value exceeding credited value, including rounded-up trade notes.
+             */
+            excess: number;
+            /**
+             * Format: uint32
+             * @description Remaining amount after this draft's contribution.
+             */
+            shortfall: number;
+            /**
+             * @description All selected matching GUIDs in draft order, including sources not consumed.
+             *      Requirement-row editing uses these identities rather than consumption amounts.
+             */
+            sources: components["schemas"]["Guid"][];
+            /**
+             * Format: uint32
+             * @description Requirement template; names and totals come from accepted housing facts.
+             */
+            wcid: number;
+        };
+        /** @description Authoritative fulfillment differs from local dispatch and ordinary UseDone. */
+        HousingPaymentOutcome: {
+            /** @constant */
+            kind: "completed";
+        } | {
+            /** @constant */
+            kind: "partial";
+            /** @description Feedback describing incomplete evidence. */
+            reason: string;
+        } | {
+            /** @constant */
+            kind: "rejected";
+            /** @description Specific refusal shown through existing feedback. */
+            reason: string;
+        } | {
+            /** @constant */
+            kind: "unresolved";
+            /** @description Explain uncertainty without claiming the server cancelled. */
+            reason: string;
+        };
+        /** @description Which accepted crystal requirements the draft contributes toward. */
+        HousingPaymentPurpose: "purchase" | "maintenance";
+        /** @description Shared quote read by draft presentation and submission admission. */
+        HousingPaymentQuote: {
+            /** @description True when this draft covers every outstanding requirement. */
+            complete: boolean;
+            /** @description True when this draft would contribute at least one required item/value. */
+            contributes: boolean;
+            /** @description One result per requirement, including already-paid requirements. */
+            lines: components["schemas"]["HousingPaymentLine"][];
+        };
+        /**
+         * @description Correlated settlement receipt for `housing` `pay` (`ApiEvent::HousingPaymentFinished`),
+         *      redacting core's internal UI toast-ownership flag.
+         */
+        HousingPaymentResultView: {
+            crystal: components["schemas"]["Guid"];
+            outcome: components["schemas"]["HousingPaymentOutcome"];
+            /** Format: uint32 */
+            sequence: number;
+        };
+        /** @description Active in-flight housing administrative request (`HousingView.pendingManagement`). */
+        HousingPendingManagementView: {
+            /** Format: uint64 */
+            generation: number;
+            operation: components["schemas"]["HousingManagementActionSpec"];
+            /** Format: uint32 */
+            sequence: number;
+        };
+        /** @description Replacement-state admission survives HUD dismissal and subscriber recovery. */
+        HousingPendingPayment: {
+            /** @description Interaction owning the submitted payment. */
+            crystal: components["schemas"]["Guid"];
+            /** @description Submitted action shown while inventory mutation remains locked. */
+            purpose: components["schemas"]["HousingPaymentPurpose"];
+            /**
+             * Format: uint32
+             * @description Correlation retained when a frontend replaces its local draft state.
+             */
+            sequence: number;
+        };
+        /** @description Draft editing is evaluated against current inventory and requirement facts. */
+        HousingPreviewOperation: {
+            /** @constant */
+            kind: "quote";
+        } | {
+            /** @description Actual carried inventory source, never a template identifier. */
+            item: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "add";
+            /**
+             * Format: uint32
+             * @description Requirement template in the draft's accepted purchase/maintenance purpose.
+             */
+            wcid: number;
+        } | {
+            /** @constant */
+            kind: "fill";
+            /**
+             * Format: uint32
+             * @description Requirement template to fill without changing other rows.
+             */
+            wcid: number;
+        };
+        /** @description Selected objects and accounting, or a specific evaluation refusal. */
+        HousingPreviewOutcome: {
+            /** @description Existing IDs plus auto-filled IDs; no inventory transfer occurs. */
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "ready";
+            /** @description World-owned consumption, contribution, excess, and shortfall. */
+            quote: components["schemas"]["HousingPaymentQuote"];
+            /** @description Auto-fill exclusions, such as missing descriptions, shown in draft feedback. */
+            unavailable: string[];
+        } | {
+            /** @constant */
+            kind: "rejected";
+            /** @description User-facing refusal, never parsed back into execution state. */
+            reason: string;
+        };
+        /** @description Settlement outcome of `housing` `refresh`, `query-access`, or `search`. */
+        HousingQueryOutcome: {
+            error?: string | null;
+            housing?: components["schemas"]["HousingView"] | null;
+            succeeded: boolean;
+        };
+        /** @description Validated requirement and its single authoritative remaining-payment calculation. */
+        HousingRequirement: {
+            /** @description Singular display name disclosed by the server. */
+            name: string;
+            /**
+             * Format: uint32
+             * @description Amount the server has credited, including contributions by other players.
+             */
+            paid: number;
+            /** @description Plural display name disclosed by the server. */
+            pluralName: string;
+            /**
+             * Format: uint32
+             * @description Outstanding amount, capped at zero when the server credits excess payment.
+             */
+            remaining: number;
+            /**
+             * Format: uint32
+             * @description Total amount required for this period or purchase.
+             */
+            required: number;
+            /**
+             * Format: uint32
+             * @description Required item template; pyreal requirements can accept trade notes.
+             */
+            wcid: number;
+        };
+        /** @description Available locations describe areas; the server's total counts individual houses. */
+        HousingSearchResults: {
+            /** @description Distinct location cells in server order, never precise crystal identities. */
+            areas: components["schemas"]["Guid"][];
+            /**
+             * Format: uint32
+             * @description Raw searched HouseType, including unsupported future types as retained knowledge.
+             */
+            houseType: number;
+            /**
+             * Format: uint32
+             * @description Number of available houses, independent of area count.
+             */
+            totalAvailable: number;
+        };
+        /** @description Search results and pending type survive subscriber replacement without a window replay. */
+        HousingSearchSnapshot: {
+            /**
+             * Format: uint32
+             * @description Current query type, distinct from the retained result's type.
+             */
+            pendingType?: number | null;
+            /** @description Most recently accepted areas with their explicitly disclosed house type. */
+            results?: components["schemas"]["HousingSearchResults"] | null;
+        };
+        /** @description Complete housing snapshot returned by `GET /v1/housing` and `ApiEvent::HousingUpdated`. */
+        HousingView: {
+            access: components["schemas"]["HousingAccessSnapshot"];
+            crystal?: components["schemas"]["HousingCrystalView"] | null;
+            home: components["schemas"]["HomeKnowledge"];
+            pendingManagement?: components["schemas"]["HousingPendingManagementView"] | null;
+            pendingPayment?: components["schemas"]["HousingPendingPayment"] | null;
+            refreshing: boolean;
+            search: components["schemas"]["HousingSearchSnapshot"];
+        };
         /** @description One configured h3d action bar containing its occupied cells in slot order. */
         HudActionBar: {
             cells: components["schemas"]["HudActionBarCell"][];
@@ -3781,9 +4513,20 @@ export interface components {
         };
         /** @description World-space 3D overlay primitive rendered via existing h3d WebGL2 overlay passes. */
         HudMarkerGeometry: {
-            position: components["schemas"]["WorldPosition"];
+            /**
+             * @description Whether scene geometry occludes this ring (`true` by default; `false` draws over walls/floors within the active portal domain).
+             * @default true
+             */
+            depthTest: boolean;
             /**
              * Format: float
+             * @description Optional radial band width in meters (`(0.0, radius]`; defaults to `28%` of `radius`).
+             */
+            lineWidth?: number | null;
+            position: components["schemas"]["WorldPoint"];
+            /**
+             * Format: float
+             * @description Outer radius in meters (`(0.0, 25.0]`, default `1.25`).
              * @default 1.25
              */
             radius: number;
@@ -3792,7 +4535,18 @@ export interface components {
             /** @default false */
             spin: boolean;
         } | {
-            points: components["schemas"]["WorldPosition"][];
+            /**
+             * @description Whether scene geometry occludes this polyline (`true` by default; `false` draws over walls/floors within the active portal domain).
+             * @default true
+             */
+            depthTest: boolean;
+            /**
+             * Format: float
+             * @description Ribbon stroke width in drawing pixels (`1.0..=24.0`, default `3.0`).
+             * @default 3
+             */
+            lineWidth: number;
+            points: components["schemas"]["WorldPoint"][];
             /** @constant */
             shape: "polyline";
         } | {
@@ -3815,7 +4569,7 @@ export interface components {
              */
             throughWall: boolean;
         };
-        /** @description One keyed 3D HUD marker with an automatic expiration TTL. */
+        /** @description One keyed 3D HUD marker with an optional automatic expiration TTL. */
         HudMarkerSpec: {
             /**
              * @description Linear RGBA color components in `[0.0, 1.0]`.
@@ -3837,10 +4591,49 @@ export interface components {
             namespace: string | null;
             /**
              * Format: uint32
-             * @description Auto-expiration duration in milliseconds (clamped to `[1_000, 300_000]`).
+             * @description Auto-expiration duration in milliseconds (`250..=3_600_000`, default `60_000` when omitted),
+             *      or `null` to persist until explicitly cleared, evicted by the 128-marker cap, or disconnected.
              * @default 60000
              */
-            ttlMs: number;
+            ttlMs: number | null;
+        };
+        /** @description One active 3D HUD marker returned by `GET /v1/hud/markers` and `ApiQuery::HudMarkers`. */
+        HudMarkerView: {
+            color: number[];
+            geometry: components["schemas"]["HudMarkerGeometry"];
+            id: string;
+            namespace?: string | null;
+            /**
+             * Format: uint32
+             * @description Remaining duration before expiration in milliseconds, or `null` when persistent.
+             */
+            remainingTtlMs?: number | null;
+            /**
+             * @description Renderer portal scope key(s) projected for spatial markers (`"outdoor"` or `"0xXXXXXXXX"`),
+             *      empty for entity-anchored markers.
+             */
+            renderScopes: string[];
+            /**
+             * @description Whether the referenced entity GUID (for `entity`) or indoor EnvCell(s) (for indoor
+             *      `ring`/`polyline`) are currently tracked/resident in authoritative world state (`true` for
+             *      outdoor spatial markers).
+             */
+            resident: boolean;
+            /**
+             * Format: uint32
+             * @description Configured TTL in milliseconds, or `null` when persistent.
+             */
+            ttlMs?: number | null;
+        };
+        /** @description Read-only snapshot of active 3D HUD markers (`GET /v1/hud/markers`, h3d only). */
+        HudMarkersView: {
+            /**
+             * Format: uint
+             * @description Maximum concurrently retained markers before oldest entries are evicted.
+             */
+            capacity: number;
+            /** @description Active non-expired markers in ascending revision order (oldest first). */
+            markers: components["schemas"]["HudMarkerView"][];
         };
         /** @description Read-only snapshot of h3d's configured spell bar. */
         HudSpellBar: {
@@ -4022,6 +4815,41 @@ export interface components {
              * @description Remaining stack count on `item` after a `split`.
              */
             sourceStackCount?: number | null;
+        };
+        /** @description Result of `ApiPreviewRequest::Inventory` (normalized from core's `InventoryPreview`). */
+        InventoryPreviewView: {
+            /** @constant */
+            kind: "split";
+            /** Format: uint32 */
+            maxAmount: number;
+        } | {
+            /** @constant */
+            kind: "noop";
+        } | {
+            /** Format: uint32 */
+            amount: number;
+            /** @constant */
+            kind: "merge";
+        } | {
+            /** @constant */
+            kind: "move";
+        } | {
+            /** @constant */
+            kind: "drop";
+        } | {
+            /** @constant */
+            kind: "give";
+        } | {
+            displaced: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "equip";
+        } | {
+            /** @constant */
+            kind: "swap";
+        } | {
+            /** @constant */
+            kind: "rejected";
+            reason: string;
         };
         /** @description Identity-based destination; no frontend array positions cross this boundary. */
         InventoryTarget: {
@@ -4577,6 +5405,130 @@ export interface components {
         };
         /** @description How a grounded actor can traverse an indoor cell portal. */
         PortalTraversalKind: "walk" | "drop" | "ledge" | "none";
+        /** @description Character advancement intent accepted by `POST /v1/command` (`progression`) and `POST /v1/preview` (`progression`). */
+        ProgressionCommandSpec: {
+            /** @constant */
+            kind: "raise";
+            /**
+             * Format: uint32
+             * @default 1
+             */
+            ranks: number;
+            target: components["schemas"]["StatTargetView"];
+        } | {
+            /** @constant */
+            kind: "raise-max";
+            target: components["schemas"]["StatTargetView"];
+        } | {
+            /** @constant */
+            kind: "train";
+            skill: components["schemas"]["SkillType"];
+        };
+        /** @description One quoted intent row returned by `ApiPreviewRequest::Progression`. */
+        ProgressionEvaluationView: {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            outcome: components["schemas"]["ProgressionQuoteOutcomeView"];
+        };
+        /** @description Local progression dispatch/rejection feedback emitted on `character_sheet`. */
+        ProgressionFeedbackView: {
+            /** @constant */
+            kind: "submitted";
+            target: components["schemas"]["StatTargetView"];
+        } | {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            /** @constant */
+            kind: "rejected";
+            reason: string;
+        } | {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            /** @constant */
+            kind: "dispatch-failed";
+            message: string;
+        };
+        /** @description Settlement outcome of a `progression` command (`raise`, `raise-max`, or `train`). */
+        ProgressionOutcome: {
+            /** Format: uint32 */
+            creditsSpent: number;
+            error?: string | null;
+            /** Format: uint32 */
+            previousRanks: number;
+            /** Format: uint32 */
+            resultingRanks: number;
+            succeeded: boolean;
+            target: components["schemas"]["StatTargetView"];
+            training?: components["schemas"]["TrainingLevel"] | null;
+            /** Format: uint32 */
+            xpSpent: number;
+        };
+        /** @description Batched dry-run progression quote response (`POST /v1/preview` `progression`). */
+        ProgressionPreview: {
+            evaluations: components["schemas"]["ProgressionEvaluationView"][];
+        };
+        /** @description Evaluation outcome for one intent in `ProgressionPreview`. */
+        ProgressionQuoteOutcomeView: {
+            /** Format: uint32 */
+            availableCredits: number;
+            /** @description Current available experience as a decimal string. */
+            availableXp: string;
+            /** Format: uint32 */
+            creditsSpent: number;
+            /** @constant */
+            kind: "available";
+            /** Format: uint32 */
+            resultingRanks: number;
+            /** Format: uint32 */
+            xpSpent: number;
+        } | {
+            /** @constant */
+            kind: "unavailable";
+            reason: components["schemas"]["ProgressionUnavailableView"];
+        };
+        /** @description Typed reason a progression intent cannot currently be executed. */
+        ProgressionUnavailableView: {
+            /** @constant */
+            kind: "character-not-ready";
+        } | {
+            /** @constant */
+            kind: "awaiting-target-update";
+        } | {
+            /** @constant */
+            kind: "character-unavailable";
+        } | {
+            /** @constant */
+            kind: "target-unavailable";
+        } | {
+            /** @constant */
+            kind: "not-trainable";
+        } | {
+            /** @constant */
+            kind: "already-trained";
+        } | {
+            /** @constant */
+            kind: "skill-not-trained";
+        } | {
+            /** @constant */
+            kind: "invalid-rank-count";
+        } | {
+            /** @constant */
+            kind: "rank-cap";
+        } | {
+            /** @description Available experience as a decimal string. */
+            available: string;
+            /** @constant */
+            kind: "insufficient-xp";
+            /** Format: uint32 */
+            required: number;
+        } | {
+            /** Format: uint32 */
+            available: number;
+            /** @constant */
+            kind: "insufficient-credits";
+            /** Format: uint32 */
+            required: number;
+        } | {
+            /** @constant */
+            kind: "inconsistent-experience";
+        };
         /** @description Reusable missile supply, independent of combat controls and HUD formatting. */
         ProjectileSupply: {
             /** @description Core may appraise this source to establish its consumption policy. */
@@ -4629,22 +5581,37 @@ export interface components {
         };
         /** @description One ray result within `RaycastPreview`. */
         RaycastHitView: {
-            anchor: components["schemas"]["Guid"];
-            cellId?: components["schemas"]["Guid"] | null;
-            /** Format: float */
+            /**
+             * Format: float
+             * @description Hit distance from `from` in meters, or `null` on miss.
+             */
             distance?: number | null;
             /** @description Populated with the occluding door's GUID when `includeDynamicDoors: true` hit a closed door. */
             entityGuid?: components["schemas"]["Guid"] | null;
+            /** @description `true` when the ray intersected static geometry or a blocking dynamic door before reaching `to`. */
             hit: boolean;
+            /** @description Unit surface normal at the hit point in AC coordinates (`+Z` up), or `null` on miss. */
             normal?: components["schemas"]["Vector3"] | null;
-            point?: components["schemas"]["Vector3"] | null;
+            /**
+             * @description Normalized world position of the first hit (`landblockId` set to the hit indoor EnvCell or
+             *      outdoor cell, ready to pass into markers/pathing), or `null` on miss.
+             */
+            position?: components["schemas"]["WorldPosition"] | null;
+            /** @description `true` when part of the ray crossed an unloaded/uncovered landblock. */
             uncovered: boolean;
         };
         /** @description Result of `ApiPreviewRequest::Raycast`. */
         RaycastPreview: {
             results: components["schemas"]["RaycastHitView"][];
         };
-        /** @description One ray segment for batch static collision raycasting (`POST /v1/preview` `raycast`). */
+        /**
+         * @description One ray segment for batch static collision raycasting (`POST /v1/preview` `raycast`).
+         *
+         *      Rays automatically cross indoor EnvCell portals and indoor/outdoor building doorways along
+         *      `from -> to`. Indoors, set `from.landblockId` to the EnvCell containing `from.coords` (when
+         *      `from.coords` lies outside `from.landblockId`, placement recovers only if a single resident
+         *      cell volume contains it).
+         */
         RaycastSpec: {
             /**
              * @description Start position; defaults to the local player's position + 1.5m eye height when omitted.
@@ -5124,16 +6091,22 @@ export interface components {
             /** @constant */
             kind: "add";
             name: string;
+            /** @default account */
+            scope: components["schemas"]["SquelchScope"];
         } | {
             guid: components["schemas"]["Guid"];
             /** @constant */
             kind: "remove";
+            /** @default account */
+            scope: components["schemas"]["SquelchScope"];
         };
         /** @description Global squelch filter summary (`SquelchView.globals`). */
         SquelchGlobalView: {
             coverage: string;
             name: string;
         };
+        /** @description Target scope; the owning player's list always belongs to one character. */
+        SquelchScope: "account" | "character";
         /** @description Squelch/ignore database summary (`SocialView.squelch`). */
         SquelchView: {
             accounts: {
@@ -5178,6 +6151,8 @@ export interface components {
             kind: "skill";
             skill: components["schemas"]["SkillType"];
         };
+        /** @description Observed reasons a summon stopped participating; removal does not prove death. */
+        SummonEndCause: "death" | "server-removal";
         /** @description Summoning specialty reported via `PropertyInt::SummoningMastery`. */
         SummoningMastery: {
             /** @constant */
@@ -5600,6 +6575,17 @@ export interface components {
             /** @description True when the local player is currently outdoors. */
             isOutdoor: boolean;
             /** @description Normalized landblock owner GUID (`(id & 0xFFFF_0000) | 0xFFFF`). */
+            landblockId: components["schemas"]["Guid"];
+        };
+        /**
+         * @description Rotation-free Asheron's Call world point (`landblockId` + local `coords`).
+         *
+         *      Used by API surfaces where orientation has no meaning (e.g. ground ring centers and polyline
+         *      vertices). Indoors, `landblockId` is an EnvCell GUID (`0xXXXX0100..=0xXXXXFFFE`); outdoors, it
+         *      is an outdoor landblock/cell GUID.
+         */
+        WorldPoint: {
+            coords: components["schemas"]["Vector3"];
             landblockId: components["schemas"]["Guid"];
         };
         WorldPosition: {

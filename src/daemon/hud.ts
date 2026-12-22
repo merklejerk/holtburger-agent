@@ -1,5 +1,19 @@
 import type { ActiveTaskSummary, BotMode, LiveApiSchemas, PauseReason } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import { upsertWorldMarkers } from "../sdk/hud-overlay.js";
+import { formatHexId, isIndoorLandblock, landblockBlock } from "../sdk/spatial.js";
+
+/** Cached sticky marker group re-applied across same-landblock portal-space transitions. */
+export interface StickyMarkerSummary {
+  namespace: string;
+  count: number;
+  landblockPrefix: string | null;
+}
+
+interface StickyMarkerGroup {
+  landblockPrefix: number | null;
+  markers: LiveApiSchemas["HudMarkerSpec"][];
+}
 
 /** Live Brain thinking context mirrored onto the HUD status panel. */
 export interface HudThinkingState {
@@ -91,6 +105,7 @@ export class HudController {
   private readonly client: LiveApiClient;
   private hasHudCapability = true;
   private pinned: HudPinnedStatus | null = null;
+  private readonly stickyMarkers = new Map<string, StickyMarkerGroup>();
 
   constructor(client: LiveApiClient) {
     this.client = client;
@@ -155,6 +170,7 @@ export class HudController {
   }
 
   async clearMarkers(namespace: string | null = null): Promise<void> {
+    this.clearStickyMarkers(namespace);
     if (!this.hasHudCapability) {
       return;
     }
@@ -163,6 +179,89 @@ export class HudController {
     } catch {
       // Best-effort.
     }
+  }
+
+  /**
+   * Cache a marker namespace so the daemon automatically re-upserts it after same-landblock
+   * `portal-space` transitions (e.g. floor-puzzle teleport traps) and auto-evicts it on exit.
+   * Passing an empty array clears the namespace.
+   */
+  setStickyMarkers(
+    namespace: string,
+    markers: readonly LiveApiSchemas["HudMarkerSpec"][],
+    landblockId: number | null,
+  ): void {
+    if (markers.length === 0) {
+      this.stickyMarkers.delete(namespace);
+      return;
+    }
+    const landblockPrefix =
+      landblockId !== null && isIndoorLandblock(landblockId) ? landblockBlock(landblockId) : null;
+    const normalized = markers.map((marker) => ({ ...marker, namespace }));
+    this.stickyMarkers.set(namespace, { landblockPrefix, markers: normalized });
+  }
+
+  /** Forget one sticky marker namespace (or all when `namespace === null`). */
+  clearStickyMarkers(namespace: string | null = null): void {
+    if (namespace === null) {
+      this.stickyMarkers.clear();
+      return;
+    }
+    this.stickyMarkers.delete(namespace);
+  }
+
+  hasStickyMarkers(): boolean {
+    return this.stickyMarkers.size > 0;
+  }
+
+  getStickyMarkerSummary(): StickyMarkerSummary[] {
+    return [...this.stickyMarkers.entries()].map(([namespace, group]) => ({
+      namespace,
+      count: group.markers.length,
+      landblockPrefix: group.landblockPrefix !== null ? formatHexId(group.landblockPrefix) : null,
+    }));
+  }
+
+  /**
+   * Re-apply cached sticky markers that still match the current location, and evict indoor
+   * groups whose dungeon landblock prefix no longer matches. When `landblockId` is `null`
+   * (e.g. transient refresh failure), indoor groups are preserved rather than falsely evicted.
+   */
+  async syncStickyMarkersForLocation(
+    landblockId: number | null,
+  ): Promise<{ reappliedNamespaces: string[]; evictedNamespaces: string[] }> {
+    const reappliedNamespaces: string[] = [];
+    const evictedNamespaces: string[] = [];
+    if (this.stickyMarkers.size === 0) {
+      return { reappliedNamespaces, evictedNamespaces };
+    }
+
+    const hasKnownLocation = landblockId !== null;
+    const currentIndoorPrefix =
+      hasKnownLocation && isIndoorLandblock(landblockId) ? landblockBlock(landblockId) : null;
+
+    for (const [namespace, group] of [...this.stickyMarkers.entries()]) {
+      if (
+        hasKnownLocation &&
+        group.landblockPrefix !== null &&
+        group.landblockPrefix !== currentIndoorPrefix
+      ) {
+        this.stickyMarkers.delete(namespace);
+        evictedNamespaces.push(namespace);
+        continue;
+      }
+      if (!this.hasHudCapability) {
+        continue;
+      }
+      try {
+        await upsertWorldMarkers(this.client, group.markers, { verify: false });
+        reappliedNamespaces.push(namespace);
+      } catch {
+        // Best-effort HUD recovery; never disrupt daemon control loop.
+      }
+    }
+
+    return { reappliedNamespaces, evictedNamespaces };
   }
 
   async printLocal(

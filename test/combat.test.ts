@@ -458,7 +458,7 @@ describe("dynamic combat positioning", () => {
         ]),
         preview: vi.fn(async () => ({
           kind: "raycast" as const,
-          results: options.raycastResults.map((r) => ({ ...r, point: null, normal: null })),
+          results: options.raycastResults.map((r) => ({ ...r, position: null, normal: null })),
         })),
         command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
           if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {

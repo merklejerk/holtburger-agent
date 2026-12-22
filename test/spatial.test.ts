@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
+import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   distance2d,
   distance3d,
   formatEntityTag,
   formatHexId,
   formatOutdoorCoords,
+  forwardUnit2d,
   isIndoorLandblock,
   landblockBlock,
   landblockCell,
   parseUint32Id,
+  resolveIndoorCellId,
   toUint32,
   worldDistance,
 } from "../src/sdk/spatial.js";
@@ -61,5 +64,53 @@ describe("spatial helpers", () => {
 
     expect(formatOutdoorCoords({ lat: 42.34, lon: 15.81 })).toBe("42.3N, 15.8E");
     expect(formatOutdoorCoords({ lat: -12.5, lon: -88.04 })).toBe("12.5S, 88.0W");
+  });
+
+  it("extracts horizontal forward vectors from AC quaternions", () => {
+    // Identity quaternion faces +Y (north).
+    expect(forwardUnit2d({ w: 1, x: 0, y: 0, z: 0 })).toEqual({ x: 0, y: 1 });
+    // +90 deg CCW around Z faces -X (west).
+    const west = forwardUnit2d({ w: Math.SQRT1_2, x: 0, y: 0, z: Math.SQRT1_2 });
+    expect(west.x).toBeCloseTo(-1, 5);
+    expect(west.y).toBeCloseTo(0, 5);
+    // -90 deg around Z faces +X (east).
+    const east = forwardUnit2d({ w: Math.SQRT1_2, x: 0, y: 0, z: -Math.SQRT1_2 });
+    expect(east.x).toBeCloseTo(1, 5);
+    expect(east.y).toBeCloseTo(0, 5);
+  });
+
+  it("resolves containing indoor EnvCells across split sub-cells and stacked floors", () => {
+    const makeCell = (
+      cellId: number,
+      origin: { x: number; y: number; z: number },
+      floorPoint?: { x: number; y: number; z: number },
+    ): LiveApiSchemas["CellTopologyView"] => ({
+      cellId,
+      origin,
+      ...(floorPoint ? { floorPoint } : {}),
+      seenOutside: false,
+      visibleCells: [],
+      portals: [],
+    });
+
+    const cells = [
+      // Split sub-cells sharing (240, -20, 0)
+      makeCell(0x880202bf, { x: 240, y: -20, z: 0 }, { x: 242.6, y: -20.8, z: 0 }),
+      makeCell(0x880202c0, { x: 240, y: -20, z: 0 }, { x: 237.6, y: -17.4, z: 0 }),
+      // Upper-air / second-story cell directly above (240, -20, 6)
+      makeCell(0x8802032b, { x: 240, y: -20, z: 6 }, { x: 237.6, y: -17.4, z: 6 }),
+      // Adjacent wide-room cell
+      makeCell(0x880202ac, { x: 220, y: -20, z: 0 }, { x: 220, y: -20, z: 0 }),
+    ];
+
+    // Prefers sub-cell 0x880202C0 on ground floor rather than ceiling cell at z=6.
+    expect(resolveIndoorCellId(cells, { x: 238.9, y: -16.5, z: 0.1 })).toBe(0x880202c0);
+    // Resolves upper floor cell when query z=6.1.
+    expect(resolveIndoorCellId(cells, { x: 238.9, y: -16.5, z: 6.1 })).toBe(0x8802032b);
+    // Resolves adjacent room cleanly.
+    expect(resolveIndoorCellId(cells, { x: 222.0, y: -19.5, z: 0.1 })).toBe(0x880202ac);
+    // Falls back cleanly when cell list is empty.
+    expect(resolveIndoorCellId([], { x: 0, y: 0, z: 0 }, 0x880202c0)).toBe(0x880202c0);
+    expect(resolveIndoorCellId([], { x: 0, y: 0, z: 0 })).toBeNull();
   });
 });

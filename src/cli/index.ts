@@ -10,6 +10,12 @@ import type {
 } from "../protocol/types.js";
 import { LiveApiClient } from "../sdk/client.js";
 import {
+  buildMetricRulerMarkers,
+  type OverlayMarkerInput,
+  resolveOverlayMarkers,
+  upsertWorldMarkers,
+} from "../sdk/hud-overlay.js";
+import {
   createEmptyLoadout,
   importLoadoutFromHudBars,
   inspectItemForLoadout,
@@ -418,7 +424,9 @@ function printHelp(): void {
       "  server-cmd <command>                                    Send a server chat command (/cmd, @cmd, or bare cmd)",
       "  hud status <markdown> [--title <text>]                  Update persistent HUD panel",
       "  hud toast <message> [--level info|success|warn|error]   Show transient HUD toast",
-      "  hud clear-markers [namespace]                           Clear 3D HUD markers",
+      "  hud ruler [--length 20] [--step 1] [--axes xy|x|y]      Drop 1-shot 3D metric calibration ruler",
+      "  hud markers <file.json|-> [--namespace <ns>] [--sticky] Upsert cell-resolved 3D markers (--sticky survives traps)",
+      "  hud clear-markers [namespace]                           Clear 3D HUD markers (and matching sticky cache)",
       "  record <start|stop|mark|status> [--label <name>] [--keyframes] Record narrative/struggle session JSONL",
       "  note <text> [--kind hypothesis|diagnosis|pivot|commentary] Log behind-the-scenes Brain note to session log",
       "  cmd <json> [--settled | --wait settled] [--timeout <ms>] Send raw ApiCommand JSON via gated proxy",
@@ -764,6 +772,189 @@ async function assertSafeWorldUseTarget(
   }
 }
 
+function parseDirFlag(flags: Record<string, string | boolean>, name: string): 1 | -1 | undefined {
+  const raw = flags[name];
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (n !== 1 && n !== -1) {
+    throw new Error(`Invalid --${name} "${String(raw)}". Expected 1 or -1.`);
+  }
+  return n;
+}
+
+function parsePositiveNumberFlag(
+  flags: Record<string, string | boolean>,
+  name: string,
+  fallback: number,
+): number {
+  const raw = flags[name];
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid --${name} "${String(raw)}". Expected a positive number.`);
+  }
+  return n;
+}
+
+async function runHudRulerCommand(
+  client: LiveApiClient,
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const self = await client.getSelf();
+  const pos = self.position;
+  if (!pos) {
+    throw new Error("Character position is not available (is the client in-world?).");
+  }
+  const axesRaw = typeof flags.axes === "string" ? flags.axes.toLowerCase() : "xy";
+  if (axesRaw !== "x" && axesRaw !== "y" && axesRaw !== "xy") {
+    throw new Error(`Invalid --axes "${axesRaw}". Expected x, y, or xy.`);
+  }
+  let origin = pos.coords;
+  if (typeof flags.origin === "string") {
+    const parts = flags.origin.split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+      throw new Error(`Invalid --origin "${flags.origin}". Expected "x,y,z" (3 finite numbers).`);
+    }
+    origin = { x: parts[0] as number, y: parts[1] as number, z: parts[2] as number };
+  }
+  const namespace =
+    typeof flags.namespace === "string" && flags.namespace.trim().length > 0
+      ? flags.namespace.trim()
+      : "ruler";
+  let ttlMs: number | null = 120_000;
+  if (typeof flags.ttl === "string") {
+    const trimmed = flags.ttl.trim().toLowerCase();
+    if (trimmed === "none" || trimmed === "null") {
+      ttlMs = null;
+    } else {
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 250) {
+        throw new Error(`Invalid --ttl "${flags.ttl}". Expected >= 250 ms or "none".`);
+      }
+      ttlMs = Math.round(parsed);
+    }
+  }
+  const cells = isIndoorLandblock(pos.landblockId)
+    ? ((await client.getWorldCells().catch(() => null))?.cells ?? undefined)
+    : undefined;
+  const xDir = parseDirFlag(flags, "x-dir");
+  const yDir = parseDirFlag(flags, "y-dir");
+  const built = buildMetricRulerMarkers({
+    origin,
+    landblockId: pos.landblockId,
+    rotation: pos.rotation,
+    ...(cells ? { cells } : {}),
+    axes: axesRaw,
+    length: parsePositiveNumberFlag(flags, "length", 20),
+    step: parsePositiveNumberFlag(flags, "step", 1),
+    majorStep: parsePositiveNumberFlag(flags, "major", 5),
+    superMajorStep: parsePositiveNumberFlag(flags, "super-major", 10),
+    ...(xDir !== undefined ? { xDir } : {}),
+    ...(yDir !== undefined ? { yDir } : {}),
+    namespace,
+    ttlMs,
+  });
+  await client.hudClearMarkers(namespace).catch(() => {});
+  const upsert = await upsertWorldMarkers(client, built.markers);
+  printJson({
+    ok: true,
+    namespace,
+    origin: built.origin,
+    axes: built.axes,
+    xDir: built.xDir,
+    yDir: built.yDir,
+    length: built.length,
+    step: built.step,
+    majorStep: built.majorStep,
+    superMajorStep: built.superMajorStep,
+    truncated: built.truncated,
+    legend: "white=origin(0m), cyan=X-minor, green=Y-minor, yellow=major, red=super-major",
+    ...upsert,
+  });
+}
+
+async function runHudMarkersCommand(
+  rootDir: string,
+  client: LiveApiClient,
+  source: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  if (!source) {
+    throw new Error(
+      "Usage: ./bot hud markers <file.json | -> [--namespace <ns>] [--sticky] [--no-clear]",
+    );
+  }
+  const rawText = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON from ${source === "-" ? "stdin" : source}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let rawMarkers: OverlayMarkerInput[];
+  let fileNamespace: string | undefined;
+  if (Array.isArray(parsed)) {
+    rawMarkers = parsed as OverlayMarkerInput[];
+  } else if (
+    parsed &&
+    typeof parsed === "object" &&
+    Array.isArray((parsed as { markers?: unknown }).markers)
+  ) {
+    const obj = parsed as { namespace?: unknown; markers: OverlayMarkerInput[] };
+    rawMarkers = obj.markers;
+    if (typeof obj.namespace === "string" && obj.namespace.trim().length > 0) {
+      fileNamespace = obj.namespace.trim();
+    }
+  } else {
+    throw new Error('Expected a JSON array of markers or an object with a "markers" array.');
+  }
+
+  const explicitNs =
+    typeof flags.namespace === "string" && flags.namespace.trim().length > 0
+      ? flags.namespace.trim()
+      : undefined;
+  const namespace = explicitNs ?? fileNamespace ?? "overlay";
+  const sticky = flags.sticky === true;
+  const clear = flags["no-clear"] !== true;
+
+  const self = await client.getSelf();
+  const pos = self.position;
+  if (!pos) {
+    throw new Error("Character position is not available (is the client in-world?).");
+  }
+  const cells = isIndoorLandblock(pos.landblockId)
+    ? ((await client.getWorldCells().catch(() => null))?.cells ?? undefined)
+    : undefined;
+  const resolved = resolveOverlayMarkers(rawMarkers, {
+    namespace,
+    forceNamespace: explicitNs !== undefined || sticky,
+    fallbackLandblockId: pos.landblockId,
+    ...(cells ? { cells } : {}),
+  });
+
+  if (sticky) {
+    await callDaemonAndPrint(rootDir, "POST", "/daemon/hud/sticky-markers", {
+      namespace,
+      markers: resolved,
+      landblockId: pos.landblockId,
+      clear,
+    });
+    return;
+  }
+  if (clear) {
+    await client.hudClearMarkers(namespace).catch(() => {});
+  }
+  const upsert = await upsertWorldMarkers(client, resolved);
+  printJson({
+    ok: true,
+    namespace,
+    sticky: false,
+    ...upsert,
+  });
+}
+
 async function main(): Promise<void> {
   const rootDir = getRootDir();
   const [subcommand, ...rest] = process.argv.slice(2);
@@ -925,7 +1116,15 @@ async function main(): Promise<void> {
         printJson({ ok: res.accepted, namespace: ns });
         return;
       }
-      throw new Error("Usage: ./bot hud <status|toast|clear-markers> ...");
+      if (action === "ruler") {
+        await runHudRulerCommand(client, flags);
+        return;
+      }
+      if (action === "markers") {
+        await runHudMarkersCommand(rootDir, client, positional[1], flags);
+        return;
+      }
+      throw new Error("Usage: ./bot hud <status|toast|ruler|markers|clear-markers> ...");
     }
 
     case "record": {

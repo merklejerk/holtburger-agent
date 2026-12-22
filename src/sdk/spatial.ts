@@ -38,6 +38,68 @@ export function distance2d(a: LiveApiSchemas["Vector3"], b: LiveApiSchemas["Vect
 /** Size of one Asheron's Call outdoor landblock along X and Y in meters. */
 export const LANDBLOCK_SIZE_M = 192;
 
+/** Half-extent of a standard 10m x 10m indoor dungeon EnvCell around its origin (with slight seam margin). */
+const INDOOR_CELL_HALF_EXTENT_M = 5.05;
+
+/** Vertical band (meters) used to prefer same-floor indoor EnvCells over stacked upper/lower cells. */
+const INDOOR_FLOOR_Z_BAND_M = 2.0;
+
+/**
+ * Compute the horizontal 2D forward unit vector (`x`, `y`) from an AC orientation quaternion.
+ * AC forward is `+Y` at identity rotation `(w=1, x=0, y=0, z=0)`.
+ */
+export function forwardUnit2d(rotation: LiveApiSchemas["Quaternion"]): { x: number; y: number } {
+  const fx = -2 * rotation.w * rotation.z;
+  const fy = rotation.w * rotation.w - rotation.z * rotation.z;
+  const len = Math.hypot(fx, fy);
+  if (len < 1e-6) {
+    return { x: 0, y: 1 };
+  }
+  return { x: fx / len || 0, y: fy / len || 0 };
+}
+
+/**
+ * Resolve the indoor EnvCell ID containing `(point.x, point.y, point.z)` from a `/v1/world/cells` list.
+ * Prefers cells whose 10m x 10m box contains `(x, y)` on the same floor band (`|floorZ - z| <= 2m`),
+ * then picks the closest cell center (`floorPoint ?? origin`). Falls back to `fallbackCellId ?? null`.
+ */
+export function resolveIndoorCellId(
+  cells: readonly LiveApiSchemas["CellTopologyView"][],
+  point: LiveApiSchemas["Vector3"],
+  fallbackCellId?: number,
+): number | null {
+  let bestCellId: number | null = null;
+  let bestTier = 3;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const cell of cells) {
+    const anchor = cell.floorPoint ?? cell.origin;
+    const inBox =
+      Math.abs(point.x - cell.origin.x) <= INDOOR_CELL_HALF_EXTENT_M &&
+      Math.abs(point.y - cell.origin.y) <= INDOOR_CELL_HALF_EXTENT_M;
+    const dz = Math.abs(point.z - anchor.z);
+    const sameFloor = dz <= INDOOR_FLOOR_Z_BAND_M;
+
+    // Tier 0: inside cell's 10x10 box & same floor; Tier 1: same floor; Tier 2: any cell.
+    const tier = inBox && sameFloor ? 0 : sameFloor ? 1 : 2;
+    const dx = point.x - anchor.x;
+    const dy = point.y - anchor.y;
+    // Penalize vertical mismatch heavily so upper-air/ceiling cells never beat floor cells.
+    const score = dx * dx + dy * dy + dz * dz * 16 + (cell.floorPoint ? 0 : 100);
+
+    if (tier < bestTier || (tier === bestTier && score < bestScore)) {
+      bestTier = tier;
+      bestScore = score;
+      bestCellId = toUint32(cell.cellId);
+    }
+  }
+
+  if (bestCellId !== null) {
+    return bestCellId;
+  }
+  return fallbackCellId !== undefined ? toUint32(fallbackCellId) : null;
+}
+
 /** Convert an outdoor `WorldPosition` into continuous global 2D `(x, y)` meters across landblock boundaries. */
 export function outdoorGlobalXY(pos: LiveApiSchemas["WorldPosition"]): { x: number; y: number } {
   const block = landblockBlock(pos.landblockId);

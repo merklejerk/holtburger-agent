@@ -7,7 +7,8 @@ import type {
   WaitResponse,
 } from "../protocol/types.js";
 import type { LiveApiClient } from "../sdk/client.js";
-import { formatHexId } from "../sdk/spatial.js";
+import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
+import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
@@ -433,6 +434,91 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         return;
       }
 
+      if (pathname === "/daemon/hud/sticky-markers" && method === "GET") {
+        sendJson(res, 200, { groups: deps.hud?.getStickyMarkerSummary() ?? [] });
+        return;
+      }
+
+      if (pathname === "/daemon/hud/sticky-markers" && method === "POST") {
+        if (!deps.hud) {
+          sendJson(res, 501, { error: "HUD controller is not enabled" });
+          return;
+        }
+        const body = await readJsonBody<{
+          namespace?: unknown;
+          markers?: unknown;
+          landblockId?: unknown;
+          clear?: unknown;
+        }>(req, res);
+        if (!body) return;
+        if (typeof body.namespace !== "string" || body.namespace.trim().length === 0) {
+          sendJson(res, 400, { error: "Missing required non-empty 'namespace' field" });
+          return;
+        }
+        if (!Array.isArray(body.markers)) {
+          sendJson(res, 400, { error: "Expected 'markers' array" });
+          return;
+        }
+        for (let i = 0; i < body.markers.length; i++) {
+          const item = body.markers[i];
+          if (
+            !item ||
+            typeof item !== "object" ||
+            typeof (item as { id?: unknown }).id !== "string" ||
+            !(item as { geometry?: unknown }).geometry ||
+            typeof (item as { geometry?: unknown }).geometry !== "object"
+          ) {
+            sendJson(res, 400, {
+              error: `Invalid marker at index ${i}: expected object with string 'id' and object 'geometry'.`,
+            });
+            return;
+          }
+        }
+        const namespace = body.namespace.trim();
+        const normalizedMarkers = (body.markers as LiveApiSchemas["HudMarkerSpec"][]).map(
+          (marker) => ({
+            ...marker,
+            namespace,
+          }),
+        );
+
+        let landblockId: number | null = null;
+        if (typeof body.landblockId === "number" && Number.isFinite(body.landblockId)) {
+          landblockId = body.landblockId;
+        } else {
+          const summaryLb = deps.bridge.getSelfSummary()?.landblockId;
+          landblockId = summaryLb ? parseUint32Id(summaryLb) : null;
+        }
+
+        if (body.clear !== false || normalizedMarkers.length === 0) {
+          await deps.client.hudClearMarkers(namespace).catch(() => {});
+        }
+        const result =
+          normalizedMarkers.length > 0
+            ? await upsertWorldMarkers(deps.client, normalizedMarkers)
+            : {
+                upserted: 0,
+                chunks: 0,
+                activeCount: null,
+                capacity: HUD_MARKER_CAPACITY,
+                nonResidentCount: null,
+                overCapacity: false,
+              };
+        deps.hud.setStickyMarkers(namespace, normalizedMarkers, landblockId);
+        const landblockPrefix =
+          normalizedMarkers.length > 0 && landblockId !== null && isIndoorLandblock(landblockId)
+            ? formatHexId(landblockBlock(landblockId))
+            : null;
+        sendJson(res, 200, {
+          ok: true,
+          namespace,
+          sticky: normalizedMarkers.length > 0,
+          landblockPrefix,
+          ...result,
+        });
+        return;
+      }
+
       if (pathname === "/daemon/shutdown" && method === "POST") {
         sendJson(res, 200, { ok: true });
         void deps.onShutdown();
@@ -493,6 +579,12 @@ async function proxyToLiveApi(
     } catch {
       sendJson(res, 400, { code: "invalid_request", message: "Invalid JSON body" });
       return;
+    }
+
+    // Keep daemon sticky-marker cache consistent whenever any caller clears markers.
+    if (commandKind === "hud-clear-markers" && deps.hud) {
+      const ns = typeof parsedCmd?.namespace === "string" ? parsedCmd.namespace : null;
+      deps.hud.clearStickyMarkers(ns);
     }
 
     // Mirror CLI `./bot say` (`ui-print` / `chat`) into the session timeline & live HUD panel.

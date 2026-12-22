@@ -257,6 +257,10 @@ export class LiveApiClient {
     return this.requestJson("GET", "/v1/hud/bars", undefined, signal);
   }
 
+  getHudMarkers(signal?: AbortSignal): Promise<LiveApiSchemas["HudMarkersView"]> {
+    return this.requestJson("GET", "/v1/hud/markers", undefined, signal);
+  }
+
   getInventory(signal?: AbortSignal): Promise<LiveApiSchemas["InventoryView"]> {
     return this.requestJson("GET", "/v1/inventory", undefined, signal);
   }
