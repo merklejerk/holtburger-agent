@@ -172,6 +172,14 @@ async function runWorker(): Promise<void> {
         ...(details !== undefined ? { details } : {}),
       });
     },
+    beat(category, summary, data) {
+      sendWorkerIpc({
+        type: "beat",
+        category,
+        summary,
+        ...(data !== undefined ? { data } : {}),
+      });
+    },
     async sayLocal(message, style = "system") {
       await client.uiPrint(message, style).catch(() => {});
     },

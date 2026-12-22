@@ -882,6 +882,11 @@ export async function executeJumpChain(
     if (!plan || plan.hops.length === 0) {
       return { reached: false, hopsExecuted, attempts: attempt, reason: "no-path" };
     }
+    ctx.beat?.(
+      "jump",
+      `Planned ${plan.hops.length}-hop jump chain to ${goalLabel} (attempt ${attempt})`,
+      { hops: plan.hops.length, attempt, goalLabel },
+    );
 
     let needReplan = false;
     for (let i = 0; i < plan.hops.length; i++) {

@@ -37,6 +37,16 @@ describe("session-log", () => {
     expect(diff?.removed).toBe(1);
     expect(diff?.excerpt).toContain("-await ensureCombatMode(ctx, 'peace');");
     expect(diff?.excerpt).toContain("+await ensureCombatMode(ctx, null, 'peace');");
+
+    // Distant multi-region edits in a large file emit separate compact hunks without inflating counts.
+    const filler = Array.from({ length: 120 }, (_, i) => `const unchangedLine${i} = ${i};`);
+    const bigBefore = ["const top = 1;", ...filler, "const bottom = 1;"].join("\n");
+    const bigAfter = ["const top = 2;", ...filler, "const bottom = 2;"].join("\n");
+    const multi = computeCompactFileDiff(bigBefore, bigAfter);
+    expect(multi?.added).toBe(2);
+    expect(multi?.removed).toBe(2);
+    expect(multi?.excerpt).toContain("+const top = 2;");
+    expect(multi?.excerpt).toContain("+const bottom = 2;");
   });
 
   it("slugifies labels safely for filenames", () => {
@@ -302,5 +312,163 @@ describe("session-log", () => {
       "Attack failed: OutOfRange",
       "Attack failed: ActionCancelled",
     ]);
+  });
+
+  it("emits sync slateId, task beats, CLI actions, progression milestones, and ambient chatter tags", () => {
+    const rootDir = createTempDir();
+    let clock = 1_700_000_042_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "+Lucia",
+      now: () => clock,
+    });
+    const started = rec.startRecording({ label: "Mayoi Run", keyframes: false });
+    expect(started.slateId).toMatch(/^REC-[0-9A-F]{4}$/);
+
+    clock += 1_000;
+    rec.recordTaskBeat("combat", "combat", "Loadout swap: Pierce Compound Bow", {
+      target: "Olthoi Soldier",
+    });
+    rec.recordCliAction("use-entity", "Used entity 0x7E632010", { guid: "0x7E632010" });
+
+    // Progression messages become structured `progression` events rather than generic dialog.
+    rec.recordLiveApiEvent(
+      {
+        seq: 10,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "system",
+          speaker: null,
+          message: "You have reached level 120!",
+        },
+      },
+      null,
+    );
+    // Routine equipment-mana & spell-resist spam are tagged `ambient: true`; enemy debuffs & NPC speech are not.
+    rec.recordLiveApiEvent(
+      {
+        seq: 11,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "magic",
+          speaker: null,
+          message: "Your Doublet is low on Mana.",
+        },
+      },
+      null,
+    );
+    rec.recordLiveApiEvent(
+      {
+        seq: 12,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "magic",
+          speaker: null,
+          message: "You resist the spell cast by Banderling Aggressor",
+        },
+      },
+      null,
+    );
+    rec.recordLiveApiEvent(
+      {
+        seq: 13,
+        timestampMs: clock,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "say",
+          speaker: { kind: "non-player", name: "Wing Collector" },
+          message: "I collect only phyntos wasp wings.",
+        },
+      },
+      null,
+    );
+    // Scratch hits (0-1% max HP) must NOT log as `heavy-hit`; >= 20% max HP chunks MUST log.
+    rec.recordLiveApiEvent(
+      {
+        seq: 14,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "defender-notification",
+            attackerName: "Banderling Aggressor",
+            damage: 1,
+            damageType: "BLUDGEON",
+            healthPercent: 0.004,
+            criticalHit: false,
+            damageLocation: "chest",
+          },
+        },
+      },
+      null,
+    );
+    rec.recordLiveApiEvent(
+      {
+        seq: 15,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "defender-notification",
+            attackerName: "Dark Inferno",
+            damage: 68,
+            damageType: "FIRE",
+            healthPercent: 0.28,
+            criticalHit: false,
+            damageLocation: "chest",
+          },
+        },
+      },
+      null,
+    );
+
+    const ended = rec.stopRecording();
+    expect(ended.slateId).toBe(started.slateId);
+
+    const events = readJsonl(started.filePath);
+    const beat = events.find((e) => e.kind === "task-beat");
+    expect(beat).toMatchObject({
+      kind: "task-beat",
+      task: "combat",
+      category: "combat",
+      summary: "Loadout swap: Pierce Compound Bow",
+    });
+    const cli = events.find((e) => e.kind === "cli-action");
+    expect(cli).toMatchObject({
+      kind: "cli-action",
+      action: "use-entity",
+      summary: "Used entity 0x7E632010",
+    });
+    const prog = events.find((e) => e.kind === "progression");
+    expect(prog).toMatchObject({
+      kind: "progression",
+      category: "level-up",
+      message: "You have reached level 120!",
+    });
+
+    const heavyHits = events.filter((e) => e.kind === "combat-beat" && e.beat === "heavy-hit");
+    expect(heavyHits).toHaveLength(1);
+    expect(heavyHits[0]?.kind === "combat-beat" ? heavyHits[0].message : "").toContain(
+      "Dark Inferno hit for 68 FIRE (28% of max HP)",
+    );
+
+    const dialogs = events.filter((e) => e.kind === "dialog");
+    expect(dialogs).toHaveLength(3);
+    expect(dialogs[0]).toMatchObject({ message: "Your Doublet is low on Mana.", ambient: true });
+    expect(dialogs[1]).toMatchObject({
+      message: "You resist the spell cast by Banderling Aggressor",
+      ambient: true,
+    });
+    expect(dialogs[2]).toMatchObject({ message: "I collect only phyntos wasp wings." });
+    expect(dialogs[2]?.kind === "dialog" ? dialogs[2].ambient : undefined).toBeUndefined();
   });
 });

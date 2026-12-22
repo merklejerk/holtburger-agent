@@ -10,6 +10,7 @@ import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./
 import { LiveApiBridge } from "./live-api-bridge.js";
 import { createDaemonServer } from "./server.js";
 import { SessionRecorder } from "./session-log.js";
+import { createStreamEmoteController } from "./stream-emotes.js";
 import { TaskSupervisor } from "./supervisor.js";
 
 function getRootDir(): string {
@@ -40,9 +41,6 @@ function removeDaemonRecordIfOwned(rootDir: string): void {
   }
 }
 
-const STREAM_EMOTE_COOLDOWN_MS = 45_000;
-const STREAM_EMOTE_TOKENS = ["cheer", "ymca"] as const;
-
 function isStreamModeEnabled(bridge: LiveApiBridge | null): boolean {
   const store = createStateStore({
     identity: {
@@ -58,38 +56,6 @@ function isStreamModeEnabled(bridge: LiveApiBridge | null): boolean {
     return charPrefs.streamMode;
   }
   return store.get<{ streamMode?: boolean }>("global", "prefs")?.streamMode === true;
-}
-
-/**
- * Create a rate-limited post-task celebration hook for stream mode.
- * Fires a verified one-shot soul-emote only when idle in peace mode after notable milestones.
- */
-function createStreamMilestoneCelebrator(deps: {
-  client: LiveApiClient;
-  getBridge: () => LiveApiBridge | null;
-  isIdle: () => boolean;
-}): (taskName: string, data?: Record<string, unknown>) => Promise<void> {
-  let lastEmoteAt = 0;
-  let emoteIndex = 0;
-  return async (taskName, data) => {
-    const bridge = deps.getBridge();
-    if (!isStreamModeEnabled(bridge)) return;
-    const now = Date.now();
-    if (now - lastEmoteAt < STREAM_EMOTE_COOLDOWN_MS) return;
-    if (!deps.isIdle()) return;
-    if (bridge?.info?.lifecycle !== "in-world" || bridge.self?.combatMode !== "peace") {
-      return;
-    }
-    const bigCombatWin = taskName === "combat" && Number(data?.kills ?? 0) >= 3;
-    const rareLootWin =
-      taskName === "loot" && Array.isArray(data?.raresLooted) && data.raresLooted.length > 0;
-    if (!bigCombatWin && !rareLootWin) return;
-    lastEmoteAt = now;
-    const token = STREAM_EMOTE_TOKENS[emoteIndex++ % STREAM_EMOTE_TOKENS.length] ?? "cheer";
-    await deps.client
-      .command({ kind: "chat", action: { kind: "soul-emote", token } }, { until: "accepted" })
-      .catch(() => {});
-  };
 }
 
 async function main(): Promise<void> {
@@ -123,20 +89,12 @@ async function main(): Promise<void> {
     characterName: () => bridge?.self?.name ?? bridge?.info?.characterName ?? null,
   });
 
-  const onLongThinking = async (): Promise<void> => {
-    if (!isStreamModeEnabled(bridge)) return;
-    if (bridge?.info?.lifecycle !== "in-world" || bridge.self?.combatMode !== "peace") {
-      return;
-    }
-    const combat = await client.getCombat().catch(() => null);
-    if ((combat?.recentAttackers?.length ?? 0) > 0) return;
-    await client
-      .command(
-        { kind: "chat", action: { kind: "soul-emote", token: "scratch head" } },
-        { until: "accepted" },
-      )
-      .catch(() => {});
-  };
+  const streamEmotes = createStreamEmoteController({
+    client,
+    getBridge: () => bridge,
+    isStreamModeEnabled: () => isStreamModeEnabled(bridge),
+    isIdle: () => supervisor.mode === "standby" && !supervisor.isPaused(),
+  });
 
   const supervisor: TaskSupervisor = new TaskSupervisor({
     rootDir,
@@ -144,12 +102,15 @@ async function main(): Promise<void> {
     hud,
     stopInGame,
     sessionLog,
-    onLongThinking,
-    onTaskCompleted: createStreamMilestoneCelebrator({
-      client,
-      getBridge: () => bridge,
-      isIdle: () => supervisor.mode === "standby" && !supervisor.isPaused(),
-    }),
+    onLongThinking: async () => {
+      await streamEmotes.trigger("thinking");
+    },
+    onTaskCompleted: async (taskName, data) => {
+      await streamEmotes.onTaskCompleted(taskName, data);
+    },
+    onTaskStruggle: async (taskName, kind) => {
+      await streamEmotes.onTaskStruggle(taskName, kind);
+    },
   });
 
   if (initialMultiplayer) {

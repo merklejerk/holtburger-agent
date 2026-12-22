@@ -24,7 +24,12 @@ vi.mock("../src/sdk/combat.js", async (importOriginal) => {
   };
 });
 
-import { escalateWithPayload, survivalConfigForPosture, traverse } from "../src/sdk/traverse.js";
+import {
+  chooseFleeDestination,
+  escalateWithPayload,
+  survivalConfigForPosture,
+  traverse,
+} from "../src/sdk/traverse.js";
 
 describe("traverse policy coordinator", () => {
   beforeEach(() => {
@@ -287,5 +292,41 @@ describe("traverse policy coordinator", () => {
     expect(res.reached).toBe(false);
     expect(res.escalation?.code).toBe("portal-rejected");
     expect(res.escalation?.engineReason).toBe("You must complete quest to use portal.");
+  });
+
+  it("flee posture forwards ignoreHostileBlockers and never invokes inline combat", async () => {
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 1,
+      finalDistance: 1.0,
+    });
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x312f000a, 50, 50, 10)], {
+      goalLabel: "64.2S, 62.6W",
+      policy: { combat: "flee" },
+    });
+    expect(res.reached).toBe(true);
+    expect(mockEngageCombat).not.toHaveBeenCalled();
+    expect(mockNavigateToPosition).toHaveBeenCalledWith(
+      ctx,
+      expect.anything(),
+      expect.objectContaining({ ignoreHostileBlockers: true }),
+    );
+  });
+
+  it("chooseFleeDestination points away from the distance-weighted hostile centroid", () => {
+    const selfPos = makeWorldPos(0x312f0010, 96, 96, 10);
+    // Pack is directly north (+Y) of self -> flee destination must move south (-Y).
+    const dest = chooseFleeDestination(
+      selfPos,
+      [
+        makeEntity({ guid: 1, position: makeWorldPos(0x312f0010, 96, 104, 10), isHostile: true }),
+        makeEntity({ guid: 2, position: makeWorldPos(0x312f0010, 98, 108, 10), isHostile: true }),
+      ],
+      60,
+    );
+    expect(dest.coords.y).toBeLessThan(selfPos.coords.y - 50);
   });
 });

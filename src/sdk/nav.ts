@@ -138,6 +138,11 @@ export interface NavigateOptions {
    * and walking to the window is no longer than entering through a walkable doorway.
    */
   allowOutdoorWindowReach?: boolean;
+  /**
+   * When true (`--combat flee`), never bail out with `blocked-by-hostiles`; treat crowding
+   * hostiles as temporary avoid zones outdoors and keep replanning past them.
+   */
+  ignoreHostileBlockers?: boolean;
   /** Movement gait (default `"run"`). */
   gait?: LiveApiSchemas["Gait"];
   /** Maximum planning/steering legs before giving up (default `60`). */
@@ -259,6 +264,7 @@ interface NavRunConfig {
   readonly maxSteps: number;
   readonly stuckTimeoutMs: number;
   readonly teleportedIsSuccess: boolean;
+  readonly ignoreHostileBlockers: boolean;
 }
 
 interface NavRouteState {
@@ -622,6 +628,11 @@ async function tryReachOutdoorWindow(
       finalDist <= maxReach &&
       (await hasInteractionLineOfSight(ctx.client, afterSelf.position, destination, ctx.signal))
     ) {
+      ctx.beat?.(
+        "nav",
+        `Reached indoor target across exterior walk-up window (${finalDist.toFixed(1)}m)`,
+        { distance: Number(finalDist.toFixed(1)) },
+      );
       return {
         reached: true,
         reason: "arrived",
@@ -1839,6 +1850,19 @@ async function handleSteerFailure(
   }
 
   if (hostileEntityStuck || crowd.length > 0) {
+    if (state.cfg.ignoreHostileBlockers) {
+      if (
+        !state.route.indoor &&
+        afterPos &&
+        state.route.avoidOutdoorPositions.length < MAX_AVOID_OUTDOOR_POSITIONS
+      ) {
+        state.route.avoidOutdoorPositions.push({ position: afterPos, radius: 3.5 });
+      }
+      if (++state.runtime.consecutiveStucks >= 3) {
+        return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
+      }
+      return "replan";
+    }
     if (hostileEntityStuck && state.runtime.entityPushRetries === 0) {
       state.runtime.entityPushRetries++;
       return "replan";
@@ -2356,6 +2380,7 @@ export async function navigateToPosition(
       maxSteps,
       stuckTimeoutMs,
       teleportedIsSuccess: options.excludePortalGuid !== undefined,
+      ignoreHostileBlockers: options.ignoreHostileBlockers === true,
     },
     route: {
       indoor,

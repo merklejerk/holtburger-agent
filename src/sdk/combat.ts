@@ -21,7 +21,7 @@ import {
   runSurvivalReflex,
   type SurvivalConfig,
 } from "./reflex.js";
-import { distance2d, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
+import { distance2d, formatHexId, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
 import { extractSkillLevels, filterSpellsBySkill, pickBestSpell } from "./spell-helpers.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 import {
@@ -48,14 +48,19 @@ const FALLBACK_ELEMENT_ORDER: readonly DamageElement[] = [
   "slash",
 ];
 const SAME_FLOOR_MAX_DZ = 3.5;
-const KITE_RETREAT_TRIGGER_M = 4.5;
 const KITE_INTERRUPT_COOLDOWN_MS = 2_200;
-const MAGIC_STRAFE_REFRESH_MS = 260;
-const MAGIC_STRAFE_PULSE_MS = 450;
+const RANGED_STRAFE_REFRESH_MS = 260;
+const RANGED_STRAFE_PULSE_MS = 450;
 /** Minimum raycast clearance required before firing a `run` strafe pulse (~4.5m travel at max Run). */
 const MIN_STRAFE_CLEARANCE_M = 4.0;
 const MIN_BACKPEDAL_CLEARANCE_M = 3.5;
 const STRAFE_PROBE_DIST_M = 5.5;
+/** Minimum entity scan radius so kiting detects nearby unaggroed packs even when `--radius` is small. */
+const ADD_AVOID_SCAN_RADIUS_M = 40;
+/** Aggro buffer around unaggroed hostiles that kiting avoids stepping closer into. */
+export const UNAGGROED_ADD_BUFFER_M = 22;
+/** Distance from fight anchor beyond which kiting bends back toward cleared ground instead of drifting further out. */
+export const KITE_ANCHOR_SOFT_LEASH_M = 18;
 const ORBIT_FLIP_INTERVAL_MS = 12_000;
 const COVER_HP_THRESHOLD = 0.6;
 const HOLLOW_COVER_HP_THRESHOLD = 0.75;
@@ -303,6 +308,10 @@ export interface EngageCombatOptions {
   disableSummon?: boolean;
   /** Maximum time without any kill or target HP reduction before escalating as stalled (default `20_000` ms). */
   noProgressTimeoutMs?: number;
+  /** Exit cleanly with `reason: "flee-needed"` when overwhelmed by attackers or critically low on stamina + HP. */
+  fleeOnOverwhelmed?: boolean;
+  /** Active attacker count threshold for `fleeOnOverwhelmed` when HP < 70% (default `5`). */
+  maxActiveAttackers?: number;
 }
 
 export interface EngageCombatResult {
@@ -315,8 +324,35 @@ export interface EngageCombatResult {
     | "timed-out"
     | "no-spell"
     | "stalled"
+    | "flee-needed"
     | "aborted";
   lastTargetGuid: number | null;
+  /** Present when `reason === "flee-needed"` (`"overwhelmed"` or `"exhausted"`). */
+  fleeReason?: "overwhelmed" | "exhausted";
+}
+
+/** Default active attacker threshold that triggers a disengage/flee when HP drops below 70%. */
+export const DEFAULT_FLEE_ATTACKER_THRESHOLD = 5;
+
+/**
+ * Pure disengage predicate deciding whether combat should flee to break aggro rather than
+ * fighting to the death in a dogpile or stamina-starved kite.
+ */
+export function shouldFleeCombat(
+  self: Pick<LiveApiSchemas["SelfView"], "health" | "healthMax" | "stamina" | "staminaMax">,
+  activeAttackerCount: number,
+  hasStaminaRecovery: boolean,
+  maxActiveAttackers = DEFAULT_FLEE_ATTACKER_THRESHOLD,
+): "overwhelmed" | "exhausted" | null {
+  const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
+  const stamFrac = self.staminaMax > 0 ? self.stamina / self.staminaMax : 1;
+  if (activeAttackerCount >= maxActiveAttackers && hpFrac < 0.7) {
+    return "overwhelmed";
+  }
+  if (activeAttackerCount >= 2 && stamFrac < 0.12 && !hasStaminaRecovery && hpFrac < 0.55) {
+    return "exhausted";
+  }
+  return null;
 }
 
 const DIRECT_SPELL_FORM_RE = /\b(bolt|wave|streak)\b/i;
@@ -706,12 +742,60 @@ export function buildCurvedOrbitArc(
  * Cast a 3-ray lateral/backward wall feeler (`4.5m`) perpendicular to `self -> target` so
  * circle-strafing cleanly bounces off dungeon walls/pillars instead of grinding into them.
  */
+/** Optional spatial hazard inputs so circle-strafing steers away from unaggroed adds and bounds drift. */
+export interface StrafeAvoidanceContext {
+  /** Positions of nearby living hostiles that are NOT currently attacking us. */
+  unaggroedHostiles: readonly LiveApiSchemas["WorldPosition"][];
+  /** Initial fight anchor position used as a soft leash against drifting into unpulled spawns. */
+  anchorPos?: LiveApiSchemas["WorldPosition"] | null;
+}
+
+function evaluateStrafeStepSafety(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  stepPos: LiveApiSchemas["WorldPosition"],
+  avoidance?: StrafeAvoidanceContext,
+): { entersAddBubble: boolean; anchorDriftDelta: number; pastAnchorLeash: boolean } {
+  if (!avoidance) {
+    return { entersAddBubble: false, anchorDriftDelta: 0, pastAnchorLeash: false };
+  }
+  let entersAddBubble = false;
+  for (const addPos of avoidance.unaggroedHostiles) {
+    const curDist = worldDistance(selfPos, addPos);
+    const nextDist = worldDistance(stepPos, addPos);
+    if (
+      curDist !== null &&
+      nextDist !== null &&
+      nextDist < curDist - 0.1 &&
+      nextDist < UNAGGROED_ADD_BUFFER_M
+    ) {
+      entersAddBubble = true;
+      break;
+    }
+  }
+  let anchorDriftDelta = 0;
+  let pastAnchorLeash = false;
+  if (avoidance.anchorPos) {
+    const curAnchorDist = worldDistance(selfPos, avoidance.anchorPos);
+    const nextAnchorDist = worldDistance(stepPos, avoidance.anchorPos);
+    if (curAnchorDist !== null && nextAnchorDist !== null) {
+      pastAnchorLeash = curAnchorDist > KITE_ANCHOR_SOFT_LEASH_M;
+      anchorDriftDelta = nextAnchorDist - curAnchorDist;
+    }
+  }
+  return { entersAddBubble, anchorDriftDelta, pastAnchorLeash };
+}
+
+/**
+ * Probe lateral & backpedal clearance around `selfPos` via 5 horizontal raycasts, then choose
+ * a safe circle-strafe direction that avoids walls, unaggroed add bubbles, and unbounded drift.
+ */
 export async function chooseClearStrafeDirection(
   ctx: TaskContext,
   selfPos: LiveApiSchemas["WorldPosition"],
   targetPos: LiveApiSchemas["WorldPosition"],
   preferredSign: 1 | -1,
   probeDist = STRAFE_PROBE_DIST_M,
+  avoidance?: StrafeAvoidanceContext,
 ): Promise<{ lateral: "right" | "left" | null; canBackpedal: boolean; nextSign: 1 | -1 }> {
   let fx = targetPos.coords.x - selfPos.coords.x;
   let fy = targetPos.coords.y - selfPos.coords.y;
@@ -726,25 +810,24 @@ export async function chooseClearStrafeDirection(
 
   // Right-handed Z-up: right = (fy, -fx), left = (-fy, fx), back = (-fx, -fy), plus back diagonals.
   const invSqrt2 = Math.SQRT1_2;
-  const dirs = [
-    { x: fy, y: -fx },
-    { x: -fy, y: fx },
-    { x: -fx, y: -fy },
-    { x: (fy - fx) * invSqrt2, y: (-fx - fy) * invSqrt2 }, // back-right
-    { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 }, // back-left
-  ];
-  const makeProbeEnd = (dx: number, dy: number): LiveApiSchemas["WorldPosition"] =>
+  const dirRight = { x: fy, y: -fx };
+  const dirLeft = { x: -fy, y: fx };
+  const dirBack = { x: -fx, y: -fy };
+  const dirBackRight = { x: (fy - fx) * invSqrt2, y: (-fx - fy) * invSqrt2 };
+  const dirBackLeft = { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 };
+  const dirs = [dirRight, dirLeft, dirBack, dirBackRight, dirBackLeft] as const;
+  const makeStepPos = (dx: number, dy: number, zOffset: number): LiveApiSchemas["WorldPosition"] =>
     isIndoorLandblock(selfPos.landblockId)
       ? {
           landblockId: toUint32(selfPos.landblockId),
           coords: {
             x: selfPos.coords.x + dx * probeDist,
             y: selfPos.coords.y + dy * probeDist,
-            z: selfPos.coords.z + 1.2,
+            z: selfPos.coords.z + zOffset,
           },
           rotation: selfPos.rotation,
         }
-      : offsetOutdoorPosition(selfPos, dx * probeDist, dy * probeDist, selfPos.coords.z + 1.2);
+      : offsetOutdoorPosition(selfPos, dx * probeDist, dy * probeDist, selfPos.coords.z + zOffset);
 
   const rays: LiveApiSchemas["RaycastSpec"][] = dirs.map((d) => ({
     from: {
@@ -752,7 +835,7 @@ export async function chooseClearStrafeDirection(
       coords: { x: selfPos.coords.x, y: selfPos.coords.y, z: selfPos.coords.z + 1.2 },
       rotation: selfPos.rotation,
     },
-    to: makeProbeEnd(d.x, d.y),
+    to: makeStepPos(d.x, d.y, 1.2),
   }));
 
   const preview = await ctx.client
@@ -776,28 +859,77 @@ export async function chooseClearStrafeDirection(
   const backRightClear = preview.results[3] ? clearance(preview.results[3]) : backClear;
   const backLeftClear = preview.results[4] ? clearance(preview.results[4]) : backClear;
 
-  const prefClear = preferredSign === 1 ? rightClear : leftClear;
-  const altClear = preferredSign === 1 ? leftClear : rightClear;
-  if (prefClear >= MIN_STRAFE_CLEARANCE_M) {
-    const diagClear = preferredSign === 1 ? backRightClear : backLeftClear;
-    return {
-      lateral: preferredSign === 1 ? "right" : "left",
-      canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M && diagClear >= MIN_STRAFE_CLEARANCE_M,
-      nextSign: preferredSign,
-    };
+  const rightSafety = evaluateStrafeStepSafety(
+    selfPos,
+    makeStepPos(dirRight.x, dirRight.y, 0),
+    avoidance,
+  );
+  const leftSafety = evaluateStrafeStepSafety(
+    selfPos,
+    makeStepPos(dirLeft.x, dirLeft.y, 0),
+    avoidance,
+  );
+  const backSafety = evaluateStrafeStepSafety(
+    selfPos,
+    makeStepPos(dirBack.x, dirBack.y, 0),
+    avoidance,
+  );
+  const backRightSafety = evaluateStrafeStepSafety(
+    selfPos,
+    makeStepPos(dirBackRight.x, dirBackRight.y, 0),
+    avoidance,
+  );
+  const backLeftSafety = evaluateStrafeStepSafety(
+    selfPos,
+    makeStepPos(dirBackLeft.x, dirBackLeft.y, 0),
+    avoidance,
+  );
+
+  const rightOk = rightClear >= MIN_STRAFE_CLEARANCE_M && !rightSafety.entersAddBubble;
+  const leftOk = leftClear >= MIN_STRAFE_CLEARANCE_M && !leftSafety.entersAddBubble;
+  const backBaseOk =
+    backClear >= MIN_BACKPEDAL_CLEARANCE_M &&
+    !backSafety.entersAddBubble &&
+    !(backSafety.pastAnchorLeash && backSafety.anchorDriftDelta > 0.5);
+
+  const prefOk = preferredSign === 1 ? rightOk : leftOk;
+  const altOk = preferredSign === 1 ? leftOk : rightOk;
+  const prefSafety = preferredSign === 1 ? rightSafety : leftSafety;
+  const altSafety = preferredSign === 1 ? leftSafety : rightSafety;
+
+  let chosenSign: 1 | -1 | null = null;
+  if (prefOk && altOk) {
+    // Once drifted past the soft leash, bend orbit back toward cleared anchor ground.
+    if (
+      prefSafety.pastAnchorLeash &&
+      altSafety.anchorDriftDelta + 1.0 < prefSafety.anchorDriftDelta
+    ) {
+      chosenSign = preferredSign === 1 ? -1 : 1;
+    } else {
+      chosenSign = preferredSign;
+    }
+  } else if (prefOk) {
+    chosenSign = preferredSign;
+  } else if (altOk) {
+    chosenSign = preferredSign === 1 ? -1 : 1;
   }
-  if (altClear >= MIN_STRAFE_CLEARANCE_M) {
-    const flipped: 1 | -1 = preferredSign === 1 ? -1 : 1;
-    const diagClear = flipped === 1 ? backRightClear : backLeftClear;
+
+  if (chosenSign !== null) {
+    const diagClear = chosenSign === 1 ? backRightClear : backLeftClear;
+    const diagSafety = chosenSign === 1 ? backRightSafety : backLeftSafety;
     return {
-      lateral: flipped === 1 ? "right" : "left",
-      canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M && diagClear >= MIN_STRAFE_CLEARANCE_M,
-      nextSign: flipped,
+      lateral: chosenSign === 1 ? "right" : "left",
+      canBackpedal:
+        backBaseOk &&
+        diagClear >= MIN_STRAFE_CLEARANCE_M &&
+        !diagSafety.entersAddBubble &&
+        !(diagSafety.pastAnchorLeash && diagSafety.anchorDriftDelta > 0.5),
+      nextSign: chosenSign,
     };
   }
   return {
     lateral: null,
-    canBackpedal: backClear >= MIN_BACKPEDAL_CLEARANCE_M,
+    canBackpedal: backBaseOk,
     nextSign: preferredSign,
   };
 }
@@ -1214,14 +1346,28 @@ async function stepCombatMovement(
     return;
   }
 
-  if (cfg.style === "magic" && now - state.lastSteerAt >= MAGIC_STRAFE_REFRESH_MS) {
-    // Closed-loop circle-strafing: snap-facing + overlapping lateral drive-pulse traces a tight
-    // circle while keeping nose inside ACE's 5-20 deg spell release cone.
+  if (
+    (cfg.style === "magic" || cfg.style === "missile") &&
+    now - state.lastSteerAt >= RANGED_STRAFE_REFRESH_MS
+  ) {
+    // Closed-loop circle-strafing: snap-facing + overlapping lateral/backpedal drive-pulse keeps
+    // the nose pointed at the target while steering away from unaggroed adds and bounding drift.
+    const activeAttackerGuids = new Set(activeAttackers.map((a) => a.guid));
+    const unaggroedHostiles: LiveApiSchemas["WorldPosition"][] = [];
+    for (const h of aliveHostiles) {
+      if (h.guid === target.guid || activeAttackerGuids.has(h.guid) || !h.position) continue;
+      unaggroedHostiles.push(h.position);
+    }
     const strafe = await chooseClearStrafeDirection(
       ctx,
       self.position,
       target.position,
       state.orbitSign,
+      undefined,
+      {
+        unaggroedHostiles,
+        anchorPos: cfg.anchorPos,
+      },
     );
     state.orbitSign = strafe.nextSign;
     const wantBackpedal = closestThreatDist < 6.5 && strafe.canBackpedal;
@@ -1245,7 +1391,7 @@ async function stepCombatMovement(
             lateral: strafe.lateral,
             longitudinal: wantBackpedal ? "backward" : null,
             turning: null,
-            durationMs: MAGIC_STRAFE_PULSE_MS,
+            durationMs: RANGED_STRAFE_PULSE_MS,
             gait: "run",
           },
           { until: "accepted" },
@@ -1267,33 +1413,11 @@ async function stepCombatMovement(
         state.lastSteerAt = now;
       }
     } else {
-      // Narrow corridor at safe distance with no lateral clearance: stand-cast cleanly
+      // Narrow corridor at safe distance with no lateral clearance: stand-cast/shoot cleanly
       // instead of spamming no-op snap-facing / drive-pulse in place.
       state.lastSteerAt = now;
     }
     return;
-  }
-
-  if (
-    cfg.style === "missile" &&
-    (isIdleStanding || (canInterruptActiveSteer && closestThreatDist < KITE_RETREAT_TRIGGER_M))
-  ) {
-    const arc = buildCurvedOrbitArc(self.position, target.position, state.orbitSign, 14.0, 5);
-    if (arc.length > 0) {
-      await ctx.client
-        .command(
-          {
-            kind: "steer",
-            goal: makePathGoal(arc, indoor ? 1.2 : 1.8, 1.8, "run"),
-            maxDurationMs: 6_000,
-            stuckTimeoutMs: 1_800,
-          },
-          { until: "accepted" },
-          ctx.signal,
-        )
-        .catch(() => {});
-      state.lastSteerAt = now;
-    }
   }
 }
 
@@ -1620,6 +1744,9 @@ export async function engageCombat(
   };
 
   let exitReason: EngageCombatResult["reason"] = "cleared";
+  let fleeReason: EngageCombatResult["fleeReason"];
+  const fleeOnOverwhelmed = options.fleeOnOverwhelmed === true;
+  const maxActiveAttackers = options.maxActiveAttackers ?? DEFAULT_FLEE_ATTACKER_THRESHOLD;
   ctx.hud.setProgress([`${cfg.hudPrefix}Style: **${style}**`, "Scanning for hostiles..."]);
 
   while (!ctx.signal.aborted) {
@@ -1637,7 +1764,7 @@ export async function engageCombat(
         ctx.client.getEntities(
           {
             category: "monster",
-            maxDistance: cfg.maxRange,
+            maxDistance: Math.max(cfg.maxRange, ADD_AVOID_SCAN_RADIUS_M),
             limit: 100,
             includeFacts: true,
             worldOnly: true,
@@ -1677,6 +1804,7 @@ export async function engageCombat(
         break;
       }
 
+      const isNewTarget = state.currentTargetGuid !== target.guid;
       state.currentTargetGuid = target.guid;
       state.lastTargetGuid = target.guid;
       state.engagedGuids.add(target.guid);
@@ -1709,6 +1837,27 @@ export async function engageCombat(
       const activeAttackers = aliveHostiles.filter(
         (e) => e.isTargetingSelf || recentAttackers.has(e.guid),
       );
+      if (fleeOnOverwhelmed) {
+        const hasStaminaRecovery = Boolean(
+          survivalResources.revitalizeSelfSpell || survivalResources.staminaPotion,
+        );
+        const trigger = shouldFleeCombat(
+          self,
+          activeAttackers.length,
+          hasStaminaRecovery,
+          maxActiveAttackers,
+        );
+        if (trigger) {
+          fleeReason = trigger;
+          exitReason = "flee-needed";
+          ctx.beat?.(
+            "combat",
+            `Disengaging (${trigger}: ${activeAttackers.length} attackers, HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})`,
+            { trigger, attackers: activeAttackers.length },
+          );
+          break;
+        }
+      }
       const tactic = resolveCombatTactic(
         style,
         cfg.requestedTactic,
@@ -1735,6 +1884,19 @@ export async function engageCombat(
           ? `${Math.round(target.healthFraction * 100)}%`
           : "?%";
       const tacticalBadges = formatTargetTacticalBadges(style, targetIntel);
+      if (isNewTarget) {
+        ctx.beat?.(
+          "combat",
+          `Engaged ${target.name} (${style}/${tactic}, ${dist.toFixed(1)}m${tacticalBadges})`,
+          {
+            targetGuid: formatHexId(target.guid),
+            target: target.name,
+            style,
+            tactic,
+            hostileCount: aliveHostiles.length,
+          },
+        );
+      }
       ctx.hud.setProgress([
         `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
         `Target: **${target.name}** (${hpLabel}, ${dist.toFixed(1)}m)${tacticalBadges}`,
@@ -1782,8 +1944,12 @@ export async function engageCombat(
           targetIntel,
           state.loadoutSession,
           ctx.signal,
-        ).catch(() => ({ swapped: false as const }));
+        ).catch(() => ({ swapped: false as const, description: undefined }));
         if (swap.swapped) {
+          ctx.beat?.("combat", `Loadout swap: ${swap.description ?? "adjusted gear"}`, {
+            target: target.name,
+            style,
+          });
           await ctx.sleep(COMBAT_TICK_MS);
           continue;
         }
@@ -1803,6 +1969,11 @@ export async function engageCombat(
           cfg.skillLevels?.get("summoning"),
         ).catch(() => ({ summoned: false as const }));
         if (summonRes.summoned) {
+          ctx.beat?.(
+            "combat",
+            `Summoned ${summonRes.name ?? "pet"}${summonRes.recharged ? " (recharged)" : ""}`,
+            { name: summonRes.name ?? null, recharged: Boolean(summonRes.recharged) },
+          );
           ctx.hud.setProgress([
             `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
             `Summoned: **${summonRes.name ?? "pet"}**${summonRes.recharged ? " (recharged)" : ""}`,
@@ -1842,5 +2013,11 @@ export async function engageCombat(
     exitReason = "aborted";
   }
 
-  return { kills: state.kills, style, reason: exitReason, lastTargetGuid: state.lastTargetGuid };
+  return {
+    kills: state.kills,
+    style,
+    reason: exitReason,
+    lastTargetGuid: state.lastTargetGuid,
+    ...(fleeReason ? { fleeReason } : {}),
+  };
 }

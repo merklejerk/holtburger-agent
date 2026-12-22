@@ -168,6 +168,7 @@ export default defineTask({
           return true;
         });
 
+        const pickedNames: string[] = [];
         for (const item of toLoot) {
           await ctx.checkpoint();
           await healAndReopenCorpseIfNeeded(ctx, survivalResources, corpse.guid);
@@ -178,11 +179,25 @@ export default defineTask({
           );
           if (pickRes.accepted) {
             itemsLooted++;
+            pickedNames.push(item.name);
             if (item.isRare) {
               raresLooted.push(item.name);
               await ctx.hud.toast(`Looted RARE: ${item.name}!`, "success", "alert");
             }
           }
+        }
+        if (pickedNames.length > 0) {
+          const preview = pickedNames.slice(0, 4).join(", ");
+          const extra = pickedNames.length > 4 ? ` +${pickedNames.length - 4} more` : "";
+          ctx.beat?.(
+            "loot",
+            `Looted ${pickedNames.length} item(s) from ${corpse.name}: ${preview}${extra}`,
+            {
+              corpse: corpse.name,
+              count: pickedNames.length,
+              items: pickedNames.slice(0, 8),
+            },
+          );
         }
 
         const remainingVisibleMs = MIN_LOOT_WINDOW_VISIBLE_MS - (Date.now() - openedAt);

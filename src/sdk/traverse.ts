@@ -13,6 +13,7 @@ import {
   navigateToEntity,
   navigateToPosition,
 } from "./nav.js";
+import { offsetOutdoorPosition, resolveCellFloorPosition } from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
   loadSurvivalResources,
@@ -20,11 +21,18 @@ import {
   SPRINT_SURVIVAL_CONFIG,
   type SurvivalConfig,
 } from "./reflex.js";
-import { formatHexId, formatOutdoorCoords, isIndoorLandblock, toUint32 } from "./spatial.js";
+import {
+  distance3d,
+  formatHexId,
+  formatOutdoorCoords,
+  isIndoorLandblock,
+  toUint32,
+  worldDistance,
+} from "./spatial.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 
-/** Combat avoidance vs. engagement posture during traversal. */
-export type CombatPosture = "rush" | "defensive" | "clear";
+/** Combat avoidance vs. engagement posture during traversal (`flee` never stops to fight). */
+export type CombatPosture = "flee" | "rush" | "defensive" | "clear";
 
 /** Survival reflex aggressiveness during traversal. */
 export type SurvivalPosture = "sprint" | "balanced" | "safe";
@@ -496,7 +504,8 @@ export async function traverse(
     ...options.policy,
   };
   const survivalConfig = survivalConfigForPosture(policy.survival);
-  const maxCombatInterrupts = policy.maxCombatInterrupts ?? (policy.combat === "rush" ? 2 : 6);
+  const maxCombatInterrupts =
+    policy.maxCombatInterrupts ?? (policy.combat === "flee" ? 0 : policy.combat === "rush" ? 2 : 6);
   const navWatch = toNavWatch(policy.watch);
 
   const startedAt = Date.now();
@@ -535,6 +544,7 @@ export async function traverse(
     ...(options.excludePortalGuid !== undefined
       ? { excludePortalGuid: options.excludePortalGuid }
       : {}),
+    ...(policy.combat === "flee" ? { ignoreHostileBlockers: true } : {}),
   };
 
   while (!ctx.signal.aborted && remainingDests.length > 0) {
@@ -655,8 +665,12 @@ export async function traverse(
       };
     }
 
-    // Inline autonomous resolution of `blocked-by-hostiles` under policy budget.
-    if (nav.reason === "blocked-by-hostiles" && combatInterrupts < maxCombatInterrupts) {
+    // Inline autonomous resolution of `blocked-by-hostiles` under policy budget (`flee` never stops to fight).
+    if (
+      policy.combat !== "flee" &&
+      nav.reason === "blocked-by-hostiles" &&
+      combatInterrupts < maxCombatInterrupts
+    ) {
       combatInterrupts++;
       const blockerGuid = nav.blockingGuids?.[0] ?? null;
       const combatStart = Date.now();
@@ -766,5 +780,211 @@ export async function traverse(
     finalDistance: null,
     ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
     timing: snapshotTiming(),
+  };
+}
+
+/** Options for `fleeToSafety`. */
+export interface FleeOptions {
+  /** Maximum escape sprint hops before reporting status (default `3`). */
+  maxHops?: number;
+  /** Outdoor hop distance in meters per escape leg (default `85`). */
+  hopDistanceM?: number;
+  /** Radius in meters that must be clear of living same-floor hostiles to count as safe (default `30`). */
+  safeRadiusM?: number;
+  /** Rest briefly in safety until HP >= 80% and Stamina >= 50% (default `true`). */
+  recoverVitals?: boolean;
+  /** Survival reflex config used while fleeing (defaults to `SPRINT_SURVIVAL_CONFIG`). */
+  survivalConfig?: SurvivalConfig;
+}
+
+/** Result returned by `fleeToSafety`. */
+export interface FleeResult {
+  escaped: boolean;
+  hops: number;
+  distanceMoved: number;
+  remainingHostiles: number;
+}
+
+/**
+ * Compute an outdoor flee target `hopDistanceM` meters away from the distance-weighted centroid
+ * of nearby hostiles (closer threats repel more strongly).
+ */
+export function chooseFleeDestination(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  hostiles: readonly LiveApiSchemas["EntitySummary"][],
+  hopDistanceM = 85,
+): LiveApiSchemas["WorldPosition"] {
+  let rx = 0;
+  let ry = 0;
+  for (const h of hostiles) {
+    if (!h.position) continue;
+    const dist = worldDistance(selfPos, h.position);
+    if (dist === null) continue;
+    const dx = selfPos.coords.x - h.position.coords.x;
+    const dy = selfPos.coords.y - h.position.coords.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.05) continue;
+    const weight = 1 / Math.max(dist, 2.0);
+    rx += (dx / len) * weight;
+    ry += (dy / len) * weight;
+  }
+  const rLen = Math.hypot(rx, ry);
+  const ux = rLen > 0.05 ? rx / rLen : 0;
+  const uy = rLen > 0.05 ? ry / rLen : -1;
+  return offsetOutdoorPosition(selfPos, ux * hopDistanceM, uy * hopDistanceM, selfPos.coords.z);
+}
+
+/**
+ * Disengage from combat and sprint clear of aggro in peace mode without stopping to fight,
+ * repeating hops until attackers drop leash and no same-floor hostiles remain within `safeRadiusM`.
+ */
+export async function fleeToSafety(
+  ctx: TaskContext,
+  options: FleeOptions = {},
+): Promise<FleeResult> {
+  const maxHops = Math.max(1, options.maxHops ?? 3);
+  const hopDistanceM = Math.max(25, options.hopDistanceM ?? 85);
+  const safeRadiusM = Math.max(15, options.safeRadiusM ?? 30);
+  const recoverVitals = options.recoverVitals !== false;
+  const survivalConfig = options.survivalConfig ?? SPRINT_SURVIVAL_CONFIG;
+  const survivalResources = await loadSurvivalResources(ctx);
+
+  const initialSelf = await ctx.client.getSelf(ctx.signal);
+  const startPos = initialSelf.position ?? null;
+  await ctx.client
+    .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
+    .catch(() => {});
+  await ensureCombatMode(ctx, initialSelf.combatMode, "peace", 2_000).catch(() => {});
+  ctx.beat?.("nav", "Disengaging and fleeing to break aggro leash", {
+    maxHops,
+    hopDistanceM,
+    safeRadiusM,
+  });
+
+  let hops = 0;
+  let escaped = false;
+  let remainingHostiles = 0;
+
+  for (let hop = 0; hop <= maxHops && !ctx.signal.aborted; hop++) {
+    await ctx.checkpoint();
+    const [self, combat, monsters] = await Promise.all([
+      ctx.client.getSelf(ctx.signal),
+      ctx.client.getCombat(ctx.signal).catch(() => null),
+      ctx.client
+        .getEntities(
+          {
+            category: "monster",
+            maxDistance: Math.max(safeRadiusM, 45),
+            limit: 40,
+            worldOnly: true,
+          },
+          ctx.signal,
+        )
+        .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+    ]);
+    if (!self.position) break;
+    await runSurvivalReflex(ctx, self, survivalResources, survivalConfig);
+
+    const selfZ = self.position.coords.z;
+    const nearbyThreats = monsters.filter(
+      (m) =>
+        m.isHostile &&
+        !m.isDead &&
+        m.position != null &&
+        (m.distanceToSelf ?? 999) <= safeRadiusM &&
+        Math.abs(m.position.coords.z - selfZ) <= 3.5,
+    );
+    remainingHostiles = nearbyThreats.length;
+    const attackers = combat?.recentAttackers?.length ?? 0;
+
+    if (remainingHostiles === 0 && attackers === 0) {
+      escaped = true;
+      break;
+    }
+    if (hop >= maxHops) break;
+
+    hops++;
+    let escapeDest: LiveApiSchemas["WorldPosition"] | null = null;
+    if (isIndoorLandblock(self.position.landblockId)) {
+      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+      if (topology) {
+        let bestScore = Number.NEGATIVE_INFINITY;
+        for (const cell of topology.cells) {
+          if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > 3.5) continue;
+          const pos = resolveCellFloorPosition(cell);
+          const minThreat = nearbyThreats.reduce(
+            (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
+            99,
+          );
+          if (minThreat > bestScore) {
+            bestScore = minThreat;
+            escapeDest = pos;
+          }
+        }
+      }
+    } else {
+      const repellers = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
+      escapeDest = chooseFleeDestination(self.position, repellers, hopDistanceM);
+    }
+
+    if (!escapeDest) break;
+    ctx.hud.setProgress([
+      `- [ ] Fleeing aggro (hop **${hops}/${maxHops}**, ${remainingHostiles} nearby hostiles)...`,
+    ]);
+    await navigateToPosition(ctx, escapeDest, {
+      arrivalDistance: isIndoorLandblock(escapeDest.landblockId) ? 2.0 : 12.0,
+      ignoreHostileBlockers: true,
+      survivalConfig,
+      maxSteps: 12,
+      doorPolicy: "open-only",
+    }).catch(() => {});
+  }
+
+  // Brief recovery pause once safe so standby-defense or follow-up fights don't catch us limping.
+  if (escaped && recoverVitals) {
+    const restDeadline = Date.now() + 12_000;
+    while (Date.now() < restDeadline && !ctx.signal.aborted) {
+      await ctx.checkpoint();
+      const [self, monsters] = await Promise.all([
+        ctx.client.getSelf(ctx.signal),
+        ctx.client
+          .getEntities(
+            { category: "monster", maxDistance: safeRadiusM, limit: 16, worldOnly: true },
+            ctx.signal,
+          )
+          .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+      ]);
+      const selfZ = self.position?.coords.z ?? 0;
+      if (hasSameFloorHostile(monsters, selfZ)) {
+        escaped = false;
+        remainingHostiles = monsters.filter((m) => m.isHostile && !m.isDead).length;
+        break;
+      }
+      await runSurvivalReflex(ctx, self, survivalResources, DEFAULT_SURVIVAL_CONFIG);
+      const hpOk = self.healthMax <= 0 || self.health / self.healthMax >= 0.8;
+      const stamOk = self.staminaMax <= 0 || self.stamina / self.staminaMax >= 0.5;
+      if (hpOk && stamOk) break;
+      ctx.hud.setProgress([
+        `- [x] Escaped aggro — recovering vitals (HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})...`,
+      ]);
+      await ctx.sleep(1_500);
+    }
+  }
+
+  const endSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+  const distanceMoved =
+    startPos && endSelf?.position ? (worldDistance(startPos, endSelf.position) ?? 0) : 0;
+  ctx.beat?.(
+    "nav",
+    escaped
+      ? `Fled to safety in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
+      : `Flee incomplete after ${hops} hop(s) (${remainingHostiles} hostiles still nearby)`,
+    { escaped, hops, distanceMoved: Math.round(distanceMoved), remainingHostiles },
+  );
+  return {
+    escaped,
+    hops,
+    distanceMoved: Math.round(distanceMoved),
+    remainingHostiles,
   };
 }

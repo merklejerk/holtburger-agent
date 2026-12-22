@@ -1,4 +1,9 @@
-import type { LiveApiSchemas, PauseReason, WorkerToSupervisorMsg } from "../protocol/types.js";
+import type {
+  LiveApiSchemas,
+  PauseReason,
+  TaskBeatCategory,
+  WorkerToSupervisorMsg,
+} from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
 import type { StateStore } from "./state.js";
 
@@ -93,6 +98,8 @@ export interface TaskContext {
   sleep(ms: number): Promise<void>;
   /** Escalate an unexpected condition back to the coding agent inbox (`task-escalated`). */
   escalate(reason: string, details?: Record<string, unknown>): void;
+  /** Emit a high-signal tactical milestone/decision beat to the session timeline (transition-only, never per-tick). */
+  beat?(category: TaskBeatCategory, summary: string, data?: Record<string, unknown>): void;
   /** Append a lightweight timestamped diagnostic record to `.bot/trace.jsonl` for bottleneck analysis. */
   trace?(phase: string, data?: Record<string, unknown>): void;
   /** Print a local-only chat message to the player (`ui-print`). */

@@ -299,11 +299,15 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           sendJson(res, 400, { error: "Missing required 'task' field" });
           return;
         }
+        if (typeof body.why === "string" && body.why.trim().length > 0) {
+          deps.sessionLog?.recordNote("commentary", body.why.trim());
+        }
         try {
           const activeTask = await deps.supervisor.runTask(body.task, body.args ?? {});
           sendJson(res, 200, { ok: true, mode: deps.supervisor.mode, activeTask });
         } catch (err) {
           if (err instanceof TaskTypecheckError) {
+            deps.sessionLog?.recordTaskFail(body.task, err.message, "typecheck");
             sendJson(res, 400, { error: err.message, diagnostics: err.diagnostics });
             return;
           }
@@ -372,7 +376,15 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           ...(label ? { label } : {}),
           keyframes,
         });
-        await deps.hud?.toast(`REC ● ${status.label}`, "info", "info");
+        await deps.hud?.toast(
+          `REC SLATE [${status.slateId}] ${status.label} | 00:00.000`,
+          "info",
+          "info",
+        );
+        await deps.hud?.printLocal(
+          `[REC SLATE ${status.slateId}] ${status.label} — t=00:00.000`,
+          "info",
+        );
         sendJson(res, 200, { ok: true, ...status });
         return;
       }
@@ -384,7 +396,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         }
         const ended = deps.sessionLog.stopRecording();
         await deps.hud?.toast(
-          `REC stopped (${ended.eventCount} events, ${ended.struggleCount} struggles)`,
+          `REC stopped [${ended.slateId}] (${ended.eventCount} events, ${ended.struggleCount} struggles)`,
           "success",
         );
         sendJson(res, 200, { ok: true, ended });
@@ -557,6 +569,68 @@ export function createDaemonServer(deps: DaemonServerDeps): {
   };
 }
 
+/** Summarize a direct CLI `/v1/command` invocation for the session timeline. */
+function summarizeCliCommand(
+  commandKind: string,
+  cmd: Record<string, unknown>,
+): { summary: string; details?: Record<string, unknown> } {
+  const guid = typeof cmd.guid === "number" ? formatHexId(cmd.guid) : undefined;
+  switch (commandKind) {
+    case "use-entity":
+      return {
+        summary: guid ? `Used entity ${guid}` : "Used entity",
+        ...(guid ? { details: { guid } } : {}),
+      };
+    case "use-item": {
+      const source = typeof cmd.source === "number" ? formatHexId(cmd.source) : undefined;
+      const target = typeof cmd.target === "number" ? formatHexId(cmd.target) : undefined;
+      return {
+        summary: target ? `Used item ${source ?? "?"} on ${target}` : `Used item ${source ?? "?"}`,
+        details: { ...(source ? { source } : {}), ...(target ? { target } : {}) },
+      };
+    }
+    case "cast-spell": {
+      const spellId = typeof cmd.spellId === "number" ? cmd.spellId : undefined;
+      const target = typeof cmd.target === "number" ? formatHexId(cmd.target) : undefined;
+      return {
+        summary: target
+          ? `Cast spell #${spellId ?? "?"} on ${target}`
+          : `Cast spell #${spellId ?? "?"}`,
+        details: { ...(spellId !== undefined ? { spellId } : {}), ...(target ? { target } : {}) },
+      };
+    }
+    case "set-combat-mode": {
+      const mode = typeof cmd.mode === "string" ? cmd.mode : "?";
+      return { summary: `Switched combat mode to ${mode}`, details: { mode } };
+    }
+    case "inventory": {
+      const target =
+        cmd.target && typeof cmd.target === "object"
+          ? (cmd.target as Record<string, unknown>)
+          : null;
+      const targetKind = typeof target?.kind === "string" ? target.kind : "action";
+      const item = typeof cmd.item === "number" ? formatHexId(cmd.item) : undefined;
+      return {
+        summary: `Inventory ${targetKind}${item ? ` (${item})` : ""}`,
+        details: { targetKind, ...(item ? { item } : {}) },
+      };
+    }
+    case "vendor": {
+      const action =
+        cmd.action && typeof cmd.action === "object"
+          ? (cmd.action as Record<string, unknown>)
+          : null;
+      const actionKind = typeof action?.kind === "string" ? action.kind : "transaction";
+      return { summary: `Vendor ${actionKind}`, details: { actionKind } };
+    }
+    default:
+      return {
+        summary: guid ? `${commandKind} (${guid})` : commandKind,
+        ...(guid ? { details: { guid } } : {}),
+      };
+  }
+}
+
 async function proxyToLiveApi(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -566,6 +640,10 @@ async function proxyToLiveApi(
   const method = req.method ?? "GET";
   const caller = req.headers["x-holtburger-agent-caller"];
   const rawBody = method === "GET" || method === "HEAD" ? undefined : await readBody(req);
+
+  if (method === "GET" && parsedUrl.pathname === "/v1/screenshot" && caller === "cli") {
+    deps.sessionLog?.recordCliAction("screenshot", "Captured viewport screenshot");
+  }
 
   if (method === "POST" && parsedUrl.pathname === "/v1/command" && rawBody !== undefined) {
     let commandKind: string | null = null;
@@ -651,6 +729,9 @@ async function proxyToLiveApi(
 
       if (commandKind !== null && caller === "worker") {
         deps.supervisor.recordLastCommand(commandKind);
+      } else if (commandKind !== null && caller === "cli" && parsedCmd) {
+        const { summary, details } = summarizeCliCommand(commandKind, parsedCmd);
+        deps.sessionLog?.recordCliAction(commandKind, summary, details);
       }
     }
   }

@@ -258,6 +258,15 @@ export async function runSurvivalReflex(
     return { acted: false };
   }
   const nonBlocking = options?.nonBlocking === true;
+  const emitReflexBeat = (action: string): void => {
+    ctx.beat?.("reflex", `Survival reflex (${decision.reason}): ${action}`, {
+      reason: decision.reason,
+      action,
+      hpPct: self.healthMax > 0 ? Math.round((self.health / self.healthMax) * 100) : null,
+      manaPct: self.manaMax > 0 ? Math.round((self.mana / self.manaMax) * 100) : null,
+      stamPct: self.staminaMax > 0 ? Math.round((self.stamina / self.staminaMax) * 100) : null,
+    });
+  };
 
   switch (decision.kind) {
     case "cast-self-spell": {
@@ -296,9 +305,10 @@ export async function runSurvivalReflex(
         ctx.signal,
       );
       if (nonBlocking) {
-        return res.accepted
-          ? { acted: true, action: `cast ${decision.spell.name}` }
-          : { acted: false };
+        if (!res.accepted) return { acted: false };
+        const action = `cast ${decision.spell.name}`;
+        emitReflexBeat(action);
+        return { acted: true, action };
       }
       if (res.outcome?.kind === "busy" && !res.outcome.succeeded) {
         // Step down to the next lower-tier fallback spell (e.g., if higher-tier components are missing)
@@ -307,7 +317,9 @@ export async function runSurvivalReflex(
         delete tracker[decision.reason];
         return { acted: false };
       }
-      return { acted: true, action: `cast ${decision.spell.name}` };
+      const action = `cast ${decision.spell.name}`;
+      emitReflexBeat(action);
+      return { acted: true, action };
     }
 
     case "use-item-on-self": {
@@ -316,9 +328,10 @@ export async function runSurvivalReflex(
         nonBlocking ? { until: "accepted" } : { until: "settled", timeoutMs: 5_000 },
         ctx.signal,
       );
-      return res.accepted
-        ? { acted: true, action: `used ${decision.item.name}` }
-        : { acted: false };
+      if (!res.accepted) return { acted: false };
+      const action = `used ${decision.item.name}`;
+      emitReflexBeat(action);
+      return { acted: true, action };
     }
 
     case "use-consumable": {
@@ -328,9 +341,10 @@ export async function runSurvivalReflex(
           nonBlocking ? { until: "accepted" } : { until: "settled", timeoutMs: 4_000 },
           ctx.signal,
         );
-        return res.accepted
-          ? { acted: true, action: `consumed ${decision.item.name}` }
-          : { acted: false };
+        if (!res.accepted) return { acted: false };
+        const action = `consumed ${decision.item.name}`;
+        emitReflexBeat(action);
+        return { acted: true, action };
       } catch {
         // Clear unusable consumables (e.g. depleted or misclassified items) instead of crashing the task.
         if (decision.reason === "heal") resources.healthPotion = null;

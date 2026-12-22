@@ -40,6 +40,8 @@ interface SupervisorDeps {
   /** Optional pre-launch validator (defaults to cached TypeScript check against `tsconfig.json`). */
   validateTaskFile?: TaskValidator;
   onTaskCompleted?: (taskName: string, data?: Record<string, unknown>) => Promise<void>;
+  /** Fired when a task escalates (non-holding) or fails unexpectedly so stream mode can react safely. */
+  onTaskStruggle?: (taskName: string, kind: "escalated" | "failed") => Promise<void>;
   /** Fired once per thinking stretch when the Brain stays awake without launching a task for >= 10s. */
   onLongThinking?: () => Promise<void>;
   /** Optional append-only narrative & struggle session recorder. */
@@ -142,6 +144,10 @@ export class TaskSupervisor {
     taskName: string,
     data?: Record<string, unknown>,
   ) => Promise<void>;
+  private readonly onTaskStruggle?: (
+    taskName: string,
+    kind: "escalated" | "failed",
+  ) => Promise<void>;
   private readonly onLongThinking?: () => Promise<void>;
   private readonly sessionLog?: SessionRecorder;
 
@@ -169,6 +175,9 @@ export class TaskSupervisor {
     this.validateTaskFile = deps.validateTaskFile ?? createTaskTypechecker(deps.rootDir);
     if (deps.onTaskCompleted) {
       this.onTaskCompleted = deps.onTaskCompleted;
+    }
+    if (deps.onTaskStruggle) {
+      this.onTaskStruggle = deps.onTaskStruggle;
     }
     if (deps.onLongThinking) {
       this.onLongThinking = deps.onLongThinking;
@@ -538,6 +547,9 @@ export class TaskSupervisor {
         state.summary.progressLines = msg.lines.slice(0, 8);
         await this.syncHud();
         break;
+      case "beat":
+        this.sessionLog?.recordTaskBeat(state.summary.name, msg.category, msg.summary, msg.data);
+        break;
       case "escalate":
         this.sessionLog?.recordTaskEscalate(state.summary.name, msg.reason, msg.details);
         this.sessionLog?.recordBrainWake("task-escalated", `${state.summary.name}: ${msg.reason}`);
@@ -558,6 +570,9 @@ export class TaskSupervisor {
           "warn",
         );
         await this.setThinking(`Solving ${state.summary.name}: ${msg.reason}`);
+        if (msg.details?.state !== "holding") {
+          await this.onTaskStruggle?.(state.summary.name, "escalated").catch(() => {});
+        }
         break;
       case "complete":
         state.completedGracefully = true;
@@ -627,5 +642,6 @@ export class TaskSupervisor {
       "error",
     );
     await this.setThinking(`Diagnosing ${state.summary.name} error...`);
+    await this.onTaskStruggle?.(state.summary.name, "failed").catch(() => {});
   }
 }

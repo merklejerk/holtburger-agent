@@ -173,8 +173,12 @@ export {
 } from "./task-runtime.js";
 export {
   type CombatPosture,
+  chooseFleeDestination,
   type EscalationCode,
   type EscalationPayload,
+  type FleeOptions,
+  type FleeResult,
+  fleeToSafety,
   type SurvivalPosture,
   type TraversalPolicy,
   type TraverseOptions,

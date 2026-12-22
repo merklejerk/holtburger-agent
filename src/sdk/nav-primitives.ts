@@ -1,6 +1,7 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
 import {
+  formatHexId,
   isIndoorLandblock,
   landblockBlock,
   outdoorGlobalXY,
@@ -608,12 +609,19 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
       : null;
   const successPercent = details?.lockpicking?.successPercent;
   if (typeof successPercent === "number" && successPercent < MIN_LOCKPICK_SUCCESS_PERCENT) {
+    ctx.beat?.(
+      "door",
+      `Skipped lockpicking door ${formatHexId(doorGuid)} (only ${Math.round(successPercent)}% chance)`,
+      { doorGuid: formatHexId(doorGuid), successPercent: Math.round(successPercent) },
+    );
     return false;
   }
 
   const deadline = Date.now() + 20_000;
   let picked = false;
+  let attempts = 0;
   for (let attempt = 0; attempt < 12 && Date.now() < deadline; attempt++) {
+    attempts = attempt + 1;
     await ctx.checkpoint();
     const pickRes = await ctx.client
       .command(
@@ -638,6 +646,18 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
     const chanceMatch = msgs.join(" ").match(/(\d+)\s*%/);
     if (chanceMatch && Number(chanceMatch[1]) < MIN_LOCKPICK_SUCCESS_PERCENT) break;
   }
+  ctx.beat?.(
+    "door",
+    picked
+      ? `Picked locked door ${formatHexId(doorGuid)} in ${attempts} attempt(s)`
+      : `Failed to pick locked door ${formatHexId(doorGuid)} after ${attempts} attempt(s)`,
+    {
+      doorGuid: formatHexId(doorGuid),
+      picked,
+      attempts,
+      ...(typeof successPercent === "number" ? { successPercent: Math.round(successPercent) } : {}),
+    },
+  );
   if (!picked) return false;
 
   const openRes = await ctx.client

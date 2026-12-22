@@ -1,6 +1,12 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { CompactSelfSummary, LiveApiSchemas, PauseReason } from "../protocol/types.js";
+import type {
+  CompactSelfSummary,
+  LiveApiSchemas,
+  PauseReason,
+  TaskBeatCategory,
+} from "../protocol/types.js";
 import { formatHexId, landblockBlock } from "../sdk/spatial.js";
 
 /** Allowed categories for behind-the-scenes Brain notes logged to the session timeline. */
@@ -45,6 +51,7 @@ interface SessionEventBase {
 export type SessionEvent =
   | (SessionEventBase & {
       kind: "session-start";
+      slateId: string;
       label: string;
       explicit: boolean;
       characterName: string | null;
@@ -52,6 +59,7 @@ export type SessionEvent =
     })
   | (SessionEventBase & {
       kind: "session-end";
+      slateId: string;
       label: string;
       eventCount: number;
       struggleCount: number;
@@ -79,6 +87,13 @@ export type SessionEvent =
       speaker?: string | null;
       message: string;
       isRareDrop?: boolean;
+      /** True for routine equipment-mana or buff-refresh chatter so compilers can separate it from NPC/quest dialog. */
+      ambient?: boolean;
+    })
+  | (SessionEventBase & {
+      kind: "progression";
+      category: "xp" | "level-up" | "luminance" | "skill";
+      message: string;
     })
   | (SessionEventBase & {
       kind: "location";
@@ -92,6 +107,19 @@ export type SessionEvent =
       kind: "combat-beat";
       beat: "kill" | "crit" | "heavy-hit";
       message: string;
+    })
+  | (SessionEventBase & {
+      kind: "task-beat";
+      task: string;
+      category: TaskBeatCategory;
+      summary: string;
+      data?: Record<string, unknown>;
+    })
+  | (SessionEventBase & {
+      kind: "cli-action";
+      action: string;
+      summary: string;
+      details?: Record<string, unknown>;
     })
   | (SessionEventBase & {
       kind: "struggle";
@@ -141,6 +169,8 @@ export type SessionEvent =
 export interface SessionRecordStatus {
   /** `true` when explicitly started via `./bot record start`; `false` for default auto logging. */
   explicit: boolean;
+  /** Short frame-sync identifier flashed in the visual recording slate (`REC-XXXX` or `AUTO-XXXX`). */
+  slateId: string;
   label: string;
   filePath: string;
   startedAt: number;
@@ -171,7 +201,8 @@ export function slugifyLabel(label: string): string {
 }
 
 /**
- * Compute a compact line-level diff excerpt between two versions of a task file.
+ * Compute a compact multi-hunk line diff between two versions of a file using unique-line
+ * anchors so editing two distant regions of a large file reports only the changed hunks.
  * Returns `null` when the contents are identical.
  */
 export function computeCompactFileDiff(
@@ -199,29 +230,100 @@ export function computeCompactFileDiff(
     newEnd--;
   }
 
-  const removedLines = oldLines.slice(prefix, oldEnd + 1);
-  const addedLines = newLines.slice(prefix, newEnd + 1);
-  const excerptLines: string[] = [
-    `@@ -${prefix + 1},${removedLines.length} +${prefix + 1},${addedLines.length} @@`,
-  ];
+  // Split large multi-region edits along unique identical anchor lines inside the changed span.
+  const oldCount = new Map<string, number>();
+  const newCount = new Map<string, number>();
+  const newIndex = new Map<string, number>();
+  for (let i = prefix; i <= oldEnd; i++) {
+    const line = oldLines[i] ?? "";
+    oldCount.set(line, (oldCount.get(line) ?? 0) + 1);
+  }
+  for (let j = prefix; j <= newEnd; j++) {
+    const line = newLines[j] ?? "";
+    newCount.set(line, (newCount.get(line) ?? 0) + 1);
+    newIndex.set(line, j);
+  }
 
-  const halfBudget = Math.max(4, Math.floor((maxExcerptLines - 2) / 2));
-  for (const line of removedLines.slice(0, halfBudget)) {
-    excerptLines.push(`-${line}`);
+  const anchors: Array<{ oi: number; nj: number }> = [];
+  let lastNj = prefix - 1;
+  for (let oi = prefix; oi <= oldEnd; oi++) {
+    const line = oldLines[oi] ?? "";
+    if (oldCount.get(line) === 1 && newCount.get(line) === 1) {
+      const nj = newIndex.get(line);
+      if (nj !== undefined && nj > lastNj) {
+        anchors.push({ oi, nj });
+        lastNj = nj;
+      }
+    }
   }
-  if (removedLines.length > halfBudget) {
-    excerptLines.push(`... (${removedLines.length - halfBudget} more removed lines)`);
+  anchors.push({ oi: oldEnd + 1, nj: newEnd + 1 });
+
+  interface DiffHunk {
+    oldStart: number;
+    removed: string[];
+    newStart: number;
+    added: string[];
   }
-  for (const line of addedLines.slice(0, halfBudget)) {
-    excerptLines.push(`+${line}`);
+  const hunks: DiffHunk[] = [];
+  let curO = prefix;
+  let curN = prefix;
+  for (const anchor of anchors) {
+    let oStart = curO;
+    let nStart = curN;
+    let oStop = anchor.oi - 1;
+    let nStop = anchor.nj - 1;
+    while (oStart <= oStop && nStart <= nStop && oldLines[oStart] === newLines[nStart]) {
+      oStart++;
+      nStart++;
+    }
+    while (oStop >= oStart && nStop >= nStart && oldLines[oStop] === newLines[nStop]) {
+      oStop--;
+      nStop--;
+    }
+    const removed = oStop >= oStart ? oldLines.slice(oStart, oStop + 1) : [];
+    const added = nStop >= nStart ? newLines.slice(nStart, nStop + 1) : [];
+    if (removed.length > 0 || added.length > 0) {
+      hunks.push({ oldStart: oStart, removed, newStart: nStart, added });
+    }
+    curO = anchor.oi + 1;
+    curN = anchor.nj + 1;
   }
-  if (addedLines.length > halfBudget) {
-    excerptLines.push(`... (${addedLines.length - halfBudget} more added lines)`);
+
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  for (const h of hunks) {
+    totalAdded += h.added.length;
+    totalRemoved += h.removed.length;
+  }
+
+  const excerptLines: string[] = [];
+  const perHunkBudget = Math.max(6, Math.floor(maxExcerptLines / Math.max(1, hunks.length)));
+  const halfBudget = Math.max(2, Math.floor((perHunkBudget - 1) / 2));
+  for (const h of hunks) {
+    if (excerptLines.length >= maxExcerptLines) {
+      excerptLines.push(`... (${hunks.length} total hunks)`);
+      break;
+    }
+    excerptLines.push(
+      `@@ -${h.oldStart + 1},${h.removed.length} +${h.newStart + 1},${h.added.length} @@`,
+    );
+    for (const line of h.removed.slice(0, halfBudget)) {
+      excerptLines.push(`-${line}`);
+    }
+    if (h.removed.length > halfBudget) {
+      excerptLines.push(`... (${h.removed.length - halfBudget} more removed lines)`);
+    }
+    for (const line of h.added.slice(0, halfBudget)) {
+      excerptLines.push(`+${line}`);
+    }
+    if (h.added.length > halfBudget) {
+      excerptLines.push(`... (${h.added.length - halfBudget} more added lines)`);
+    }
   }
 
   return {
-    added: addedLines.length,
-    removed: removedLines.length,
+    added: totalAdded,
+    removed: totalRemoved,
     excerpt: excerptLines.join("\n"),
   };
 }
@@ -229,12 +331,38 @@ export function computeCompactFileDiff(
 /** Window after a kill during which AC's queued-swing `ActionCancelled` notice is suppressed as benign. */
 export const POST_KILL_CANCEL_SUPPRESS_MS = 1_500;
 
+/** Classify a server chat line as a progression milestone, or `null` if regular dialog. */
+function classifyProgressionMessage(
+  text: string,
+): "xp" | "level-up" | "luminance" | "skill" | null {
+  if (/^You have reached level \d+/i.test(text)) return "level-up";
+  if (/^You have earned .+ Luminance/i.test(text)) return "luminance";
+  if (/^Your base .+ is now \d+/i.test(text)) return "skill";
+  if (/^You have gained .+ experience/i.test(text) || /^You receive .+ experience/i.test(text)) {
+    return "xp";
+  }
+  return null;
+}
+
+/** True for routine equipment-mana, spell-resist, or item-cantrip/buff-refresh chatter (never enemy debuffs/hits). */
+function isAmbientChatterMessage(channel: string, text: string): boolean {
+  if (channel !== "magic" && channel !== "system") return false;
+  return (
+    /^Your .+ is (low on|out of) Mana\.$/i.test(text) ||
+    /^The spell .+ on .+ has expired\.$/i.test(text) ||
+    /^You resist the spell cast by /i.test(text) ||
+    / cast (?:Minor|Major|Epic|Legendary|Cantrip|.+ Self) .+ on you/i.test(text) ||
+    / cast .+ on you, but it is surpassed/i.test(text)
+  );
+}
+
 /**
  * Append-only narrative & struggle recorder owned by the bridge daemon.
  * Captures timecoded story beats, combat/nav/jump friction, Brain wakeups, and automatic
  * task-file diffs between retries into `.bot/sessions/<timestamp>-<label>.jsonl`.
  */
 export class SessionRecorder {
+  private readonly rootDir: string;
   private readonly sessionsDir: string;
   private readonly apiUrl: string | undefined;
   private readonly getCharacterName: () => string | null;
@@ -242,6 +370,7 @@ export class SessionRecorder {
   private readonly keyframeCooldownMs: number;
 
   private explicit = false;
+  private slateId = "";
   private label = "auto";
   private filePath = "";
   private framesDir = "";
@@ -260,6 +389,7 @@ export class SessionRecorder {
   private lastKillAt = 0;
 
   constructor(options: SessionRecorderOptions) {
+    this.rootDir = options.rootDir;
     this.sessionsDir = path.join(options.rootDir, ".bot", "sessions");
     this.apiUrl = options.apiUrl;
     this.getCharacterName = options.characterName ?? (() => null);
@@ -278,6 +408,7 @@ export class SessionRecorder {
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     this.label = label;
     this.explicit = explicit;
+    this.slateId = `${explicit ? "REC" : "AUTO"}-${(ts & 0xffff).toString(16).toUpperCase().padStart(4, "0")}`;
     this.keyframes = keyframes;
     this.startedAt = ts;
     this.eventCount = 0;
@@ -290,6 +421,7 @@ export class SessionRecorder {
       ts,
       tMs: 0,
       kind: "session-start",
+      slateId: this.slateId,
       label,
       explicit,
       characterName: this.getCharacterName(),
@@ -345,6 +477,7 @@ export class SessionRecorder {
   getStatus(): SessionRecordStatus {
     return {
       explicit: this.explicit,
+      slateId: this.slateId,
       label: this.label,
       filePath: this.filePath,
       startedAt: this.startedAt,
@@ -383,6 +516,7 @@ export class SessionRecorder {
     this.append({
       ...this.stamp(),
       kind: "session-end",
+      slateId: this.slateId,
       label: this.label,
       eventCount: this.eventCount,
       struggleCount: this.struggleCount,
@@ -443,15 +577,37 @@ export class SessionRecorder {
     });
   }
 
-  /**
-   * Record task launch and automatically emit a `brain-code-edit` diff if the task source file
-   * changed since the previous run (captures live hot-patching without extra LLM tokens).
-   */
-  recordTaskStart(
+  recordTaskBeat(
     task: string,
-    filePath: string,
-    args: Record<string, string | boolean>,
+    category: TaskBeatCategory,
+    summary: string,
+    data?: Record<string, unknown>,
   ): SessionEvent {
+    return this.append({
+      ...this.stamp(),
+      kind: "task-beat",
+      task,
+      category,
+      summary,
+      ...(data !== undefined ? { data } : {}),
+    });
+  }
+
+  recordCliAction(
+    action: string,
+    summary: string,
+    details?: Record<string, unknown>,
+  ): SessionEvent {
+    return this.append({
+      ...this.stamp(),
+      kind: "cli-action",
+      action,
+      summary,
+      ...(details !== undefined ? { details } : {}),
+    });
+  }
+
+  private diffAndTrackFile(task: string, filePath: string): void {
     try {
       const currentContent = fs.readFileSync(filePath, "utf8");
       const previousContent = this.fileSnapshots.get(filePath);
@@ -472,6 +628,45 @@ export class SessionRecorder {
       }
     } catch {
       // Ignore unreadable/virtual task paths (e.g., unit test stubs).
+    }
+  }
+
+  private listModifiedWorkspaceFiles(): string[] {
+    if (!fs.existsSync(path.join(this.rootDir, ".git"))) {
+      return [];
+    }
+    try {
+      const out = execFileSync("git", ["status", "--porcelain", "--", "src", "local-tasks"], {
+        cwd: this.rootDir,
+        timeout: 400,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const files: string[] = [];
+      for (const rawLine of out.split(/\r?\n/)) {
+        if (rawLine.length < 4) continue;
+        const rel = rawLine.slice(3).trim();
+        if (!rel.endsWith(".ts")) continue;
+        files.push(path.resolve(this.rootDir, rel));
+      }
+      return files.slice(0, 12);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Record task launch and automatically emit `brain-code-edit` diffs for the launched task
+   * file and any modified workspace `.ts` files under `src/` or `local-tasks/` since the previous run.
+   */
+  recordTaskStart(
+    task: string,
+    filePath: string,
+    args: Record<string, string | boolean>,
+  ): SessionEvent {
+    const trackedPaths = new Set<string>([filePath, ...this.listModifiedWorkspaceFiles()]);
+    for (const candidate of trackedPaths) {
+      this.diffAndTrackFile(task, candidate);
     }
 
     return this.append({
@@ -560,12 +755,24 @@ export class SessionRecorder {
       case "chat": {
         const text = event.message.trim();
         if (!text) return;
+        const progCategory = classifyProgressionMessage(text);
+        if (progCategory) {
+          this.append({
+            ...this.stamp(),
+            kind: "progression",
+            category: progCategory,
+            message: text,
+          });
+          return;
+        }
+        const ambient = isAmbientChatterMessage(event.channel, text);
         this.append({
           ...this.stamp(),
           kind: "dialog",
           channel: event.channel,
           speaker: event.speaker?.name ?? null,
           message: text,
+          ...(ambient ? { ambient: true } : {}),
         });
         return;
       }
@@ -713,12 +920,15 @@ export class SessionRecorder {
             beat: "crit",
             message: `Critical hit on ${d.defenderName} for ${d.damage} ${d.damageType}`,
           });
-        } else if (d.kind === "defender-notification" && (d.criticalHit || d.healthPercent < 0.4)) {
+        } else if (
+          d.kind === "defender-notification" &&
+          (d.healthPercent >= 0.2 || (d.criticalHit && d.damage >= 15))
+        ) {
           this.append({
             ...this.stamp(),
             kind: "combat-beat",
             beat: "heavy-hit",
-            message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% HP)`,
+            message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% of max HP)`,
           });
         } else if (d.kind === "attack-done" && !d.ok && d.error) {
           // AC cancels a queued follow-up melee swing ~0.5-1s after a kill; ignore that benign noise.

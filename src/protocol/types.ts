@@ -166,10 +166,32 @@ export type SupervisorToWorkerMsg =
   | { type: "resume" }
   | { type: "abort"; reason: string };
 
+/** Semantic category for mid-task tactical beats emitted by task workers to the session timeline. */
+export const TASK_BEAT_CATEGORIES = [
+  "combat",
+  "nav",
+  "jump",
+  "door",
+  "loot",
+  "buff",
+  "craft",
+  "reflex",
+  "progression",
+] as const;
+
+/** Category for a mid-task tactical beat recorded in `.bot/sessions/*.jsonl`. */
+export type TaskBeatCategory = (typeof TASK_BEAT_CATEGORIES)[number];
+
 /** IPC messages sent from a running task worker child process back to the daemon supervisor. */
 export type WorkerToSupervisorMsg =
   | { type: "ready"; task: string }
   | { type: "progress"; lines: string[] }
+  | {
+      type: "beat";
+      category: TaskBeatCategory;
+      summary: string;
+      data?: Record<string, unknown>;
+    }
   | { type: "escalate"; reason: string; details?: Record<string, unknown> }
   | { type: "complete"; summary: string; data?: Record<string, unknown> };
 
@@ -184,4 +206,6 @@ export interface BotPausedPayload {
 export interface RunTaskRequest {
   task: string;
   args: Record<string, string | boolean>;
+  /** Optional 1-line intentional Brain rationale logged to the session timeline before launch. */
+  why?: string;
 }

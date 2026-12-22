@@ -4,13 +4,17 @@ import {
   buildCurvedOrbitArc,
   chooseClearStrafeDirection,
   collectIndoorSafeCandidates,
+  DEFAULT_FLEE_ATTACKER_THRESHOLD,
   engageCombat,
   findLoSCoverDestination,
   inferCombatStyle,
+  KITE_ANCHOR_SOFT_LEASH_M,
   rankHostileCandidates,
   resolveCombatTactic,
   selectOffensiveSpell,
   shouldCastVulnAfterOpeningHit,
+  shouldFleeCombat,
+  UNAGGROED_ADD_BUFFER_M,
   VULN_MIN_HP_FRACTION,
 } from "../src/sdk/combat.js";
 import { distance2d } from "../src/sdk/spatial.js";
@@ -623,5 +627,78 @@ describe("dynamic combat positioning", () => {
     expect(res.kills).toBe(0);
     // `begin-combat` is sent once while `combatState.state === "idle"` and skipped once `charging`.
     expect(command.mock.calls.filter(([cmd]) => cmd.kind === "begin-combat")).toHaveLength(1);
+  });
+
+  it("steers circle-strafing away from unaggroed add bubbles and bends back toward anchor past soft leash", async () => {
+    const clearCtx = makeTaskContext({
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: Array.from({ length: 5 }, () => ({ hit: false })),
+        })),
+      },
+    });
+    // Self at (50, 50), facing target north at (50, 60) -> right is +X, left is -X, back is -Y.
+    const selfPos = makeWorldPos(0x312f000c, 50, 50, 10);
+    const targetPos = makeWorldPos(0x312f000c, 50, 60, 10);
+
+    // 1. Unaggroed add to the east (+X) within aggro buffer -> flips from preferred right to left.
+    const addEast = await chooseClearStrafeDirection(clearCtx, selfPos, targetPos, 1, 5.5, {
+      unaggroedHostiles: [makeWorldPos(0x312f000c, 50 + UNAGGROED_ADD_BUFFER_M - 3, 50, 10)],
+    });
+    expect(addEast.lateral).toBe("left");
+    expect(addEast.nextSign).toBe(-1);
+
+    // 2. Unaggroed add directly behind (-Y) -> blocks backpedaling while allowing lateral strafe.
+    const addBehind = await chooseClearStrafeDirection(clearCtx, selfPos, targetPos, 1, 5.5, {
+      unaggroedHostiles: [makeWorldPos(0x312f000c, 50, 50 - (UNAGGROED_ADD_BUFFER_M - 3), 10)],
+    });
+    expect(addBehind.lateral).toBe("right");
+    expect(addBehind.canBackpedal).toBe(false);
+
+    // 3. Unaggroed adds on both flanks -> stands tight instead of pulling adds.
+    const addBothFlanks = await chooseClearStrafeDirection(clearCtx, selfPos, targetPos, 1, 5.5, {
+      unaggroedHostiles: [
+        makeWorldPos(0x312f000c, 50 + UNAGGROED_ADD_BUFFER_M - 4, 50, 10),
+        makeWorldPos(0x312f000c, 50 - (UNAGGROED_ADD_BUFFER_M - 4), 50, 10),
+      ],
+    });
+    expect(addBothFlanks.lateral).toBeNull();
+
+    // 4. Drifted well east of anchorPos (> KITE_ANCHOR_SOFT_LEASH_M) -> bends orbit left back toward anchor.
+    const anchorWest = makeWorldPos(0x312f000c, 50 - (KITE_ANCHOR_SOFT_LEASH_M + 8), 50, 10);
+    const leashReturn = await chooseClearStrafeDirection(clearCtx, selfPos, targetPos, 1, 5.5, {
+      unaggroedHostiles: [],
+      anchorPos: anchorWest,
+    });
+    expect(leashReturn.lateral).toBe("left");
+    expect(leashReturn.nextSign).toBe(-1);
+  });
+
+  it("triggers combat disengage when overwhelmed by attackers or stamina-exhausted at low HP", () => {
+    // Healthy / manageable pack -> stay and fight.
+    expect(
+      shouldFleeCombat(
+        { health: 220, healthMax: 240, stamina: 300, staminaMax: 375 },
+        DEFAULT_FLEE_ATTACKER_THRESHOLD,
+        false,
+      ),
+    ).toBeNull();
+    // 5+ attackers while HP < 70% -> overwhelmed.
+    expect(
+      shouldFleeCombat(
+        { health: 140, healthMax: 240, stamina: 200, staminaMax: 375 },
+        DEFAULT_FLEE_ATTACKER_THRESHOLD,
+        true,
+      ),
+    ).toBe("overwhelmed");
+    // Critically low stamina (< 12%) with no stamina recovery + HP < 55% + 2+ attackers -> exhausted.
+    expect(
+      shouldFleeCombat({ health: 110, healthMax: 240, stamina: 30, staminaMax: 375 }, 2, false),
+    ).toBe("exhausted");
+    // Same vitals WITH stamina recovery available -> stay and recover instead of fleeing.
+    expect(
+      shouldFleeCombat({ health: 110, healthMax: 240, stamina: 30, staminaMax: 375 }, 2, true),
+    ).toBeNull();
   });
 });

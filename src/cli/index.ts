@@ -698,6 +698,21 @@ async function callDaemonAndPrint(
   printJson(await daemonJson(baseUrl, method, endpoint, body));
 }
 
+/** Connect to the live daemon as a CLI caller and record any piggybacked `--why` rationale. */
+async function requireCliClient(
+  rootDir: string,
+  flags: Record<string, string | boolean>,
+): Promise<{ baseUrl: string; client: LiveApiClient }> {
+  const { baseUrl } = await requireLiveDaemon(rootDir);
+  if (typeof flags.why === "string" && flags.why.trim().length > 0) {
+    await daemonJson(baseUrl, "POST", "/daemon/note", {
+      kind: "commentary",
+      text: flags.why.trim(),
+    }).catch(() => {});
+  }
+  return { baseUrl, client: new LiveApiClient({ baseUrl, caller: "cli" }) };
+}
+
 export const MAX_SAFE_RAW_WORLD_USE_DISTANCE_M = 4.5;
 export const MAX_SAFE_CROSS_CELL_USE_DISTANCE_M = 3.5;
 
@@ -1199,9 +1214,15 @@ async function main(): Promise<void> {
     case "run": {
       const task = positional[0];
       if (!task) {
-        throw new Error("Usage: ./bot run <task-or-path> [--arg value ...]");
+        throw new Error('Usage: ./bot run <task-or-path> [--arg value ...] [--why "<intent>"]');
       }
-      await callDaemonAndPrint(rootDir, "POST", "/daemon/run", { task, args: flags });
+      const { why, ...taskArgs } = flags;
+      const whyText = typeof why === "string" && why.trim().length > 0 ? why.trim() : undefined;
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/run", {
+        task,
+        args: taskArgs,
+        ...(whyText ? { why: whyText } : {}),
+      });
       return;
     }
 
@@ -1226,8 +1247,7 @@ async function main(): Promise<void> {
       if (!message) {
         throw new Error("Usage: ./bot say <message> [--local | --fellowship | --tell <name>]");
       }
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
       if (flags.fellowship === true) {
         const res = await client.chat({ kind: "channel", channel: "fellowship", message });
         printJson({ ok: res.accepted, channel: "fellowship", message });
@@ -1255,8 +1275,7 @@ async function main(): Promise<void> {
       if (!command) {
         throw new Error('Usage: ./bot server-cmd "<command>" (accepts /cmd, @cmd, or bare cmd)');
       }
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
       const res = await client.serverCommand(command);
       printJson({ ok: res.accepted, command });
       return;
@@ -1264,8 +1283,7 @@ async function main(): Promise<void> {
 
     case "hud": {
       const action = positional[0];
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
 
       if (action === "status") {
         const content = positional.slice(1).join(" ").trim();
@@ -1303,15 +1321,13 @@ async function main(): Promise<void> {
     }
 
     case "screenshot": {
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
       await runScreenshotCommand(client, positional[0], flags);
       return;
     }
 
     case "unproject": {
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
       await runUnprojectCommand(client, positional[0], positional.slice(1), flags);
       return;
     }
@@ -1381,8 +1397,7 @@ async function main(): Promise<void> {
         flags.settled === true || waitFlag === "settled" ? "settled" : "accepted";
       const parsedTimeout = parseNumberArg(flags.timeout, 0);
       const timeoutMs = parsedTimeout > 0 ? Math.round(parsedTimeout) : undefined;
-      const { baseUrl } = await requireLiveDaemon(rootDir);
-      const client = new LiveApiClient({ baseUrl, caller: "cli" });
+      const { client } = await requireCliClient(rootDir, flags);
       if (flags.force !== true) {
         await assertSafeWorldUseTarget(client, command);
       }

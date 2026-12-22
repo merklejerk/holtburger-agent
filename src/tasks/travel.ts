@@ -6,6 +6,7 @@ import {
   defineTask,
   ensureCombatMode,
   enterPortal,
+  fleeToSafety,
   formatEntityTag,
   formatHexId,
   formatOutdoorCoords,
@@ -47,7 +48,7 @@ function formatNavIncidents(incidents?: NavIncident[]): string {
 }
 
 function parseCombatPosture(value: string | boolean | undefined): CombatPosture {
-  if (value === "defensive" || value === "clear" || value === "rush") {
+  if (value === "flee" || value === "defensive" || value === "clear" || value === "rush") {
     return value;
   }
   return "rush";
@@ -232,6 +233,7 @@ async function tryEnterPortal(
   }
   const self = await ctx.client.getSelf(ctx.signal);
   const where = self.outdoorCoords ? formatOutdoorCoords(self.outdoorCoords) : "destination";
+  ctx.beat?.("nav", `Entered ${portal.name} -> ${where}`, { portal: portal.name, where });
   return { entered: true, where };
 }
 
@@ -240,6 +242,7 @@ export default defineTask({
   description:
     'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--allow-jump] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
+    const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
     const coordsArg = typeof args.coords === "string" ? args.coords.trim() : "";
     const portalArg = typeof args.portal === "string" ? args.portal.trim() : "";
@@ -259,7 +262,7 @@ export default defineTask({
     const useFirstArg = typeof args["use-first"] === "string" ? args["use-first"].trim() : "";
     const useFirstGuid = useFirstArg ? parseUint32Id(useFirstArg) : null;
 
-    const combat = parseCombatPosture(args.combat);
+    const combat = fleeMode ? "flee" : parseCombatPosture(args.combat);
     const doors = parseDoorPolicy(args.doors);
     const survival = parseSurvivalPosture(args.survival, combat);
     const watch = parseWatchPolicy(args);
@@ -281,11 +284,32 @@ export default defineTask({
     const maxDropHeight = Math.min(48, Math.max(0.5, parseNumberArg(args["max-drop"], 1.5)));
     const gait = args.walk === true ? "walk" : "run";
 
-    if (!toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
+    if (!fleeMode && !toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
       ctx.escalate(
-        'Missing destination. Pass --to <town>, --coords "33.2N, 56.5E", --portal <name>, --entity <name|guid>, or --cells <cellId[,cellId2,...]>.',
+        'Missing destination. Pass --flee, --to <town>, --coords "33.2N, 56.5E", --portal <name>, --entity <name|guid>, or --cells <cellId[,cellId2,...]>.',
       );
       return { summary: "Aborted: no travel destination provided" };
+    }
+
+    if (fleeMode && !toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
+      const fleeRes = await fleeToSafety(ctx, {
+        maxHops: Math.max(1, Math.round(parseNumberArg(args.hops, 3))),
+        recoverVitals: args["no-recover"] !== true,
+      });
+      if (!fleeRes.escaped) {
+        ctx.escalate(
+          `Flee ran ${fleeRes.hops} hop(s) (${fleeRes.distanceMoved}m) but ${fleeRes.remainingHostiles} hostile(s) remain nearby.`,
+        );
+        return {
+          summary: `Flee incomplete (${fleeRes.distanceMoved}m moved, ${fleeRes.remainingHostiles} hostiles nearby)`,
+          data: { ...fleeRes },
+        };
+      }
+      ctx.hud.setProgress([`- [x] Escaped aggro (${fleeRes.distanceMoved}m)`]);
+      return {
+        summary: `Fled to safety in ${fleeRes.hops} hop(s) (${fleeRes.distanceMoved}m).`,
+        data: { ...fleeRes },
+      };
     }
 
     let usedFirst = false;
