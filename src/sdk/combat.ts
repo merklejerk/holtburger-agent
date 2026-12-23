@@ -349,7 +349,13 @@ export function shouldFleeCombat(
   if (activeAttackerCount >= maxActiveAttackers && hpFrac < 0.7) {
     return "overwhelmed";
   }
-  if (activeAttackerCount >= 2 && stamFrac < 0.12 && !hasStaminaRecovery && hpFrac < 0.55) {
+  // At 0 stamina, AC drops Melee/Missile Defense to 0 and prevents attacking — disengage before
+  // running dry even if HP is still healthy, or earlier when pressured by multiple attackers.
+  if (
+    !hasStaminaRecovery &&
+    ((activeAttackerCount >= 1 && stamFrac < 0.12) ||
+      (activeAttackerCount >= 2 && stamFrac < 0.2 && hpFrac < 0.7))
+  ) {
     return "exhausted";
   }
   return null;
@@ -1317,9 +1323,11 @@ async function selectCombatTarget(
   }
 
   // Outdoors on rolling hills, a terrain crest can block chest-height LoS to every in-range
-  // target even though the pack is trivially reachable on foot. Crest the ridge toward the
-  // highest-priority candidate instead of exiting with "No hostiles in range."
-  if (self.position && !isIndoorLandblock(self.position.landblockId)) {
+  // target even though the pack is trivially reachable on foot. Indoors, an active attacker
+  // hitting us around a doorway, pillar, or ramp lip can also fail chest-height LoS even though
+  // it is reachable on foot (without engaging sealed unaggroed mobs on another floor).
+  const isOutdoor = self.position ? !isIndoorLandblock(self.position.landblockId) : false;
+  if (self.position && (isOutdoor || recentAttackers.has(primary.guid))) {
     const approached = await tryApproachObstructedTarget(
       ctx,
       primary,
@@ -1327,7 +1335,9 @@ async function selectCombatTarget(
         arrivalDistance:
           cfg.style === "melee"
             ? MELEE_ARRIVAL_DIST_M
-            : Math.min(18, Math.max(8, cfg.maxRange * 0.6)),
+            : isOutdoor
+              ? Math.min(18, Math.max(8, cfg.maxRange * 0.6))
+              : 4.5,
         ignoreHostileBlockers: true,
         allowPartialClose: true,
       },

@@ -20,17 +20,50 @@ export interface SurvivalConfig {
 export const DEFAULT_SURVIVAL_CONFIG: SurvivalConfig = {
   healThreshold: 0.78,
   manaThreshold: 0.25,
-  staminaThreshold: 0.25,
+  staminaThreshold: 0.35,
   safeHealthForManaConversion: 0.8,
 };
 
-/** Dire-only survival thresholds for timed/dungeon sprints so movement isn't interrupted for top-off heals. */
+/**
+ * Survival thresholds for dungeon/travel sprints: protect against 50–60% HP chip damage and
+ * stamina exhaustion (at 0 stamina Melee/Missile Defense drop to 0 and attacks fail).
+ */
 export const SPRINT_SURVIVAL_CONFIG: SurvivalConfig = {
-  healThreshold: 0.45,
-  manaThreshold: 0.1,
-  staminaThreshold: 0.15,
+  healThreshold: 0.65,
+  manaThreshold: 0.15,
+  staminaThreshold: 0.3,
   safeHealthForManaConversion: 0.85,
 };
+
+const DRINK_CONSUMABLE_RE = /potion|elixir|draught|tincture|brew|tonic|tea/i;
+const STAMINA_FOOD_RE =
+  /stew|pie|bread|cake|apple|meat|fish|ration|cheese|sausage|jerky|biscuit|cookie|bacon|ham|steak|chicken|pork|beef|cabbage/i;
+const NON_CONSUMABLE_NAME_RE = /scarab|taper|pea|stone|shard|gem|scroll|key|ring|amulet/i;
+
+const HEALING_KIT_TIERS: readonly [RegExp, number][] = [
+  [/\bpeerless\b/i, 100],
+  [/\bflawless\b/i, 90],
+  [/\bplentiful\b/i, 85],
+  [/\benhanced\b/i, 80],
+  [/\btreated\b/i, 70],
+  [/\badept\b/i, 60],
+  [/\bexpert\b/i, 50],
+  [/\btrained\b/i, 40],
+  [/\bhandy\b/i, 35],
+  [/\bplain\b|\bsimple\b|\bcrude\b/i, 20],
+];
+
+/**
+ * Rank a healing kit's quality tier (`0` for non-kits, higher is better).
+ * Used both by survival reflexes (prefer best carried kit) and loot filters (auto-grab upgrades).
+ */
+export function healingKitTierRank(name: string): number {
+  if (!/healing kit/i.test(name)) return 0;
+  for (const [pattern, rank] of HEALING_KIT_TIERS) {
+    if (pattern.test(name)) return rank;
+  }
+  return 25;
+}
 
 export interface ReflexNoProgressEntry {
   spellId: number;
@@ -200,16 +233,24 @@ export async function loadSurvivalResources(ctx: TaskContext): Promise<SurvivalR
 
   const isDrinkableConsumable = (i: LiveApiSchemas["InventoryItemView"]): boolean =>
     i.category === "consumable" &&
-    !/scarab|taper|pea|stone|shard|gem|scroll|key|ring|amulet/i.test(i.name) &&
-    /potion|elixir|draught|tincture|brew|tonic|tea|stew|pie|bread|cake|apple|meat|fish|ration/i.test(
-      i.name,
-    );
-  const healingKit = owned.find((i) => /healing kit/i.test(i.name)) ?? null;
+    !NON_CONSUMABLE_NAME_RE.test(i.name) &&
+    (DRINK_CONSUMABLE_RE.test(i.name) || STAMINA_FOOD_RE.test(i.name));
+  const healingKit =
+    owned
+      .filter((i) => healingKitTierRank(i.name) > 0)
+      .sort((a, b) => healingKitTierRank(b.name) - healingKitTierRank(a.name))[0] ?? null;
   const healthPotion =
     owned.find((i) => isDrinkableConsumable(i) && /health|healing|vital/i.test(i.name)) ?? null;
   const manaPotion = owned.find((i) => isDrinkableConsumable(i) && /mana/i.test(i.name)) ?? null;
   const staminaPotion =
-    owned.find((i) => isDrinkableConsumable(i) && /stamina|stam/i.test(i.name)) ?? null;
+    owned.find((i) => isDrinkableConsumable(i) && /stamina|stam/i.test(i.name)) ??
+    owned.find(
+      (i) =>
+        isDrinkableConsumable(i) &&
+        !/health|healing|vital|mana/i.test(i.name) &&
+        STAMINA_FOOD_RE.test(i.name),
+    ) ??
+    null;
 
   return {
     healSelfSpell,

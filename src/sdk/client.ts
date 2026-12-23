@@ -55,16 +55,16 @@ export interface LiveApiClientOptions {
   onPaused?: (error: BotPausedError) => Promise<void>;
 }
 
-/** Standard prefix prepended to all bot chat and local `ui-print` messages. */
-const BOT_CHAT_PREFIX = "🤖: ";
+/** Standard prefix prepended to local `ui-print` messages. */
+const BOT_UI_PREFIX = "🤖: ";
 
-/** Prefix a bot chat message with `🤖: ` unless it already starts with it. */
-function formatBotChatMessage(message: string): string {
+/** Prefix a local `ui-print` message with `🤖: ` unless it already starts with it. */
+function formatUiPrintMessage(message: string): string {
   const trimmed = message.trimStart();
-  if (trimmed.startsWith(BOT_CHAT_PREFIX)) {
+  if (trimmed.startsWith(BOT_UI_PREFIX)) {
     return trimmed;
   }
-  return `${BOT_CHAT_PREFIX}${message}`;
+  return `${BOT_UI_PREFIX}${message}`;
 }
 
 const DEFAULT_WAIT: LiveApiSchemas["WaitPolicy"] = {
@@ -252,10 +252,15 @@ export class LiveApiClient {
   async appraiseEntityProperties(
     guid: number,
     signal?: AbortSignal,
+    options?: { includeInspection?: boolean },
   ): Promise<LiveApiSchemas["EntityDetail"] | null> {
     const normGuid = guid >>> 0;
     await this.command(
-      { kind: "request-appraisal", guid: normGuid, factsOnly: true },
+      {
+        kind: "request-appraisal",
+        guid: normGuid,
+        factsOnly: !(options?.includeInspection === true),
+      },
       { until: "settled", timeoutMs: 3_000 },
       signal,
     ).catch(() => null);
@@ -390,7 +395,7 @@ export class LiveApiClient {
     signal?: AbortSignal,
   ): Promise<LiveApiSchemas["CommandResponse"]> {
     return this.command(
-      { kind: "ui-print", message: formatBotChatMessage(message), style },
+      { kind: "ui-print", message: formatUiPrintMessage(message), style },
       { until: "accepted" },
       signal,
     );
@@ -453,11 +458,7 @@ export class LiveApiClient {
     action: LiveApiSchemas["ChatCommandSpec"],
     signal?: AbortSignal,
   ): Promise<LiveApiSchemas["CommandResponse"]> {
-    const prefixedAction: LiveApiSchemas["ChatCommandSpec"] =
-      action.kind === "say" || action.kind === "tell" || action.kind === "channel"
-        ? { ...action, message: formatBotChatMessage(action.message) }
-        : action;
-    return this.command({ kind: "chat", action: prefixedAction }, { until: "accepted" }, signal);
+    return this.command({ kind: "chat", action }, { until: "accepted" }, signal);
   }
 
   /**

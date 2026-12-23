@@ -1,5 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { engageCombat, hasSameFloorHostile } from "./combat.js";
+import { engageCombat, hasSameFloorHostile, inferCombatStyle } from "./combat.js";
 import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
 import {
   DEFAULT_DOOR_POLICY,
@@ -486,6 +486,46 @@ async function buildAndEmitEscalation(
   return payload;
 }
 
+const HOSTILE_STANCE_SCAN_RADIUS_M = 30;
+const COMBAT_WEAPON_SLOT_RE = /melee-weapon|two-handed|missile-weapon|caster|wand/i;
+
+/**
+ * Raise active combat stance when traversing or fleeing near living hostiles so we do not eat
+ * Peace Mode's defense penalty while moving past monsters. Stays in peace mode in safe hubs/towns
+ * or when no combat weapon/caster is equipped.
+ */
+async function ensureHostileCombatStance(
+  ctx: TaskContext,
+  knownSelf?: LiveApiSchemas["SelfView"] | null,
+): Promise<void> {
+  const self = knownSelf ?? (await ctx.client.getSelf(ctx.signal).catch(() => null));
+  if (self?.combatMode !== "peace") return;
+
+  const monsters = await ctx.client
+    .getEntities(
+      {
+        category: "monster",
+        maxDistance: HOSTILE_STANCE_SCAN_RADIUS_M,
+        limit: 12,
+        worldOnly: true,
+      },
+      ctx.signal,
+    )
+    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+  const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
+  const threatened = indoor
+    ? hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)
+    : monsters.some((m) => m.isHostile && !m.isDead);
+  if (!threatened) return;
+
+  const equipment = await ctx.client.getEquipment(ctx.signal).catch(() => ({ items: [] }));
+  const hasWeapon = equipment.items.some((i) => i.slots.some((s) => COMBAT_WEAPON_SLOT_RE.test(s)));
+  if (!hasWeapon) return;
+
+  const style = inferCombatStyle(self, equipment);
+  await ensureCombatMode(ctx, self.combatMode, style, 2_000).catch(() => {});
+}
+
 /**
  * Policy-driven autonomous traversal coordinator.
  * Composes streaming navigation (`nav.ts`), inline combat (`combat.ts`), door handling,
@@ -550,6 +590,7 @@ export async function traverse(
 
   while (!ctx.signal.aborted && remainingDests.length > 0) {
     await ctx.checkpoint();
+    await ensureHostileCombatStance(ctx);
 
     // Under `clear` posture, proactively clear nearby same-floor hostiles before advancing.
     if (policy.combat === "clear") {
@@ -854,7 +895,7 @@ export function chooseFleeDestination(
 }
 
 /**
- * Disengage from combat and sprint clear of aggro in peace mode without stopping to fight,
+ * Disengage from combat and sprint clear of aggro while preserving active combat defense stance,
  * repeating hops until attackers drop leash and no same-floor hostiles remain within `safeRadiusM`.
  */
 export async function fleeToSafety(
@@ -873,7 +914,8 @@ export async function fleeToSafety(
   await ctx.client
     .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
     .catch(() => {});
-  await ensureCombatMode(ctx, initialSelf.combatMode, "peace", 2_000).catch(() => {});
+  // Keep active combat stance while sprinting past hostiles (Peace Mode drops defense posture).
+  await ensureHostileCombatStance(ctx, initialSelf);
   ctx.beat?.("nav", "Disengaging and fleeing to break aggro leash", {
     maxHops,
     hopDistanceM,

@@ -12,6 +12,7 @@ import {
   ensureActiveCombatSummon,
   ensureOptimalCombatLoadout,
   importLoadoutFromHudBars,
+  inferOwnedAmmoFromItem,
   inferSummonDamageTypes,
   loadCharacterLoadout,
   removeLoadoutItem,
@@ -913,5 +914,125 @@ describe("whitelisted loadout manager", () => {
     });
     expect(session.nextSummonReadyAt).toBeGreaterThan(Date.now() + 15_000);
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("infers carried ammo stacks and auto-swaps to weakness-matched arrows without an explicit whitelist", async () => {
+    expect(inferOwnedAmmoFromItem({ name: "Fire Arrow", wcid: 201 })).toEqual({
+      wcid: 201,
+      name: "Fire Arrow",
+      damageTypes: ["fire"],
+      ammoType: 1,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Acid Quarrel", wcid: 202 })).toEqual({
+      wcid: 202,
+      name: "Acid Quarrel",
+      damageTypes: ["acid"],
+      ammoType: 2,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Blunt Arrow", wcid: 203 })).toEqual({
+      wcid: 203,
+      name: "Blunt Arrow",
+      damageTypes: ["bludgeon"],
+      ammoType: 1,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Broad Arrow", wcid: 204 })).toEqual({
+      wcid: 204,
+      name: "Broad Arrow",
+      damageTypes: ["slash"],
+      ammoType: 1,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Armor Piercing Arrow", wcid: 209 })).toEqual({
+      wcid: 209,
+      name: "Armor Piercing Arrow",
+      damageTypes: ["pierce"],
+      ammoType: 1,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Prismatic Arrow", wcid: 205 })).toEqual({
+      wcid: 205,
+      name: "Prismatic Arrow",
+      damageTypes: [],
+      ammoType: 1,
+      prismatic: true,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Arrow", wcid: 206 })).toEqual({
+      wcid: 206,
+      name: "Arrow",
+      damageTypes: ["pierce"],
+      ammoType: 1,
+    });
+    expect(inferOwnedAmmoFromItem({ name: "Bundle of Fire Arrowheads", wcid: 207 })).toBeNull();
+    expect(inferOwnedAmmoFromItem({ name: "Bundle of Arrowshafts", wcid: 208 })).toBeNull();
+
+    let equippedAmmo = {
+      guid: 4001,
+      name: "Arrow",
+      equipMask: 0x0080_0000,
+      slots: ["missile-ammo"],
+    };
+    const equippedCommands: number[] = [];
+    const client = {
+      getInventory: vi.fn(async () => ({
+        openWorldContainer: null,
+        projectileSupply: { kind: "not-applicable" as const },
+        containers: [
+          {
+            guid: 1,
+            name: "Main Pack",
+            pendingItemCount: 0,
+            items: [
+              makeInventoryItem({ guid: 4002, wcid: 201, name: "Fire Arrow", category: "weapon" }),
+            ],
+          },
+        ],
+      })),
+      getEquipment: vi.fn(async () => ({
+        items: [
+          { guid: 3001, name: "Lilitha's Bow", equipMask: 0x0040_0000, slots: ["missile-weapon"] },
+          equippedAmmo,
+        ],
+      })),
+      appraiseEntityProperties: vi.fn(async () => null),
+      command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+        if (cmd.kind === "inventory" && cmd.target.kind === "equip-preferred") {
+          equippedCommands.push(cmd.item);
+          if (cmd.item === 4002) {
+            equippedAmmo = {
+              guid: 4002,
+              name: "Fire Arrow",
+              equipMask: 0x0080_0000,
+              slots: ["missile-ammo"],
+            };
+          }
+        }
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 1,
+        };
+      }),
+    } as unknown as Parameters<typeof ensureOptimalCombatLoadout>[0];
+
+    const session = createLoadoutSwapSession({
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [],
+    });
+    const fireWeakIntel = lookupWeaknessByWcid(20, SAMPLE_WEAKNESSES);
+    expect(fireWeakIntel).not.toBeNull();
+
+    const first = await ensureOptimalCombatLoadout(client, "missile", fireWeakIntel, session);
+    expect(first).toEqual({ swapped: true, description: "Fire Arrow" });
+    expect(equippedCommands).toEqual([4002]);
+
+    // Subsequent check against a different target with the same fire weakness keeps Fire Arrow
+    // equipped without re-swapping back to Arrow.
+    session.lastSwapAt = 0;
+    session.lastCheckedAt = 0;
+    const second = await ensureOptimalCombatLoadout(client, "missile", fireWeakIntel, session);
+    expect(second).toEqual({ swapped: false });
+    expect(equippedCommands).toEqual([4002]);
   });
 });

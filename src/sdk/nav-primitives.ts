@@ -680,11 +680,19 @@ export async function openOrPickDoor(
   const res = await ctx.client
     .command(
       { kind: "use-entity", guid: doorGuid, unrestricted: false },
-      { until: "settled", timeoutMs: 4_000 },
+      { until: "settled", timeoutMs: 8_000 },
       ctx.signal,
     )
     .catch(() => null);
   if (isDoorOpenSucceeded(res)) return true;
+  if (res?.timedOut || (res?.outcome?.kind === "busy" && res.outcome.timedOut)) {
+    const detail = await ctx.client
+      .getEntityDetail(doorGuid, undefined, ctx.signal)
+      .catch(() => null);
+    if (detail?.facts?.isOpen === true || detail?.facts?.blocksMovement === false) {
+      return true;
+    }
+  }
   if (isLockedDoorOutcome(res) && doorPolicy === "open-and-pick") {
     return tryPickLockedDoor(ctx, doorGuid);
   }
@@ -966,6 +974,7 @@ export async function escapeEdgeDrop(
   const indoor = isIndoorLandblock(pos.landblockId);
   const allowedDrop = indoor ? maxDropHeight : 12.0;
   const candidates: LiveApiSchemas["WorldPosition"][] = [];
+  const raycastCandidates: LiveApiSchemas["WorldPosition"][] = [];
 
   for (const wp of upcomingWaypoints) {
     if (candidates.length >= 3) break;
@@ -999,6 +1008,22 @@ export async function escapeEdgeDrop(
           }
         : offsetOutdoorPosition(pos, ux * dist, uy * dist, pos.coords.z),
     );
+    // Indoors on narrow descending ramps (e.g. Hunter's Leap 0x01C60104), also probe laterally
+    // offset centerline points so we can step clear of a side edge-drop guard.
+    if (indoor) {
+      const px = -uy;
+      const py = ux;
+      for (const side of [1.25, -1.25]) {
+        probes.push({
+          ...pos,
+          coords: {
+            x: pos.coords.x + ux * 2.5 + px * side,
+            y: pos.coords.y + uy * 2.5 + py * side,
+            z: pos.coords.z,
+          },
+        });
+      }
+    }
     const raycast = await ctx.client
       .preview(
         {
@@ -1019,10 +1044,12 @@ export async function escapeEdgeDrop(
       const drop = pos.coords.z - hit.position.coords.z;
       if (drop > allowedDrop || drop < -0.5) continue;
       const base = probes[i] as LiveApiSchemas["WorldPosition"];
-      candidates.push({
+      const verifiedPos: LiveApiSchemas["WorldPosition"] = {
         ...base,
         coords: { x: base.coords.x, y: base.coords.y, z: hit.position.coords.z },
-      });
+      };
+      candidates.push(verifiedPos);
+      raycastCandidates.push(verifiedPos);
     }
   }
 
@@ -1048,6 +1075,35 @@ export async function escapeEdgeDrop(
       const horizMoved = landed ? (worldDistance(pos, landed) ?? 0) : 0;
       const dropped = landed ? pos.coords.z - landed.coords.z : 0;
       if (horizMoved >= 1.0 || dropped >= 0.35) {
+        return "escaped";
+      }
+    }
+  }
+
+  // Fallback for indoor ramp lips where low ceilings or side rails reject `jump-to`:
+  // gently walk onto a raycast-verified nearby ramp/centerline candidate (`drop <= 2.5m`).
+  if (indoor) {
+    for (const target of raycastCandidates) {
+      const drop = pos.coords.z - target.coords.z;
+      if (drop > Math.min(allowedDrop, 2.5) || drop < -0.5) continue;
+      const walkRes = await runSteer(
+        ctx,
+        {
+          kind: "move-to",
+          destination: target,
+          arrivalDistance: 0.6,
+          finalHeading: null,
+          gait: "walk",
+        },
+        2_500,
+        4_000,
+      );
+      if (walkRes.outcome === "teleported") return "teleported";
+      const afterPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
+      if (!afterPos) continue;
+      const horizMoved = worldDistance(pos, afterPos) ?? 0;
+      const dropped = pos.coords.z - afterPos.coords.z;
+      if (horizMoved >= 0.9 || dropped >= 0.35) {
         return "escaped";
       }
     }

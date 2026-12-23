@@ -496,6 +496,103 @@ describe("dynamic combat positioning", () => {
     expect(castTargets).toHaveLength(0);
   });
 
+  it("approaches an indoor active attacker whose chest-height LoS is obstructed instead of giving up", async () => {
+    const cornerAttacker = makeEntity({
+      guid: 902,
+      name: "Mosswart Shaman",
+      distanceToSelf: 20,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x00a40105, 30, 10, 0),
+    });
+    const sentCommands: LiveApiSchemas["ApiCommand"][] = [];
+    let approached = false;
+    let killed = false;
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            position: makeWorldPos(0x00a40105, approached ? 22 : 10, 10, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ recentAttackers: [cornerAttacker.guid] })),
+        getEntities: vi.fn(async () => [
+          killed
+            ? { ...cornerAttacker, isDead: true }
+            : approached
+              ? { ...cornerAttacker, distanceToSelf: 8 }
+              : cornerAttacker,
+        ]),
+        getEntityDetail: vi.fn(async () =>
+          killed ? null : approached ? { ...cornerAttacker, distanceToSelf: 8 } : cornerAttacker,
+        ),
+        getSelfSheet: vi.fn(async () => ({ skills: [] })),
+        getWorldCells: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [],
+        })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 50,
+            name: "Incantation of Flame Bolt",
+            school: "War Magic",
+            power: 400,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+          }),
+        ]),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "indoor-path") {
+            return {
+              kind: "indoor-path" as const,
+              reachable: true,
+              waypoints: [makeWorldPos(0x00a40105, 22, 10, 0)],
+              totalDistance: 12,
+            };
+          }
+          return {
+            kind: "raycast" as const,
+            results: [{ hit: !approached, distance: 1.5, position: null, normal: null }],
+          };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          sentCommands.push(cmd);
+          if (cmd.kind === "steer") {
+            approached = true;
+            return {
+              accepted: true,
+              settled: true,
+              timedOut: false,
+              latestEventSeq: 1,
+              outcome: {
+                kind: "navigation" as const,
+                correlationId: 1,
+                outcome: "arrived" as const,
+              },
+            };
+          }
+          if (cmd.kind === "cast-spell") {
+            killed = true;
+          }
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    ctx.sleep = vi.fn(async () => {
+      if (sentCommands.length > 10) {
+        throw new Error(`test loop exceeded 10 commands: ${sentCommands.map((c) => c.kind)}`);
+      }
+    });
+
+    const res = await engageCombat(ctx, { tactic: "stand", maxRange: 25, maxKills: 1 });
+    expect(res.kills).toBe(1);
+    expect(sentCommands.some((cmd) => cmd.kind === "steer")).toBe(true);
+  });
+
   it("skips a closer obstructed mob and immediately engages the next clear-LoS target", async () => {
     const blockedMob = makeEntity({
       guid: 910,
@@ -700,5 +797,9 @@ describe("dynamic combat positioning", () => {
     expect(
       shouldFleeCombat({ health: 110, healthMax: 240, stamina: 30, staminaMax: 375 }, 2, true),
     ).toBeNull();
+    // Critically low stamina (< 12%) with even 1 attacker and no recovery -> disengage before 0 stamina zeroes defenses.
+    expect(
+      shouldFleeCombat({ health: 220, healthMax: 240, stamina: 30, staminaMax: 375 }, 1, false),
+    ).toBe("exhausted");
   });
 });

@@ -408,4 +408,55 @@ describe("traverse policy coordinator", () => {
     const secondDest = mockNavigateToPosition.mock.calls[1]?.[1];
     expect(secondDest).not.toEqual(firstDest);
   });
+
+  it("raises active combat stance when traversing near hostiles instead of staying in peace mode", async () => {
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 1,
+      finalDistance: 0.5,
+    });
+    const command = vi.fn().mockResolvedValue({
+      accepted: true,
+      settled: true,
+      outcome: { kind: "combat-mode", mode: "missile", matched: true },
+    });
+    const ctx = makeTaskContext({
+      client: {
+        command,
+        getSelf: vi.fn().mockResolvedValue(
+          makeSelfView({
+            combatMode: "peace",
+            position: makeWorldPos(0x01fd010e, 80, -110, -18),
+          }),
+        ),
+        getEntities: vi.fn().mockResolvedValue([
+          makeEntity({
+            guid: 0x81000001,
+            name: "Lich",
+            isHostile: true,
+            isDead: false,
+            distanceToSelf: 10,
+            position: makeWorldPos(0x01fd010e, 82, -108, -18),
+          }),
+        ]),
+        getEquipment: vi.fn().mockResolvedValue({
+          items: [{ guid: 0x817cfcf3, name: "Lilitha's Bow", slots: ["missile-weapon"] }],
+        }),
+      },
+    });
+
+    const res = await traverse(ctx, [makeWorldPos(0x01fd0107, 60, -110, -18)], {
+      goalLabel: "indoor cell 0x01FD0107",
+      policy: { combat: "rush", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(true);
+    expect(command).toHaveBeenCalledWith(
+      { kind: "set-combat-mode", mode: "missile" },
+      expect.anything(),
+      expect.anything(),
+    );
+  });
 });

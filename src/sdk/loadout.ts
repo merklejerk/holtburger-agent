@@ -870,6 +870,93 @@ async function resolveEquippedLauncherMeta(
   return meta;
 }
 
+const AMMO_ELEMENT_PATTERNS: readonly [RegExp, DamageElement][] = [
+  [/\bacid\b/i, "acid"],
+  [/\b(?:fire|flame|incendiary)\b/i, "fire"],
+  [/\b(?:frost|cold|ice)\b/i, "cold"],
+  [/\b(?:lightning|shock|electric)\b/i, "electric"],
+  [/\b(?:blunt|frog crotch|impact)\b/i, "bludgeon"],
+  [/\b(?:broad|barbed|slicing)\b/i, "slash"],
+];
+
+/**
+ * Infer a `WhitelistedAmmo` descriptor from an owned inventory arrow/quarrel/dart stack when no
+ * explicit ammo whitelist is configured, enabling automatic weakness-matched ammo swapping across
+ * carried elemental/physical stacks (e.g., Fire/Acid/Blunt/Broad/Prismatic arrows).
+ */
+export function inferOwnedAmmoFromItem(
+  item: Pick<LiveApiSchemas["InventoryItemView"], "name" | "wcid">,
+): WhitelistedAmmo | null {
+  if (item.wcid === undefined || item.wcid === null) return null;
+  const name = item.name.trim();
+  // Exclude crafting components (arrowheads, arrowshafts, bundles, quivers).
+  if (/bundle|head|shaft|quiver|fletch|recipe|trough/i.test(name)) return null;
+
+  let ammoType: number | undefined;
+  if (/\barrows?\b/i.test(name)) ammoType = 1;
+  else if (/\bquarrels?\b/i.test(name)) ammoType = 2;
+  else if (/\b(?:atlatl\s+)?darts?\b/i.test(name)) ammoType = 4;
+  else return null;
+
+  const isPrismatic = /\bprismatic\b/i.test(name);
+  const damageTypes: DamageElement[] = [];
+  if (!isPrismatic) {
+    for (const [pattern, element] of AMMO_ELEMENT_PATTERNS) {
+      if (pattern.test(name) && !damageTypes.includes(element)) {
+        damageTypes.push(element);
+      }
+    }
+    if (damageTypes.length === 0) {
+      damageTypes.push("pierce");
+    }
+  }
+
+  return {
+    wcid: item.wcid >>> 0,
+    name,
+    damageTypes,
+    ammoType,
+    ...(isPrismatic ? { prismatic: true } : {}),
+  };
+}
+
+/**
+ * Discover carried + currently equipped ammo stacks when no explicit ammo whitelist exists.
+ * Returns an empty array unless at least 2 distinct ammo stacks are present (nothing to swap).
+ */
+function discoverCarriedAmmo(
+  ownedItems: readonly LiveApiSchemas["InventoryItemView"][],
+  equipment: LiveApiSchemas["EquipmentView"],
+): WhitelistedAmmo[] {
+  const seenWcids = new Set<number>();
+  const seenNames = new Set<string>();
+  const inferred: WhitelistedAmmo[] = [];
+
+  for (const item of ownedItems) {
+    const candidate = inferOwnedAmmoFromItem(item);
+    if (candidate && !seenWcids.has(candidate.wcid)) {
+      seenWcids.add(candidate.wcid);
+      seenNames.add(candidate.name.toLowerCase());
+      inferred.push(candidate);
+    }
+  }
+
+  // Include the currently equipped ammo stack (absent from pack containers) so hysteresis
+  // and weakness comparison evaluate equipped ammo alongside carried pack stacks.
+  for (const eq of equipment.items) {
+    if (!eq.name || !eq.slots.some((s) => /ammo/i.test(s))) continue;
+    if (seenNames.has(eq.name.toLowerCase())) continue;
+    const eqCandidate = inferOwnedAmmoFromItem({ name: eq.name, wcid: eq.guid >>> 0 });
+    if (eqCandidate && !seenWcids.has(eqCandidate.wcid)) {
+      seenWcids.add(eqCandidate.wcid);
+      seenNames.add(eqCandidate.name.toLowerCase());
+      inferred.push(eqCandidate);
+    }
+  }
+
+  return inferred.length >= 2 ? inferred : [];
+}
+
 /**
  * Ensure the best whitelisted weapon (plus shield or compatible ammo) is equipped for `target`.
  * No-ops immediately when the character has no whitelisted items for `style`, or when the same
@@ -887,8 +974,10 @@ export async function ensureOptimalCombatLoadout(
   signal?: AbortSignal,
 ): Promise<{ swapped: boolean; description?: string }> {
   const hasRelevantWeapons = session.loadout.weapons.some((w) => w.style === style);
-  const hasRelevantAmmo = style === "missile" && session.loadout.ammo.length > 0;
-  if (!hasRelevantWeapons && !hasRelevantAmmo) {
+  const hasWhitelistedAmmo = style === "missile" && session.loadout.ammo.length > 0;
+  // For missile style with no explicit ammo whitelist, still inspect inventory once per target
+  // profile so multiple carried elemental/physical arrow stacks auto-match creature weaknesses.
+  if (!hasRelevantWeapons && !hasWhitelistedAmmo && style !== "missile") {
     return { swapped: false };
   }
 
@@ -970,48 +1059,55 @@ export async function ensureOptimalCombatLoadout(
     }
   }
 
-  // 3. Optimal whitelisted ammo for missile style.
-  if (style === "missile" && session.loadout.ammo.length > 0) {
-    const equippedWcids = new Set<number>();
-    for (const eq of equipment.items) {
-      const isAmmoSlot = eq.slots.some((s) => /ammo/i.test(s));
-      if (!isAmmoSlot || !eq.name) continue;
-      const eqNameLower = eq.name.toLowerCase();
-      for (const a of session.loadout.ammo) {
-        if (a.name.toLowerCase() === eqNameLower) {
-          equippedWcids.add(a.wcid >>> 0);
-          availableWcids.add(a.wcid >>> 0);
+  // 3. Optimal ammo for missile style (explicit whitelist, or auto-discovered carried stacks).
+  if (style === "missile") {
+    const ammoPool =
+      session.loadout.ammo.length > 0
+        ? session.loadout.ammo
+        : discoverCarriedAmmo(ownedItems, equipment);
+
+    if (ammoPool.length > 0) {
+      const equippedWcids = new Set<number>();
+      for (const eq of equipment.items) {
+        const isAmmoSlot = eq.slots.some((s) => /ammo/i.test(s));
+        if (!isAmmoSlot || !eq.name) continue;
+        const eqNameLower = eq.name.toLowerCase();
+        for (const a of ammoPool) {
+          if (a.name.toLowerCase() === eqNameLower) {
+            equippedWcids.add(a.wcid >>> 0);
+            availableWcids.add(a.wcid >>> 0);
+          }
         }
       }
-    }
 
-    // If launchers aren't whitelisted (ammo-only whitelist), inspect the active launcher once for AmmoType + Prismatic inheritance.
-    const launcherMeta = bestWeapon
-      ? {
-          damageTypes: bestWeapon.damageTypes,
-          ...(bestWeapon.ammoType !== undefined ? { ammoType: bestWeapon.ammoType } : {}),
-        }
-      : await resolveEquippedLauncherMeta(client, equipment, session, signal);
+      // If launchers aren't whitelisted (ammo-only whitelist), inspect the active launcher once for AmmoType + Prismatic inheritance.
+      const launcherMeta = bestWeapon
+        ? {
+            damageTypes: bestWeapon.damageTypes,
+            ...(bestWeapon.ammoType !== undefined ? { ammoType: bestWeapon.ammoType } : {}),
+          }
+        : await resolveEquippedLauncherMeta(client, equipment, session, signal);
 
-    const bestAmmo = selectBestWhitelistedAmmo(session.loadout, intel, {
-      launcherAmmoType: launcherMeta?.ammoType,
-      launcherDamageTypes: launcherMeta?.damageTypes,
-      availableWcids,
-      equippedWcids,
-      failedWcids: session.failedAmmoWcids,
-    });
+      const bestAmmo = selectBestWhitelistedAmmo({ ...session.loadout, ammo: ammoPool }, intel, {
+        launcherAmmoType: launcherMeta?.ammoType,
+        launcherDamageTypes: launcherMeta?.damageTypes,
+        availableWcids,
+        equippedWcids,
+        failedWcids: session.failedAmmoWcids,
+      });
 
-    if (bestAmmo && !equippedWcids.has(bestAmmo.wcid >>> 0)) {
-      const stackGuid = guidByAmmoWcid.get(bestAmmo.wcid >>> 0);
-      if (stackGuid !== undefined) {
-        // Ammo top-up via equip-preferred may merge pack stacks into the existing ammo-slot GUID,
-        // so verify by ammo-slot name match in addition to GUID.
-        const ok = await equipItemAndVerify(client, stackGuid, bestAmmo.name, signal);
-        if (ok) {
-          actions.push(bestAmmo.name);
-          session.lastSwapAt = Date.now();
-        } else {
-          session.failedAmmoWcids.add(bestAmmo.wcid >>> 0);
+      if (bestAmmo && !equippedWcids.has(bestAmmo.wcid >>> 0)) {
+        const stackGuid = guidByAmmoWcid.get(bestAmmo.wcid >>> 0);
+        if (stackGuid !== undefined) {
+          // Ammo top-up via equip-preferred may merge pack stacks into the existing ammo-slot GUID,
+          // so verify by ammo-slot name match in addition to GUID.
+          const ok = await equipItemAndVerify(client, stackGuid, bestAmmo.name, signal);
+          if (ok) {
+            actions.push(bestAmmo.name);
+            session.lastSwapAt = Date.now();
+          } else {
+            session.failedAmmoWcids.add(bestAmmo.wcid >>> 0);
+          }
         }
       }
     }

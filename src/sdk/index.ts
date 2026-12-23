@@ -69,6 +69,7 @@ export {
   ensureOptimalCombatLoadout,
   type InspectedLoadoutItem,
   importLoadoutFromHudBars,
+  inferOwnedAmmoFromItem,
   inferSummonDamageTypes,
   inspectItemForLoadout,
   LOADOUT_NAMESPACE,
@@ -116,8 +117,10 @@ export {
 export {
   DEFAULT_SURVIVAL_CONFIG,
   evaluateSurvivalReflex,
+  healingKitTierRank,
   loadSurvivalResources,
   runSurvivalReflex,
+  SPRINT_SURVIVAL_CONFIG,
   type SurvivalConfig,
   type SurvivalResources,
 } from "./reflex.js";

@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SURVIVAL_CONFIG,
   evaluateSurvivalReflex,
+  healingKitTierRank,
+  loadSurvivalResources,
   runSurvivalReflex,
+  SPRINT_SURVIVAL_CONFIG,
   type SurvivalResources,
 } from "../src/sdk/reflex.js";
 import { makeInventoryItem, makeSelfView, makeSpellDef, makeTaskContext } from "./helpers.js";
@@ -116,5 +119,79 @@ describe("evaluateSurvivalReflex", () => {
     expect(third.acted).toBe(false);
     expect(resources.revitalizeSelfSpell).toBeNull();
     expect(command).toHaveBeenCalledTimes(2);
+  });
+
+  it("picks the highest-tier healing kit and falls back to stamina food for non-casters", async () => {
+    expect(healingKitTierRank("Peerless Healing Kit")).toBeGreaterThan(
+      healingKitTierRank("Treated Healing Kit"),
+    );
+    expect(healingKitTierRank("Treated Healing Kit")).toBeGreaterThan(
+      healingKitTierRank("Handy Healing Kit"),
+    );
+
+    const ctx = makeTaskContext({
+      client: {
+        getSpells: vi.fn().mockResolvedValue([]),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getInventory: vi.fn().mockResolvedValue({
+          containers: [
+            {
+              guid: 1,
+              items: [
+                makeInventoryItem({
+                  guid: 601,
+                  name: "Handy Healing Kit",
+                  category: "healing_kit",
+                }),
+                makeInventoryItem({
+                  guid: 602,
+                  name: "Treated Healing Kit",
+                  category: "healing_kit",
+                }),
+                makeInventoryItem({ guid: 603, name: "Apple", category: "consumable" }),
+              ],
+            },
+          ],
+          openWorldContainer: null,
+        }),
+      },
+    });
+
+    const resources = await loadSurvivalResources(ctx);
+    expect(resources.healingKit?.guid).toBe(602);
+    expect(resources.staminaPotion?.guid).toBe(603);
+
+    const sprintHeal = evaluateSurvivalReflex(
+      {
+        health: Math.floor(SPRINT_SURVIVAL_CONFIG.healThreshold * 100) - 5,
+        healthMax: 100,
+        stamina: 100,
+        staminaMax: 100,
+        mana: 100,
+        manaMax: 100,
+      },
+      resources,
+      SPRINT_SURVIVAL_CONFIG,
+    );
+    expect(sprintHeal.kind).toBe("use-item-on-self");
+
+    const sprintStam = evaluateSurvivalReflex(
+      {
+        health: 100,
+        healthMax: 100,
+        stamina: Math.floor(SPRINT_SURVIVAL_CONFIG.staminaThreshold * 100) - 5,
+        staminaMax: 100,
+        mana: 100,
+        manaMax: 100,
+      },
+      resources,
+      SPRINT_SURVIVAL_CONFIG,
+    );
+    expect(sprintStam.kind).toBe("use-consumable");
+    if (sprintStam.kind === "use-consumable") {
+      expect(sprintStam.reason).toBe("stamina");
+      expect(sprintStam.item.guid).toBe(603);
+    }
   });
 });

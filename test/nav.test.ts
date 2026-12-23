@@ -1262,6 +1262,7 @@ describe("nav helpers", () => {
   });
 
   it("openOrPickDoor returns false when use-entity times out without settling", async () => {
+    const getEntityDetail = vi.fn(async () => null);
     const ctx = makeTaskContext({
       client: {
         command: vi.fn(async () => ({
@@ -1270,9 +1271,30 @@ describe("nav helpers", () => {
           timedOut: true,
           outcome: undefined,
         })),
+        getEntityDetail,
       },
     });
     expect(await openOrPickDoor(ctx, 1234, "open-only")).toBe(false);
+    expect(getEntityDetail).toHaveBeenCalledWith(1234, undefined, ctx.signal);
+  });
+
+  it("openOrPickDoor returns true when use-entity times out but the door is already open", async () => {
+    const getEntityDetail = vi.fn(async () => ({
+      facts: { isOpen: true, blocksMovement: false },
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: false,
+          timedOut: true,
+          outcome: undefined,
+        })),
+        getEntityDetail,
+      },
+    });
+    expect(await openOrPickDoor(ctx, 1234, "open-only")).toBe(true);
+    expect(getEntityDetail).toHaveBeenCalledWith(1234, undefined, ctx.signal);
   });
 
   it("jumpOffDropLip previews before jumping and executes a single verified jump without wasted hops", async () => {
@@ -1815,5 +1837,74 @@ describe("nav helpers", () => {
     });
     expect(northDoor.result.reached).toBe(true);
     expect(northDoor.enteredNorthDoor).toBe(true);
+  });
+
+  it("escapeEdgeDrop probes indoor lateral ramp centerline and falls back to walk move-to when jump-to is rejected", async () => {
+    const rampCell = 0x01c60104;
+    const startPos = makeWorldPos(rampCell, 10.0, 20.0, 5.0);
+    const upcoming = [makeWorldPos(rampCell, 10.0, 10.0, 1.0)];
+    let rayCount = 0;
+
+    const { ctx, steerGoals } = createNavHarness({
+      startPos,
+      cells: [],
+      preview: (req) => {
+        if (req.kind === "raycast") {
+          rayCount = req.rays.length;
+          // Forward probes (indices 0, 1) miss or hit steep wall; lateral probe (index 2) hits
+          // the ramp centerline 1.0m below startPos.
+          return {
+            kind: "raycast" as const,
+            results: req.rays.map((ray, idx) =>
+              idx === 2 && ray.from
+                ? {
+                    hit: true,
+                    position: { ...ray.from, coords: { ...ray.from.coords, z: 4.0 } },
+                    normal: { x: 0, y: 0, z: 0.95 },
+                  }
+                : { hit: false, position: null, normal: null },
+            ),
+          };
+        }
+        if (req.kind === "jump-to") {
+          return {
+            kind: "jump-to" as const,
+            reachable: false,
+            landedPosition: null,
+            failureReason: "low-ceiling",
+          };
+        }
+        return { kind: "raycast" as const, results: [] };
+      },
+      onSteer: (goal, _corrId, setPos) => {
+        if (goal.kind === "move-to") {
+          setPos(goal.destination);
+        }
+      },
+      onPollEvents: (_pollIndex, corrId, seq) => ({
+        latestSeq: seq,
+        events: [
+          {
+            seq,
+            timestampMs: Date.now(),
+            topic: "movement" as const,
+            event: {
+              kind: "navigation-finished" as const,
+              finished: { correlationId: corrId, outcome: "arrived" as const },
+            },
+          },
+        ],
+      }),
+    });
+
+    const outcome = await escapeEdgeDrop(ctx, startPos, upcoming, 3.0);
+    expect(outcome).toBe("escaped");
+    // 2 forward probes (3.5m, 6.0m) + 2 indoor lateral centerline probes (±1.25m).
+    expect(rayCount).toBe(4);
+    expect(steerGoals).toHaveLength(1);
+    expect(steerGoals[0]).toMatchObject({
+      kind: "move-to",
+      gait: "walk",
+    });
   });
 });
