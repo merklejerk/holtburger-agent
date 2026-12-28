@@ -63,12 +63,17 @@ Holtburger Client (h3d / TUI Live API on localhost:<port>)
 
 Run `./bot tasks` to list all available core (`src/tasks/`) and gitignored bespoke (`local-tasks/`) tasks. Core tasks stay strictly general-purpose (no quest-specific scripts):
 
-- `travel` — Streaming receding-horizon navigation across outdoor terrain, Town Network portals, and indoor dungeon cells with configurable `--combat rush|defensive|clear`, `--doors open-and-pick|open-only|avoid`, and PVS target watching (`--seek-portal` / `--seek-entity`).
-- `combat` — Real-time magic, missile, and melee combat with concurrent move-while-casting (raycast circle-strafing, curved orbit arcs, LoS cover, pull-to-anchor), matching Elemental Vulnerability opening, and immunity rotation.
+- `travel` — Streaming receding-horizon navigation powered by Holtburger's unified 3D NavMesh across outdoor terrain, Town Network portals, and indoor dungeon cells with configurable `--combat rush|defensive|clear`, `--doors open-and-pick|open-only|avoid`, `--key <guid>`, `--allow-jump` / `--max-drop <m>`, chained arrival actions (`--then open|use|loot`), and PVS target watching (`--seek-portal` / `--seek-entity`).
+- `combat` — Real-time magic, missile, and melee combat with concurrent move-while-casting/shooting, ramp-aware 2-pass LoS, WCID weakness & loadout swapping (`./bot loadout`), summoning essence deployment & `Encapsulated Spirit` recharge, and immunity rotation.
 - `buff` — Self or ally buffing with active-enchantment refresh filtering, skill-margin checks, and component shortfall reporting.
-- `loot` — Corpse looting with `--rares` (using `isRare`), `--match <name>`, and `--own` corpse recovery.
+- `loot` — Corpse looting with `--valuable` (pipelined appraisal obeying `character/loot-rules.json` for cloaks, cantrips, summoning essences, and value/burden), `--rares`, `--match <name>`, `--own` corpse recovery, and automatic quest-timer skip tracking.
 - `follow` — Follow a player or fellowship leader with optional `--heal` support.
 - `craft` — Item-on-item crafting, salvaging (`--salvage`), and vendor component restocking (`--restock`).
+
+## Tactical + Strategist Progression Loop & Indexed Game Knowledge
+
+- **Topology A (Tactical Parent + Async Read-Only Strategist):** The parent coding agent stays parked on `./bot wait` for fast real-time orchestration, while spawning an async read-only stronger-model Strategist subagent (guided by [`STRATEGIST.md`](STRATEGIST.md)) on cold-start, periodic check-ins (`strategist-checkin-due`), or tactical struggle (`./bot escalate-strategist`). Strategist analyzes raw `.bot/sessions/*.jsonl` logs + live character/gear snapshots via `./bot strategist context` and writes durable `strategy`, `build`, and `loot-rules` documents via `./bot strategist set ...`. Tactical applies `build` XP targets deterministically via `./bot spend-xp [--dry-run]` (respecting DAT `maxRanks`).
+- **Two-Tier Game Knowledge:** [`GAME_KNOWLEDGE.md`](GAME_KNOWLEDGE.md) stays compact (~500–700 words) for always-active silent/irreversible footguns and links to greppable on-demand topic manuals under [`knowledge/`](knowledge/) (`combat-and-magic.md`, `dungeons-and-travel.md`, `gear-and-economy.md`, `progression-and-builds.md`).
 
 ## Fellowship Multiplayer Security Boundary
 
