@@ -23,6 +23,7 @@ import {
 import { offsetOutdoorPosition, resolveCellFloorPosition } from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
+  formatOverwhelmedVerdict,
   loadSurvivalResources,
   runSurvivalReflex,
   SPRINT_SURVIVAL_CONFIG,
@@ -33,7 +34,9 @@ import {
   formatHexId,
   formatOutdoorCoords,
   isIndoorLandblock,
+  landblockBlock,
   outdoorGlobalXY,
+  TOWN_NETWORK_BLOCK,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -98,6 +101,7 @@ export type EscalationCode =
   | "portal-rejected"
   | "path-unreachable"
   | "pinned-by-hostiles"
+  | "overwhelmed"
   | "target-not-found"
   | "unexpected-teleport"
   | "stuck";
@@ -293,6 +297,8 @@ function escalationCodeForReason(reason: string): EscalationCode {
       return "path-unreachable";
     case "blocked-by-hostiles":
       return "pinned-by-hostiles";
+    case "overwhelmed":
+      return "overwhelmed";
     case "teleported":
     case "unexpected-teleport":
       return "unexpected-teleport";
@@ -487,7 +493,10 @@ async function buildAndEmitEscalation(
   const hostilesSuffix = nav.blockingGuids?.length
     ? ` [hostiles: ${nav.blockingGuids.map(formatHexId).join(", ")}]`
     : "";
-  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${doorSuffix}${hostilesSuffix}`;
+  const overwhelmedSuffix = nav.overwhelmedVerdict
+    ? ` [${formatOverwhelmedVerdict(nav.overwhelmedVerdict)}]`
+    : "";
+  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${doorSuffix}${hostilesSuffix}${overwhelmedSuffix}`;
 
   await escalateWithPayload(
     ctx,
@@ -500,12 +509,13 @@ async function buildAndEmitEscalation(
 }
 
 const HOSTILE_STANCE_SCAN_RADIUS_M = 30;
-const COMBAT_WEAPON_SLOT_RE = /melee-weapon|two-handed|missile-weapon|caster|wand/i;
+/** Known safe indoor hub landblocks (Town Network 0x0007) where peace mode is fine without scanning hostiles. */
+const SAFE_INDOOR_HUB_BLOCKS = new Set<number>([TOWN_NETWORK_BLOCK]);
 
 /**
- * Raise active combat stance when traversing or fleeing near living hostiles so we do not eat
- * Peace Mode's defense penalty while moving past monsters. Stays in peace mode in safe hubs/towns
- * or when no combat weapon/caster is equipped.
+ * Raise active combat stance when traversing or fleeing in a dungeon or near living hostiles so we
+ * never eat Peace Mode's defense penalty while moving past monsters. Even unarmed, `melee` stance
+ * grants full Melee Defense.
  */
 async function ensureHostileCombatStance(
   ctx: TaskContext,
@@ -514,27 +524,32 @@ async function ensureHostileCombatStance(
   const self = knownSelf ?? (await ctx.client.getSelf(ctx.signal).catch(() => null));
   if (self?.combatMode !== "peace") return;
 
-  const monsters = await ctx.client
-    .getEntities(
-      {
-        category: "monster",
-        maxDistance: HOSTILE_STANCE_SCAN_RADIUS_M,
-        limit: 12,
-        worldOnly: true,
-      },
-      ctx.signal,
-    )
-    .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
   const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
-  const threatened = indoor
-    ? hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)
-    : monsters.some((m) => m.isHostile && !m.isDead);
+  const inDungeon =
+    indoor &&
+    self.position != null &&
+    !SAFE_INDOOR_HUB_BLOCKS.has(landblockBlock(self.position.landblockId));
+
+  let threatened = inDungeon;
+  if (!threatened) {
+    const monsters = await ctx.client
+      .getEntities(
+        {
+          category: "monster",
+          maxDistance: HOSTILE_STANCE_SCAN_RADIUS_M,
+          limit: 12,
+          worldOnly: true,
+        },
+        ctx.signal,
+      )
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+    threatened = indoor
+      ? hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)
+      : monsters.some((m) => m.isHostile && !m.isDead);
+  }
   if (!threatened) return;
 
   const equipment = await ctx.client.getEquipment(ctx.signal).catch(() => ({ items: [] }));
-  const hasWeapon = equipment.items.some((i) => i.slots.some((s) => COMBAT_WEAPON_SLOT_RE.test(s)));
-  if (!hasWeapon) return;
-
   const style = inferCombatStyle(self, equipment);
   await ensureCombatMode(ctx, self.combatMode, style, 2_000).catch(() => {});
 }
@@ -719,6 +734,14 @@ export async function traverse(
         ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
         timing: snapshotTiming(),
       };
+    }
+
+    // Rapid HP burst or stamina collapse under fire -> break away to safety first so we don't
+    // freeze in standby surrounded by mobs while the Brain decides whether to peel or retreat.
+    if (nav.reason === "overwhelmed" && policy.combat !== "flee") {
+      await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false, survivalConfig }).catch((err) => {
+        if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
+      });
     }
 
     // Inline autonomous resolution of `blocked-by-hostiles` under policy budget (`flee` never stops to fight).

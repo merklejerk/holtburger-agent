@@ -4,7 +4,10 @@ Navigation, dungeon puzzle mechanics, world travel hubs, and NPC/vendor interact
 
 ## Dungeons & Indoor Mechanics
 
-- **Sprint Past Mobs:** Full-clearing dungeons is slow and rarely needed. Sprint past mobs (`--combat rush`), break aggro around corners, and only fight doorway blockers or lethal threats.
+- **Rush vs. Peel & Clear (Threat-Aware Dungeon Pacing):**
+  - `--combat rush` is only safe when you out-stat/buff the dungeon enough to survive glancing blows and leash aggro cleanly.
+  - When monsters carve off large chunks of HP or drain Stamina rapidly (especially solo/unbuffed or on corpse runs), **do NOT `--combat rush` a mob train onto your objective**: pull/peel 1–2 mobs at a time around corners (`--combat clear` or staged room clears), edge forward, and retreat/abandon the dungeon if 1–2 mobs still shred your vitals.
+  - For corpse runs, prefer atomic `travel ... --then loot-own` (after clearing or working off heavy Vitae) so there is zero standby gap between arriving and looting.
 - **Locked Doors:**
   - Appraise before picking (`lockpicking.difficulty` / `successPercent`). Difficulty 700–800+ quest doors are effectively unpickable and require a key or lever.
   - Unlocked quest/timed doors often auto-relock in ~20–30s—open and step through immediately before pausing so you never waste a finite key charge.
@@ -21,7 +24,8 @@ Navigation, dungeon puzzle mechanics, world travel hubs, and NPC/vendor interact
 
 ## World Travel & Hubs
 
-- **Town Network & Hubs:** Four wings (Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S) cover most mainland towns, but remote POIs need housing portals, dungeon shortcuts, or overland runs. Marketplace spawn has no Town Network portal or NPC vendors (`/lifestone` or town hubs first).
+- **Town Network & Hubs (PVS Wing Isolation):** Four wings (Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S) cover most mainland towns, **and each wing is PVS-isolated**—portals in other wings (e.g., Sanamar in Annex) do not spawn until you walk toward the central hub/target wing (`travel --to <town>` sweeps wings automatically). Remote POIs need housing portals, dungeon shortcuts, or overland runs. Marketplace spawn has no Town Network portal or NPC vendors (`/lifestone` or town hubs first).
+- **Portal Gem Cast Times:** Reusable recall gems (e.g., `Facility Hub Portal Gem`) run a ~3s cast animation and are **not** instant panic buttons inside a mob train; single-use consumable portal gems bought from NPCs are consumed on use and fire near-instantly. `/lifestone` and `/marketplace` are ~15s+ rooting channels (out-of-combat only).
 - **Facility Hub Portals:** Talk (`use-entity`) to the adjacent **Warden** to flag before using wing portals (level-gated, caps out at level 50).
 - **Lifestone Ties:** Tie `/lifestone` near your active hunting hub (not a starter town 40 clicks away) so a death never turns into a 10-minute overland trek.
 - **Portal Drops & Water:** Portals often drop 4–6m from a return portal—sidestep first. Shallow shoreline water is wadeable; deep water blocks movement.

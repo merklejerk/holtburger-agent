@@ -24,10 +24,13 @@ import {
   unpinchOutdoorStart,
 } from "./nav-primitives.js";
 import {
+  formatOverwhelmedVerdict,
   loadSurvivalResources,
+  type OverwhelmedVerdict,
   runSurvivalReflex,
   SPRINT_SURVIVAL_CONFIG,
   type SurvivalConfig,
+  VitalVelocityTracker,
 } from "./reflex.js";
 import {
   distance3d,
@@ -37,6 +40,7 @@ import {
   outdoorGlobalXY,
   toUint32,
   worldDistance,
+  worldDistance2d,
 } from "./spatial.js";
 import type { TaskContext } from "./task-runtime.js";
 
@@ -77,8 +81,8 @@ export const OUTDOOR_SLOPE_TIERS: readonly (number | null)[] = [
 ];
 /** Proximity threshold for mid-leg `entities_lifecycle` portal detour replans (h3d enforces actual portal clearance via `avoidPortals: true`). */
 export const OUTDOOR_PORTAL_AVOID_RADIUS = 7.5;
-/** Slightly wider than one 24m AC terrain quad so replans route around the entire steep face. */
-const OUTDOOR_STEEP_AVOID_RADIUS = 26.0;
+/** Covers one 24m AC terrain quad while staying within Live API's [0.5, 25] avoidPositions radius limit. */
+const OUTDOOR_STEEP_AVOID_RADIUS = 25.0;
 const MAX_AVOID_OUTDOOR_POSITIONS = 16;
 const HORIZON_PREPLAN_DISTANCE_M = 14;
 const OUTDOOR_HORIZON_PREPLAN_DISTANCE_M = 30;
@@ -174,6 +178,7 @@ export interface NavigateResult {
     | "arrived"
     | "spotted-target"
     | "teleported"
+    | "overwhelmed"
     | "no-path"
     | BlockedDoorReason
     | "blocked-by-hostiles"
@@ -186,6 +191,8 @@ export interface NavigateResult {
   finalDistance: number | null;
   /** Matched world entity when `reason === "spotted-target"`. */
   spottedEntity?: LiveApiSchemas["EntitySummary"];
+  /** Vital burn-rate verdict when `reason === "overwhelmed"`. */
+  overwhelmedVerdict?: OverwhelmedVerdict;
   /** Structured h3d `PathFailureReason` when `reason === "no-path"`. */
   engineFailureReason?: PathFailureReason;
   /** Living hostile GUIDs crowding the player when `reason === "blocked-by-hostiles"`. */
@@ -271,6 +278,10 @@ interface NavRuntimeState {
   lastProgressPos: LiveApiSchemas["WorldPosition"];
   lastProgressAt: number;
   stagnantReplans: number;
+  /** Sliding-window vital burn-rate tracker to abort lethal pushes before death. */
+  velocityTracker: VitalVelocityTracker;
+  lastHealth: number | null;
+  lastStanceCheckAt: number;
 }
 
 interface NavRunState {
@@ -563,9 +574,18 @@ function recordPreTeleportPos(
   state.runtime.lastKnownPos = pos;
 }
 
+/** Distance to a navigation goal: 3D indoors, horizontal XY outdoors (per h3d `follow-path` contract). */
+function destDistance(
+  a: LiveApiSchemas["WorldPosition"],
+  b: LiveApiSchemas["WorldPosition"],
+  indoor: boolean,
+): number | null {
+  return indoor ? worldDistance(a, b) : worldDistance2d(a, b);
+}
+
 function teleportedResult(state: NavRunState): NavigateResult {
   const distBeforeTeleport = state.runtime.lastKnownPos
-    ? worldDistance(state.runtime.lastKnownPos, state.route.destination)
+    ? destDistance(state.runtime.lastKnownPos, state.route.destination, state.route.indoor)
     : null;
   const enteredTargetPortal =
     state.cfg.teleportedIsSuccess &&
@@ -667,7 +687,9 @@ async function handleDoorLeg(
           return finalizeResult(state, {
             reached: false,
             reason: "stuck",
-            finalDistance: afterPos ? worldDistance(afterPos, state.route.destination) : distNow,
+            finalDistance: afterPos
+              ? destDistance(afterPos, state.route.destination, state.route.indoor)
+              : distNow,
           });
         }
         return "replan";
@@ -707,7 +729,9 @@ function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState
   // `follow-path` doesn't double-count `arrivalDistance` and stop well short of the counter.
   const finalWp = seg[seg.length - 1];
   const endpointOffset =
-    isOverallFinal && finalWp ? (worldDistance(finalWp, state.route.destination) ?? 0) : 0;
+    isOverallFinal && finalWp
+      ? (destDistance(finalWp, state.route.destination, state.route.indoor) ?? 0)
+      : 0;
   const segArrival = isOverallFinal
     ? Math.max(0.75, state.cfg.arrivalDistance - endpointOffset)
     : endsAtDrop
@@ -824,7 +848,7 @@ async function tryProactivePortalDetour(
     ) {
       continue;
     }
-    const dToGoal = worldDistance(portal.position, state.route.destination);
+    const dToGoal = destDistance(portal.position, state.route.destination, state.route.indoor);
     if (dToGoal !== null && dToGoal <= 5.0) continue;
     if (!isOutdoorPointNearPath(portal.position, activePolyline, OUTDOOR_PORTAL_AVOID_RADIUS)) {
       continue;
@@ -939,7 +963,9 @@ async function handleSteerFailure(
   state: NavRunState,
 ): Promise<NavigateResult | "replan"> {
   const afterPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
-  const afterDist = afterPos ? worldDistance(afterPos, state.route.destination) : null;
+  const afterDist = afterPos
+    ? destDistance(afterPos, state.route.destination, state.route.indoor)
+    : null;
   const moved = afterPos ? (worldDistance(cursor.segStartPos, afterPos) ?? 0) : 0;
 
   state.runtime.incidents.push({
@@ -1203,6 +1229,7 @@ async function executePathLeg(
     cursor.window = computeSegmentWindow(cursor.leg, cursor.idx, state);
     cursor.preplannedThisSeg = false;
     let spottedEntity: LiveApiSchemas["EntitySummary"] | null = null;
+    let overwhelmedVerdict: OverwhelmedVerdict | null = null;
 
     state.runtime.steps++;
     const legStartMs = Date.now();
@@ -1220,6 +1247,50 @@ async function executePathLeg(
         watchEntities: true,
         onTick: async (midSelf, { sawEntityEvent }): Promise<SteerTickDirective> => {
           recordPreTeleportPos(state, midSelf.position);
+
+          // Mid-run peace-mode protection: if taking hits while still in peace mode (e.g., started
+          // at a quiet portal drop before encountering hostiles), immediately raise the equipped
+          // combat stance non-blocking so we don't eat peace-mode defense penalties or stall onTick.
+          const tookHit =
+            state.runtime.lastHealth !== null && midSelf.health < state.runtime.lastHealth - 2;
+          state.runtime.lastHealth = midSelf.health;
+          const tickNow = Date.now();
+          if (
+            midSelf.combatMode === "peace" &&
+            tookHit &&
+            tickNow - state.runtime.lastStanceCheckAt >= 2_500
+          ) {
+            state.runtime.lastStanceCheckAt = tickNow;
+            const combatMode = state.cfg.survivalResources.preferredCombatMode ?? "melee";
+            await ctx.client
+              .command(
+                { kind: "set-combat-mode", mode: combatMode },
+                { until: "accepted" },
+                ctx.signal,
+              )
+              .catch(() => {});
+          }
+
+          if (!state.cfg.ignoreHostileBlockers) {
+            const verdict = state.runtime.velocityTracker.record(midSelf, tickNow);
+            if (verdict) {
+              overwhelmedVerdict = verdict;
+              ctx.beat?.(
+                "reflex",
+                `Overwhelmed mid-travel (${formatOverwhelmedVerdict(verdict)})`,
+                {
+                  reason: verdict.reason,
+                  hpDropPct: verdict.hpDropPct,
+                  stamDropPct: verdict.stamDropPct,
+                  hpPct: verdict.hpPct,
+                  stamPct: verdict.stamPct,
+                  windowMs: verdict.windowMs,
+                },
+              );
+              return { kind: "stop" };
+            }
+          }
+
           const survival = await runSurvivalReflex(
             ctx,
             midSelf,
@@ -1278,6 +1349,19 @@ async function executePathLeg(
       waypoints: cursor.window.seg.length,
     });
 
+    if (overwhelmedVerdict) {
+      return finalizeResult(state, {
+        reached: false,
+        reason: "overwhelmed",
+        overwhelmedVerdict,
+        finalDistance: destDistance(
+          state.runtime.lastKnownPos ?? selfPos,
+          state.route.destination,
+          state.route.indoor,
+        ),
+      });
+    }
+
     if (spottedEntity) {
       return spottedResult(state, spottedEntity);
     }
@@ -1307,7 +1391,11 @@ async function executePathLeg(
           return finalizeResult(state, {
             reached: false,
             reason: "stuck",
-            finalDistance: worldDistance(selfPos, state.route.destination),
+            finalDistance: destDistance(
+              state.runtime.lastKnownPos ?? selfPos,
+              state.route.destination,
+              state.route.indoor,
+            ),
           });
         }
         if (dropOutcome === "descended") {
@@ -1436,6 +1524,9 @@ export async function navigateToPosition(
       lastProgressPos: initialSelf.position,
       lastProgressAt: Date.now(),
       stagnantReplans: 0,
+      velocityTracker: new VitalVelocityTracker(),
+      lastHealth: initialSelf.health,
+      lastStanceCheckAt: 0,
     },
   };
 
@@ -1467,7 +1558,7 @@ export async function navigateToPosition(
       return teleportedResult(state);
     }
     state.runtime.lastKnownPos = self.position;
-    const distNow = worldDistance(self.position, state.route.destination);
+    const distNow = destDistance(self.position, state.route.destination, state.route.indoor);
     const sameIndoorCell =
       !state.route.indoor ||
       toUint32(self.position.landblockId) === toUint32(state.route.destination.landblockId);
@@ -1660,12 +1751,13 @@ export async function navigateToPosition(
     if (leg.isFinal) {
       const endSelf = await ctx.client.getSelf(ctx.signal);
       const finalDist = endSelf.position
-        ? worldDistance(endSelf.position, state.route.destination)
+        ? destDistance(endSelf.position, state.route.destination, state.route.indoor)
         : null;
       const finalZDelta = endSelf.position
         ? Math.abs(endSelf.position.coords.z - state.route.destination.coords.z)
         : 0;
       if (
+        state.route.indoor &&
         finalDist !== null &&
         finalDist > Math.max(state.cfg.arrivalDistance + 2.0, 4.0) &&
         finalZDelta > 2.0
@@ -1681,7 +1773,7 @@ export async function navigateToPosition(
 
   const endSelf = await ctx.client.getSelf(ctx.signal);
   const finalDist = endSelf.position
-    ? worldDistance(endSelf.position, state.route.destination)
+    ? destDistance(endSelf.position, state.route.destination, state.route.indoor)
     : null;
   return finalizeResult(state, { reached: false, reason: "max-steps", finalDistance: finalDist });
 }

@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { BotPausedError, LiveApiError } from "../src/sdk/client.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
   evaluateSurvivalReflex,
   healingKitTierRank,
   loadSurvivalResources,
+  MIN_STAMINA_FOR_HEALING_KIT,
   runSurvivalReflex,
   SPRINT_SURVIVAL_CONFIG,
   type SurvivalResources,
+  VitalVelocityTracker,
 } from "../src/sdk/reflex.js";
 import { makeInventoryItem, makeSelfView, makeSpellDef, makeTaskContext } from "./helpers.js";
 
@@ -193,5 +196,201 @@ describe("evaluateSurvivalReflex", () => {
       expect(sprintStam.reason).toBe("stamina");
       expect(sprintStam.item.guid).toBe(603);
     }
+  });
+
+  it("skips healingKit when stamina is exhausted so stamina food fires first, while preserving retries when stamina is ok", () => {
+    const resources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: makeInventoryItem({
+        guid: 701,
+        name: "Treated Healing Kit",
+        category: "healing_kit",
+      }),
+      healthPotion: null,
+      manaPotion: null,
+      staminaPotion: makeInventoryItem({
+        guid: 702,
+        name: "Bowl of Black-Eyed Peas",
+        category: "consumable",
+      }),
+      hasCasterEquipped: false,
+    };
+
+    // Exhausted (stamina < MIN_STAMINA_FOR_HEALING_KIT) -> must eat stamina food instead of looping on kit.
+    const exhaustedDecision = evaluateSurvivalReflex(
+      {
+        health: 30,
+        healthMax: 200,
+        stamina: MIN_STAMINA_FOR_HEALING_KIT - 1,
+        staminaMax: 200,
+        mana: 100,
+        manaMax: 100,
+      },
+      resources,
+      SPRINT_SURVIVAL_CONFIG,
+    );
+    expect(exhaustedDecision.kind).toBe("use-consumable");
+    if (exhaustedDecision.kind === "use-consumable") {
+      expect(exhaustedDecision.reason).toBe("stamina");
+      expect(exhaustedDecision.item.guid).toBe(702);
+    }
+
+    // With stamina available, low HP immediately uses healingKit on repeated calls (RNG retry friendly).
+    const okStamSelf = {
+      health: 30,
+      healthMax: 200,
+      stamina: MIN_STAMINA_FOR_HEALING_KIT + 20,
+      staminaMax: 200,
+      mana: 100,
+      manaMax: 100,
+    };
+    expect(evaluateSurvivalReflex(okStamSelf, resources, SPRINT_SURVIVAL_CONFIG).kind).toBe(
+      "use-item-on-self",
+    );
+    expect(evaluateSurvivalReflex(okStamSelf, resources, SPRINT_SURVIVAL_CONFIG).kind).toBe(
+      "use-item-on-self",
+    );
+  });
+});
+
+describe("VitalVelocityTracker", () => {
+  it("ignores a manageable single hit from full HP but triggers on lethal HP burst or stamina collapse under fire", () => {
+    const tracker = new VitalVelocityTracker();
+    // Single 35% crit from 100% -> 65% stays above hpBurstDropFrac & ceiling -> no abort.
+    expect(
+      tracker.record({ health: 200, healthMax: 200, stamina: 200, staminaMax: 200 }, 1000),
+    ).toBeNull();
+    expect(
+      tracker.record({ health: 130, healthMax: 200, stamina: 190, staminaMax: 200 }, 2000),
+    ).toBeNull();
+
+    // Another big chunk inside the 4s window drops total to 45% (-55% HP in 2s) -> hp-burst!
+    const burst = tracker.record(
+      { health: 90, healthMax: 200, stamina: 160, staminaMax: 200 },
+      3000,
+    );
+    expect(burst?.reason).toBe("hp-burst");
+    expect(burst?.hpDropPct).toBeGreaterThanOrEqual(50);
+
+    // Full-HP caster converting Stamina-to-Mana after a small 10% chip hit (HP 85%) does NOT false-trigger.
+    tracker.reset();
+    expect(
+      tracker.record({ health: 190, healthMax: 200, stamina: 100, staminaMax: 200 }, 5_000),
+    ).toBeNull();
+    expect(
+      tracker.record({ health: 170, healthMax: 200, stamina: 20, staminaMax: 200 }, 7_000),
+    ).toBeNull();
+
+    // Stamina collapse under attack (HP drops to 70% [-20%], Stamina plunges from 50% to 10% in 2s).
+    tracker.reset();
+    expect(
+      tracker.record({ health: 180, healthMax: 200, stamina: 100, staminaMax: 200 }, 10_000),
+    ).toBeNull();
+    const collapse = tracker.record(
+      { health: 140, healthMax: 200, stamina: 20, staminaMax: 200 },
+      12_000,
+    );
+    expect(collapse?.reason).toBe("stamina-collapse");
+    expect(collapse?.stamPct).toBe(10);
+  });
+});
+
+describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
+  it("recognizes Bowl of Black-Eyed Peas as stamina food while rejecting Lead Pea spell components", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getSpells: vi.fn(async () => []),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [
+            {
+              guid: 1,
+              items: [
+                makeInventoryItem({ guid: 901, name: "Lead Pea", category: "consumable" }),
+                makeInventoryItem({
+                  guid: 902,
+                  name: "Bowl of Black-Eyed Peas",
+                  category: "consumable",
+                }),
+              ],
+            },
+          ],
+        })),
+        getEquipment: vi.fn(async () => ({
+          items: [{ guid: 950, name: "Orb of the Bunny", slots: ["caster"] }],
+        })),
+        getSelfSheet: vi.fn(async () => null),
+      },
+    });
+    const res = await loadSurvivalResources(ctx);
+    expect(res.staminaPotion?.guid).toBe(902);
+    expect(res.preferredCombatMode).toBe("magic");
+  });
+
+  it("rethrows pause errors, preserves healingKit on 409 busy, and clears it on 404 missing", async () => {
+    const mkRes = (): SurvivalResources => ({
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: makeInventoryItem({
+        guid: 801,
+        name: "Treated Healing Kit",
+        category: "healing_kit",
+      }),
+      healthPotion: null,
+      manaPotion: null,
+      staminaPotion: null,
+      hasCasterEquipped: false,
+    });
+    const lowSelf = makeSelfView({
+      health: 40,
+      healthMax: 200,
+      stamina: 100,
+      staminaMax: 200,
+    });
+
+    // 409 busy must keep healingKit intact.
+    const res409 = mkRes();
+    const ctx409 = makeTaskContext({
+      client: {
+        command: vi.fn(async () => {
+          throw new LiveApiError(409, "busy", "You're too busy!");
+        }),
+      },
+    });
+    expect((await runSurvivalReflex(ctx409, lowSelf, res409, SPRINT_SURVIVAL_CONFIG)).acted).toBe(
+      false,
+    );
+    expect(res409.healingKit?.guid).toBe(801);
+
+    // 404 missing/depleted clears healingKit cleanly.
+    const res404 = mkRes();
+    const ctx404 = makeTaskContext({
+      client: {
+        command: vi.fn(async () => {
+          throw new LiveApiError(404, "not-found", "Item not found");
+        }),
+      },
+    });
+    expect((await runSurvivalReflex(ctx404, lowSelf, res404, SPRINT_SURVIVAL_CONFIG)).acted).toBe(
+      false,
+    );
+    expect(res404.healingKit).toBeNull();
+
+    // BotPausedError must propagate instead of being swallowed.
+    const resPause = mkRes();
+    const ctxPause = makeTaskContext({
+      client: {
+        command: vi.fn(async () => {
+          throw new BotPausedError(["client-paused"]);
+        }),
+      },
+    });
+    await expect(
+      runSurvivalReflex(ctxPause, lowSelf, resPause, SPRINT_SURVIVAL_CONFIG),
+    ).rejects.toBeInstanceOf(BotPausedError);
+    expect(resPause.healingKit?.guid).toBe(801);
   });
 });

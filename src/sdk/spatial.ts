@@ -153,6 +153,9 @@ export function outdoorGlobalXY(pos: LiveApiSchemas["WorldPosition"]): { x: numb
   return { x: bx * LANDBLOCK_SIZE_M + pos.coords.x, y: by * LANDBLOCK_SIZE_M + pos.coords.y };
 }
 
+/** Landblock ID for Town Network (4 PVS-isolated wings: Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S). */
+export const TOWN_NETWORK_BLOCK = 0x0007_0000;
+
 /**
  * Compute approximate distance between two WorldPositions.
  * Converts outdoor landblock offsets (192m per landblock) when both positions are outdoor;
@@ -162,11 +165,24 @@ export function worldDistance(
   a: LiveApiSchemas["WorldPosition"],
   b: LiveApiSchemas["WorldPosition"],
 ): number | null {
+  const d2d = worldDistance2d(a, b);
+  return d2d === null ? null : Math.hypot(d2d, a.coords.z - b.coords.z);
+}
+
+/**
+ * Compute horizontal XY distance between two WorldPositions, ignoring Z elevation.
+ * Matches h3d's outdoor `follow-path` arrival check when `outdoor-coords` returns a
+ * non-resident placeholder `coords.z` (e.g. `0.0`).
+ */
+export function worldDistance2d(
+  a: LiveApiSchemas["WorldPosition"],
+  b: LiveApiSchemas["WorldPosition"],
+): number | null {
   const blockA = landblockBlock(a.landblockId);
   const blockB = landblockBlock(b.landblockId);
 
   if (blockA === blockB) {
-    return distance3d(a.coords, b.coords);
+    return Math.hypot(a.coords.x - b.coords.x, a.coords.y - b.coords.y);
   }
 
   if (isIndoorLandblock(a.landblockId) || isIndoorLandblock(b.landblockId)) {
@@ -175,10 +191,7 @@ export function worldDistance(
 
   const ga = outdoorGlobalXY(a);
   const gb = outdoorGlobalXY(b);
-  const dx = ga.x - gb.x;
-  const dy = ga.y - gb.y;
-  const dz = a.coords.z - b.coords.z;
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  return Math.hypot(ga.x - gb.x, ga.y - gb.y);
 }
 
 /** Format an unsigned 32-bit AC identifier (landblockId, cellId, or entity GUID) as 4-byte uppercase hex (`0xXXXXXXXX`). */

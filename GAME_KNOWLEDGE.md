@@ -17,9 +17,10 @@ Always-loaded survival cheat-sheet of **silent, irreversible, or instant-death**
 - **Equipped-Item Appraisal Includes Active Buffs:** Appraising equipped weapons/armor returns **buffed** stats (active item spells + wielder auras). Never compare raw equipped numbers against unbuffed backpack loot without normalizing out castable buffs—see `knowledge/gear-and-economy.md`.
 - **`vendor-trade` `sells` Sells Whole Stacks:** Always split multi-unit stacks (e.g., Trade Notes) first via `inventory` `split` and sell `outcome.createdItem.guid`.
 - **Open World Container Blocks Spells & Recalls:** Close `openWorldContainer` before casting or recalling (`"You're too busy!"`).
-- **Never `/lifestone` or `/marketplace` Under Fire:** Both run a ~15s+ rooting channel that blocks fighting/healing and breaks on damage or movement.
+- **Never `/lifestone` or `/marketplace` Under Fire (and Reusable Portal Gems Are Not Instant):** `/lifestone` and `/marketplace` run a ~15s+ rooting channel that breaks on damage/movement. Reusable portal gems (e.g., `Facility Hub Portal Gem`) still have a ~3s cast where a mob train can kill you; only single-use consumable portal gems sold by NPCs fire near-instantly.
+- **Buffs Are Make-or-Break:** Full buffs (`Impenetrability`, `Banes`, `Melee Defense`, `Blood Drinker`, attributes) represent ~30–50+ effective levels of survivability. Unbuffed solo characters cannot blindly run nominal-level dungeons designed around buffed players.
 - **Edge Guard Requires `jump-to`:** Walking/running cannot cross drops `>= 1.2m` (`normal.z < 0.664`); never retry forward run/drive pulses on `edge-drop`.
-- **Vitae Breaks Wield & Cast Thresholds:** Death stacks Vitae up to **-40% to all attributes & skills**, silently un-meeting weapon/armor/spell requirements and causing death spirals.
+- **Vitae Death Spiral & Sunk-Cost Corpse Runs:** Death stacks Vitae up to **-40% to all attributes & skills**, silently breaking wield/cast checks. Work off heavy Vitae (`>= 10%`) on safe content before re-entering lethal dungeons—never throw body after body at a mob-packed corpse.
 - **Zero-Mana Gear Turns Off Silently:** Enchanted armor/cantrips stop working at `0` mana—recharge worn gear periodically with a `Mana Stone`.
 - **`Attuned` Disposal:** `Attuned` items cannot be dropped or traded; dispose of unsellable ones via a `Town Crier` or `Mana Stone` drain.
 

@@ -12,6 +12,8 @@ End-of-Retail character progression mechanics, leveling bands, attribute/skill f
 
 ## Level-Band Progression Milestones
 
+**Buff-Coverage Calibration:** Wiki level bands assume buffed players (buff bots or trained Creature/Item/Life self-buffs). On pure solo servers without buff bots, an unbuffed character has far lower effective defense and mitigation—prioritize training self-buff schools early and step down 15–25+ levels of dungeon difficulty until buffs are active.
+
 Always verify exact quest prerequisites, min/max level gates, and repeat timers (`20h`/`6d`/`20d`/`27d`) via `asheron.fandom.com/api.php` before traveling:
 
 | Level Band  | Primary XP & Gear Signposts                                                                                                                                                                                                               | Key Traps / Gates                                                                                                                   |

@@ -17,9 +17,12 @@ import {
 } from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
+  formatOverwhelmedVerdict,
+  inferEquipmentCombatMode,
   loadSurvivalResources,
   runSurvivalReflex,
   type SurvivalConfig,
+  VitalVelocityTracker,
 } from "./reflex.js";
 import { distance2d, formatHexId, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
 import { extractSkillLevels, filterSpellsBySkill, pickBestSpell } from "./spell-helpers.js";
@@ -383,21 +386,7 @@ export function inferCombatStyle(
   if (self.combatMode === "melee" || self.combatMode === "missile" || self.combatMode === "magic") {
     return self.combatMode;
   }
-
-  // Prefer decoded EquipMask slot names over item-name regexes (avoids e.g. melee Quarterstaff -> magic).
-  const slots = new Set(equipment.items.flatMap((i) => i.slots.map((s) => s.toLowerCase())));
-  if (slots.has("missile-weapon")) return "missile";
-  if (slots.has("caster") || slots.has("wand")) return "magic";
-  if (slots.has("melee-weapon") || slots.has("two-handed")) return "melee";
-
-  const names = equipment.items.map((i) => (i.name ?? "").toLowerCase()).join(" ");
-  if (/bow|crossbow|atlatl|dart|throwing/i.test(names)) {
-    return "missile";
-  }
-  if (/wand|orb|staff|scepter|focus/i.test(names)) {
-    return "magic";
-  }
-  return "melee";
+  return inferEquipmentCombatMode(equipment);
 }
 
 export interface EngageCombatOptions {
@@ -1966,6 +1955,7 @@ export async function engageCombat(
   let stallDetails: EngageCombatResult["stallDetails"];
   const fleeOnOverwhelmed = options.fleeOnOverwhelmed === true;
   const maxActiveAttackers = options.maxActiveAttackers ?? DEFAULT_FLEE_ATTACKER_THRESHOLD;
+  const velocityTracker = new VitalVelocityTracker();
   ctx.hud.setProgress([`${cfg.hudPrefix}Style: **${style}**`, "Scanning for hostiles..."]);
 
   while (!ctx.signal.aborted) {
@@ -2077,6 +2067,25 @@ export async function engageCombat(
         (e) => e.isTargetingSelf || recentAttackers.has(e.guid),
       );
       if (fleeOnOverwhelmed) {
+        const velocityVerdict = velocityTracker.record(self);
+        if (velocityVerdict) {
+          fleeReason = velocityVerdict.reason === "stamina-collapse" ? "exhausted" : "overwhelmed";
+          exitReason = "flee-needed";
+          ctx.beat?.(
+            "combat",
+            `Overwhelmed (${formatOverwhelmedVerdict(velocityVerdict)}; ${activeAttackers.length} attackers)`,
+            {
+              trigger: velocityVerdict.reason,
+              hpDropPct: velocityVerdict.hpDropPct,
+              stamDropPct: velocityVerdict.stamDropPct,
+              hpPct: velocityVerdict.hpPct,
+              stamPct: velocityVerdict.stamPct,
+              windowMs: velocityVerdict.windowMs,
+              attackers: activeAttackers.length,
+            },
+          );
+          break;
+        }
         const hasStaminaRecovery = Boolean(
           survivalResources.revitalizeSelfSpell || survivalResources.staminaPotion,
         );
@@ -2231,6 +2240,7 @@ export async function engageCombat(
       }
     } catch (err) {
       if (err instanceof PausedInterruptedError) {
+        velocityTracker.reset();
         continue;
       }
       if (err instanceof LiveApiError && /busy/i.test(err.message)) {

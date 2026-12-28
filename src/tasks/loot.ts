@@ -17,6 +17,7 @@ import {
   runSurvivalReflex,
   type SurvivalResources,
   type TaskContext,
+  worldDistance,
 } from "../sdk/index.js";
 
 /** Minimum time a corpse loot window stays open so viewers can see it without delaying multi-item loots. */
@@ -323,6 +324,66 @@ export async function openAndLootWorldContainer(
     pickedNames,
     skippedNames,
   };
+}
+
+/**
+ * Atomically locate and loot all own corpses within `maxRange` (used by `travel --then loot-own`
+ * so there is zero standby pause between reaching a corpse room and looting).
+ */
+export async function lootOwnCorpsesNearby(
+  ctx: TaskContext,
+  maxRange = 25,
+): Promise<{ corpsesLooted: number; itemsLooted: number; pickedNames: string[] }> {
+  const self = await ctx.client.getSelf(ctx.signal);
+  const selfName = (self.name ?? "").trim().toLowerCase();
+  if (!selfName) {
+    return { corpsesLooted: 0, itemsLooted: 0, pickedNames: [] };
+  }
+  const corpses = await findNearbyCorpses(ctx, { maxRange, ownOnly: true, selfName });
+  let corpsesLooted = 0;
+  let itemsLooted = 0;
+  const pickedNames: string[] = [];
+
+  for (let i = 0; i < corpses.length; i++) {
+    const corpse = corpses[i] as LiveApiSchemas["EntitySummary"];
+    await ctx.checkpoint();
+    let dist = corpse.distanceToSelf ?? Number.POSITIVE_INFINITY;
+    if (i > 0 && corpse.position) {
+      const curSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      dist = curSelf?.position
+        ? (worldDistance(curSelf.position, corpse.position) ?? Number.POSITIVE_INFINITY)
+        : Number.POSITIVE_INFINITY;
+    }
+    if (dist > 3.5) {
+      const nav = await navigateToEntity(ctx, corpse.guid, {
+        arrivalDistance: 2.5,
+        maxSteps: 10,
+        doorPolicy: "open-only",
+      });
+      if (!nav.reached) continue;
+    }
+    try {
+      const res = await openAndLootWorldContainer(ctx, corpse.guid, corpse.name);
+      if (res.opened) {
+        corpsesLooted++;
+        itemsLooted += res.itemsLooted;
+        pickedNames.push(...res.pickedNames);
+      }
+    } catch (err) {
+      if (
+        err instanceof PausedInterruptedError ||
+        err instanceof BotPausedError ||
+        ctx.signal.aborted
+      ) {
+        throw err;
+      }
+      if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  return { corpsesLooted, itemsLooted, pickedNames };
 }
 
 /**

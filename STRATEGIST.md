@@ -23,21 +23,28 @@ You own **meta-progression**: build roadmaps, XP/skill-credit allocation, gear &
 
 Run through every item before writing updated directives:
 
-1. **Struggle & Pace Analysis (Raw JSONL since `lastReviewedTs`):**
-   - Look for deaths, repeated `ActionCancelled` / combat stalls, fleeing loops, nav escalations (`blocked-by-door`, `edge-drop`, `node-budget-exceeded`), repeated quest-timer or `You're too busy!` errors, and low XP/kill cadence.
-   - Distinguish **tactical/harness bugs** (call out in `notes` for Tactical/owner) from **meta problems** (under-leveled gear, wrong hunting zone, missing buffs/supplies, unspent XP).
-2. **XP, Skill Credits & `maxRanks` (`sheet`):**
+1. **Struggle, Damage Rate & Pace Analysis (Raw JSONL since `lastReviewedTs`):**
+   - Look for deaths, `overwhelmed` vital-velocity aborts (rapid HP burst or Stamina collapse under fire), repeated `ActionCancelled` / combat stalls, fleeing loops, nav escalations (`blocked-by-door`, `edge-drop`, `node-budget-exceeded`), repeated quest-timer or `You're too busy!` errors, and low XP/kill cadence.
+   - Distinguish **tactical/harness bugs** (call out in `notes` for Tactical/owner) from **meta/survivability problems** (outmatched dungeon, missing buffs, under-leveled gear, untrained weapon, Vitae penalty, unspent XP).
+2. **Buff Coverage & Effective-Power Reality Check (`enchantments`, `sheet`, `worldNotes`):**
+   - **Buffs are make-or-break in Asheron's Call** (~30–50+ effective levels of mitigation and DPS). Never judge dungeon readiness by nominal character level alone—evaluate **effective buffed power** (`worldNotes` buff-bot availability + live `enchantments` + trained Creature/Item/Life schools + Vitae %).
+   - If buff bots exist, direct Tactical to keep buffs active and rebuff after death/dispel.
+   - If **pure solo & unbuffed** (no buff bots and no trained buff schools), treat unlocking self-buffs (`Creature` + `Item` + `Life`, permanent buff gems, high-AL cantrip gear) as P0 progression, and **deliberately step down 15–25+ levels of combat/dungeon difficulty** until real buffs are online. If raw logs show `overwhelmed` bursts or repeat deaths, drop to safer content immediately rather than pushing nominal-level quests.
+3. **Vitae-First & Anti-Sunk-Cost Corpse Policy:**
+   - When Vitae is significant (`>= 10%`), prioritize **burning off Vitae on safe outdoor/lower-tier targets or safe quest XP BEFORE re-entering a lethal dungeon**.
+   - Never direct Tactical to rush a mob train into a lethal corpse room. Weigh what is actually on the corpse (replaceable vendor armor/pyreals vs. irreplaceable gear) against the risk of stacking `-25%/-30%` Vitae: either clear slowly by peeling 1–2 mobs at a time once at `0%` Vitae and properly geared/buffed, or explicitly **postpone/abandon** low-value corpse recovery until stronger.
+4. **XP, Skill Credits & `maxRanks` (`sheet`):**
    - Check `level.unspentXp` and `level.unspentSkillPoints`.
    - Prioritize parent attributes before raw vitals or expensive high-rank skills (`knowledge/progression-and-builds.md`), clamping every `targetRanks` cleanly against `maxRanks`.
    - Maintain a short/medium/long-term `skillCreditPlan` respecting the 70-credit specialization cap.
-3. **Equipped Gear vs. Level & Backpack Upgrades (`equipment` + `inventory`):**
-   - Flag outdated gear (e.g., starter/Pathwarden armor or low-tier weapons well below current level, missing armor slots, missing cloak, un-upgraded healing kit tier).
+5. **Equipped Gear vs. Level & Backpack Upgrades (`equipment` + `inventory`):**
+   - Flag untrained weapon/shield mismatches, outdated gear (e.g., starter/Pathwarden armor or low-tier weapons well below current level), missing armor slots, missing cloak, or un-upgraded healing kit tier.
    - **Remember the buffed equipped-item trap:** `equipment` appraisals include active item spells and wielder buffs (`knowledge/gear-and-economy.md`). Normalize out castable item buffs before comparing equipped items against unbuffed backpack loot (`cantrips`, `cloaks`, `weapons`, `sets`).
    - Check item mana / Mana Stone availability, ammo + fletching bundles, spell components/foci, and burden headroom (`< 0.90`).
-4. **Level-Band Objective & Milestones:**
-   - Verify the current hunting zone or quest arc still fits the character's level band (e.g., don't linger in Facility Hub quests past their cap; flag `Summoning_Mastery` at lv 50, `Aetheria_Quest` at 75/150/225, `Augmentations` at 125+, `Societies` at 180+, `Luminance` at 200+).
+6. **Level-Band Objective & Milestones:**
+   - Verify the current hunting zone or quest arc fits the character's **effective buffed power** and level band (e.g., don't linger in Facility Hub quests past their cap; flag `Summoning_Mastery` at lv 50, `Aetheria_Quest` at 75/150/225, `Augmentations` at 125+, `Societies` at 180+, `Luminance` at 200+).
    - Confirm active `/lifestone` tie is near the hunting hub and Vitae is not threatening wield/cast thresholds.
-5. **Loot Policy Alignment (`loot-rules`):**
+7. **Loot Policy Alignment (`loot-rules`):**
    - Adjust `minValuePerBurden`, `maxBurden`, `keepPatterns`, and `skipPatterns` to match current economy, crafting ingredients (fletching/alchemy/salvage), and quest items.
 
 ## Exact Output Schemas (`./bot strategist set ...`)

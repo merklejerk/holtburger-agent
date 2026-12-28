@@ -1,10 +1,11 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
+import { BotPausedError, LiveApiError } from "./client.js";
 import {
   extractSkillLevels,
   filterSpellsBySkill,
   getOwnedInventoryItems,
 } from "./spell-helpers.js";
-import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
+import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 
 export interface SurvivalConfig {
   /** Trigger healing when `health / healthMax` drops below this fraction. */
@@ -35,10 +36,127 @@ export const SPRINT_SURVIVAL_CONFIG: SurvivalConfig = {
   safeHealthForManaConversion: 0.85,
 };
 
+/**
+ * Minimum stamina required before attempting a healing kit. Below this threshold AC deterministically
+ * rejects kits with "You're Exhausted!" for 0 HP; skipping kits lets stamina food / Revitalize run
+ * first while keeping immediate RNG retries whenever stamina is available.
+ */
+export const MIN_STAMINA_FOR_HEALING_KIT = 10;
+
+export interface VitalVelocityConfig {
+  /** Sliding observation window in milliseconds (default `4_000`). */
+  windowMs: number;
+  /** Peak-to-current HP fraction drop inside `windowMs` signaling burst lethality (default `0.45`). */
+  hpBurstDropFrac: number;
+  /** Maximum current HP fraction for an HP burst to trigger `overwhelmed` (default `0.55`). */
+  hpBurstCeilingFrac: number;
+  /** Stamina fraction drop inside `windowMs` under active HP loss signaling exhaustion collapse (default `0.25`). */
+  stamCollapseDropFrac: number;
+  /** Current Stamina fraction at or below which rapid drain becomes a 0-stamina death cliff (default `0.15`). */
+  stamCollapseFloorFrac: number;
+  /** Minimum concurrent HP drop inside `windowMs` confirming stamina drain is under attack (default `0.10`). */
+  stamCollapseMinHpDropFrac: number;
+  /** Maximum current HP fraction for stamina collapse so full-HP casters using Stamina-to-Mana don't false-trigger (default `0.75`). */
+  stamCollapseHpCeilingFrac: number;
+}
+
+export const DEFAULT_VITAL_VELOCITY_CONFIG: VitalVelocityConfig = {
+  windowMs: 4_000,
+  hpBurstDropFrac: 0.45,
+  hpBurstCeilingFrac: 0.55,
+  stamCollapseDropFrac: 0.25,
+  stamCollapseFloorFrac: 0.15,
+  stamCollapseMinHpDropFrac: 0.1,
+  stamCollapseHpCeilingFrac: 0.75,
+};
+
+export interface OverwhelmedVerdict {
+  reason: "hp-burst" | "stamina-collapse";
+  hpDropPct: number;
+  stamDropPct: number;
+  hpPct: number;
+  stamPct: number;
+  windowMs: number;
+}
+
+/** Format an `OverwhelmedVerdict` into a concise single-line summary for HUD beats and escalations. */
+export function formatOverwhelmedVerdict(v: OverwhelmedVerdict): string {
+  return `${v.reason}: -${v.hpDropPct}% HP / -${v.stamDropPct}% Stam in ${(v.windowMs / 1000).toFixed(1)}s, now ${v.hpPct}% HP / ${v.stamPct}% Stam`;
+}
+
+interface VitalSample {
+  ts: number;
+  hpFrac: number;
+  stamFrac: number;
+}
+
+/**
+ * Sliding-window vital burn-rate detector. Catches lethal burst damage and stamina collapse under
+ * fire before static thresholds or delayed deaths catch up.
+ */
+export class VitalVelocityTracker {
+  private readonly cfg: VitalVelocityConfig;
+  private samples: VitalSample[] = [];
+
+  constructor(config?: Partial<VitalVelocityConfig>) {
+    this.cfg = { ...DEFAULT_VITAL_VELOCITY_CONFIG, ...config };
+  }
+
+  reset(): void {
+    this.samples = [];
+  }
+
+  record(
+    self: Pick<LiveApiSchemas["SelfView"], "health" | "healthMax" | "stamina" | "staminaMax">,
+    nowMs = Date.now(),
+  ): OverwhelmedVerdict | null {
+    const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
+    const stamFrac = self.staminaMax > 0 ? self.stamina / self.staminaMax : 1;
+    const cutoff = nowMs - this.cfg.windowMs;
+    this.samples = this.samples.filter((s) => s.ts >= cutoff);
+    this.samples.push({ ts: nowMs, hpFrac, stamFrac });
+
+    if (this.samples.length < 2) {
+      return null;
+    }
+
+    let peakHp = hpFrac;
+    let peakStam = stamFrac;
+    for (const s of this.samples) {
+      if (s.hpFrac > peakHp) peakHp = s.hpFrac;
+      if (s.stamFrac > peakStam) peakStam = s.stamFrac;
+    }
+    const hpDrop = Math.max(0, peakHp - hpFrac);
+    const stamDrop = Math.max(0, peakStam - stamFrac);
+    const oldest = this.samples[0] as VitalSample;
+    const elapsedMs = Math.max(1, nowMs - oldest.ts);
+
+    const hpBurst = hpDrop >= this.cfg.hpBurstDropFrac && hpFrac <= this.cfg.hpBurstCeilingFrac;
+    const stamCollapse =
+      stamFrac <= this.cfg.stamCollapseFloorFrac &&
+      stamDrop >= this.cfg.stamCollapseDropFrac &&
+      hpDrop >= this.cfg.stamCollapseMinHpDropFrac &&
+      hpFrac <= this.cfg.stamCollapseHpCeilingFrac;
+
+    if (!hpBurst && !stamCollapse) {
+      return null;
+    }
+
+    return {
+      reason: hpBurst ? "hp-burst" : "stamina-collapse",
+      hpDropPct: Math.round(hpDrop * 100),
+      stamDropPct: Math.round(stamDrop * 100),
+      hpPct: Math.round(hpFrac * 100),
+      stamPct: Math.round(stamFrac * 100),
+      windowMs: elapsedMs,
+    };
+  }
+}
+
 const DRINK_CONSUMABLE_RE = /potion|elixir|draught|tincture|brew|tonic|tea/i;
 const STAMINA_FOOD_RE =
-  /stew|pie|bread|cake|apple|meat|fish|ration|cheese|sausage|jerky|biscuit|cookie|bacon|ham|steak|chicken|pork|beef|cabbage/i;
-const NON_CONSUMABLE_NAME_RE = /scarab|taper|pea|stone|shard|gem|scroll|key|ring|amulet/i;
+  /stew|pie|bread|cake|apple|meat|fish|ration|cheese|sausage|jerky|biscuit|cookie|bacon|ham|steak|chicken|pork|beef|cabbage|bowl|soup|peas|grapes|water|ale|beer|wine/i;
+const NON_CONSUMABLE_NAME_RE = /scarab|taper|\bpea\b|stone|shard|gem|scroll|key|ring|amulet/i;
 
 const HEALING_KIT_TIERS: readonly [RegExp, number][] = [
   [/\bpeerless\b/i, 100],
@@ -84,8 +202,30 @@ export interface SurvivalResources {
   manaPotion: LiveApiSchemas["InventoryItemView"] | null;
   staminaPotion: LiveApiSchemas["InventoryItemView"] | null;
   hasCasterEquipped: boolean;
+  /** Active combat stance matching currently equipped weapon (`melee`, `missile`, or `magic`). */
+  preferredCombatMode?: "melee" | "missile" | "magic";
   /** Per-vital circuit breaker tracking consecutive casts that produced no vital gain. */
   noProgressTracker?: Partial<Record<"heal" | "stamina" | "mana", ReflexNoProgressEntry>>;
+}
+
+/**
+ * Infer active combat stance (`melee` | `missile` | `magic`) from equipped gear slots/names.
+ * Shared by `inferCombatStyle` and mid-travel stance recovery so casters and archers never
+ * attempt a rejected `melee` stance switch.
+ */
+export function inferEquipmentCombatMode(
+  equipment: LiveApiSchemas["EquipmentView"],
+): "melee" | "missile" | "magic" {
+  // Prefer decoded EquipMask slot names over item-name regexes (avoids e.g. melee Quarterstaff -> magic).
+  const slots = new Set(equipment.items.flatMap((i) => i.slots.map((s) => s.toLowerCase())));
+  if (slots.has("missile-weapon")) return "missile";
+  if (slots.has("caster") || slots.has("wand")) return "magic";
+  if (slots.has("melee-weapon") || slots.has("two-handed")) return "melee";
+
+  const names = equipment.items.map((i) => (i.name ?? "").toLowerCase()).join(" ");
+  if (/bow|crossbow|atlatl|dart|throwing/i.test(names)) return "missile";
+  if (/wand|orb|staff|scepter|focus/i.test(names)) return "magic";
+  return "melee";
 }
 
 export type SurvivalDecision =
@@ -140,7 +280,11 @@ export function evaluateSurvivalReflex(
     if (resources.healthPotion) {
       return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
     }
-    if (resources.healingKit) {
+    // Healing kits cost stamina and deterministically fail ("You're Exhausted!") at 0 stamina;
+    // when stamina is critically low, fall through to stamina food/Revitalize first so we don't
+    // deadlock in an exhaustion loop. When stamina is sufficient, kits retry RNG fails immediately.
+    const hasKitStamina = self.staminaMax <= 0 || self.stamina >= MIN_STAMINA_FOR_HEALING_KIT;
+    if (resources.healingKit && hasKitStamina) {
       return { kind: "use-item-on-self", item: resources.healingKit, reason: "heal" };
     }
   }
@@ -264,6 +408,7 @@ export async function loadSurvivalResources(ctx: TaskContext): Promise<SurvivalR
     manaPotion,
     staminaPotion,
     hasCasterEquipped,
+    preferredCombatMode: inferEquipmentCombatMode(equipment),
   };
 }
 
@@ -364,15 +509,32 @@ export async function runSurvivalReflex(
     }
 
     case "use-item-on-self": {
-      const res = await ctx.client.command(
-        { kind: "use-item", source: decision.item.guid, target: self.guid },
-        nonBlocking ? { until: "accepted" } : { until: "settled", timeoutMs: 5_000 },
-        ctx.signal,
-      );
-      if (!res.accepted) return { acted: false };
-      const action = `used ${decision.item.name}`;
-      emitReflexBeat(action);
-      return { acted: true, action };
+      try {
+        const res = await ctx.client.command(
+          { kind: "use-item", source: decision.item.guid, target: self.guid },
+          nonBlocking ? { until: "accepted" } : { until: "settled", timeoutMs: 5_000 },
+          ctx.signal,
+        );
+        if (!res.accepted) return { acted: false };
+        const action = `used ${decision.item.name}`;
+        emitReflexBeat(action);
+        return { acted: true, action };
+      } catch (err) {
+        if (
+          err instanceof PausedInterruptedError ||
+          err instanceof BotPausedError ||
+          ctx.signal.aborted
+        ) {
+          throw err;
+        }
+        // Only drop depleted/missing kits (400/404); transient 409 busy/timeout preserves the kit.
+        if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
+          if (resources.healingKit?.guid === decision.item.guid) {
+            resources.healingKit = null;
+          }
+        }
+        return { acted: false };
+      }
     }
 
     case "use-consumable": {
@@ -386,11 +548,20 @@ export async function runSurvivalReflex(
         const action = `consumed ${decision.item.name}`;
         emitReflexBeat(action);
         return { acted: true, action };
-      } catch {
-        // Clear unusable consumables (e.g. depleted or misclassified items) instead of crashing the task.
-        if (decision.reason === "heal") resources.healthPotion = null;
-        else if (decision.reason === "mana") resources.manaPotion = null;
-        else resources.staminaPotion = null;
+      } catch (err) {
+        if (
+          err instanceof PausedInterruptedError ||
+          err instanceof BotPausedError ||
+          ctx.signal.aborted
+        ) {
+          throw err;
+        }
+        // Only clear depleted/unusable consumables (400/404); transient errors keep the item.
+        if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
+          if (decision.reason === "heal") resources.healthPotion = null;
+          else if (decision.reason === "mana") resources.manaPotion = null;
+          else resources.staminaPotion = null;
+        }
         return { acted: false };
       }
     }

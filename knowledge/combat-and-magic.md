@@ -11,14 +11,14 @@ Detailed combat, magic, summoning, and survival rules for Asheron's Call (End-of
 ## Stamina, Peace Mode & Vitae
 
 - **Stamina (`Attributes#Stamina`, `Combat`):**
-  - Attacking, evading, healing, jumping, and crafting all burn Stamina.
-  - At `0` Stamina, **Melee and Missile Defense drop to `0`**, attacks fail, and weapon skill takes `-50%`.
+  - Attacking, evading, **being attacked**, healing, jumping, and crafting all burn Stamina. Eating stamina food while surrounded by hard-hitting mobs will be drained again within seconds unless you disengage or thin the pack.
+  - At `0` Stamina, **Melee and Missile Defense drop to `0`**, attacks fail, healing kits fail deterministically (`"You're Exhausted!"`), and weapon skill takes `-50%`. Note that healing kits with Stamina available still fail via RNG (more often at low HP), so retrying a non-exhausted heal fail immediately is normal.
   - Carry stamina food/potions (non-casters) or `Revitalize` (casters).
-- **Peace Mode:** Drops defense posture to its lowest—stay in combat stance around hostiles and only enter `peace` briefly for NPC `give` turn-ins, corpse looting, or lockpicking.
-- **Vitae Death Spiral (`Vitae`):**
+- **Peace Mode:** Drops defense posture to its lowest—stay in combat stance around hostiles (even unarmed `melee` stance grants full Melee Defense) and only enter `peace` briefly for NPC `give` turn-ins, corpse looting, or lockpicking.
+- **Vitae Death Spiral & Corpse Recovery (`Vitae`):**
   - Death adds Vitae penalty (stacking up to **-40% to all attributes and skills**) and drops highest-value unbonded items.
-  - Vitae can silently drop skills/attributes below weapon wield requirements, armor/cantrip Arcane Lore checks, or spell-cast skill thresholds—causing repeat deaths if you charge straight back in.
-  - Recover your corpse safely, re-equip/verify gear activation, and work off heavy Vitae on safer targets or quest XP before resuming lethal rooms.
+  - Vitae silently drops skills/attributes below weapon wield requirements, armor/cantrip Arcane Lore checks, or spell-cast skill thresholds—and slashes Defense, causing repeat deaths if you charge straight back in.
+  - **Never rush a mob train onto a corpse under heavy Vitae (`>= 10%`).** Burn off Vitae on safe targets/quests first, verify weapon skill and armor coverage, and either peel 1–2 mobs at a time to clear your way in or postpone/abandon low-value corpse recovery until stronger.
 
 ## Ammunition Burden & Fletching (`Arrow`, `Fletching`)
 
@@ -35,6 +35,6 @@ Detailed combat, magic, summoning, and survival rules for Asheron's Call (End-of
 ## Foci, Buffs, Dispels & Recalls
 
 - **School Foci:** `Verdancy` (Life), `Strife` (War), `Shadow` (Void), `Artifice` (Item), and `Enchantment` (Creature) replace taper/scarab components. Item-school recalls require `Foci of Artifice` + Item Magic skill.
-- **Buffs & Dispels:** Buffs drive most survivability, damage, and wield checks (item buffs like `Blood Drinker` / `Impenetrability` live on equipped items, not player enchantments). If stripped by enemy Dispel or a dispel floor trap, stop pushing and rebuff immediately.
-- **Non-Mage Buff Options:** Characters without Creature/Item/Life trained rely on permanent self-buff gems (e.g., `Blackmoor's Favor`), healing kits + stamina food, player buff bots (in multiplayer hubs), or eventually training buff schools.
-- **Recalls Under Fire:** `/lifestone` and `/marketplace` take zero components but run a long rooting channel (~15s+) that locks you in place unable to fight or heal and breaks on damage or movement. Never use them as a mid-combat escape—clear/break LoS and aggro first, or take a world portal.
+- **Buffs & Dispels (Make-or-Break Power Gap):** Full buffs (`Impenetrability`, `Banes`, `Melee Defense`, `Blood Drinker`, attribute VI–VIIIs) are worth **30–50+ effective levels** of survivability and DPS (item buffs live on equipped items, not player enchantments). A nominal-level dungeon that is easy with buff bots can be lethal solo without buffs—if unbuffed solo, step down content difficulty until self-buffs are trained, and if stripped by enemy Dispel or a dispel floor trap, stop pushing and rebuff immediately.
+- **Non-Mage Buff Options:** Characters without Creature/Item/Life trained rely on permanent self-buff gems (e.g., `Blackmoor's Favor`), healing kits + stamina food, player buff bots (in multiplayer hubs), or training Creature/Item/Life for solo play.
+- **Recalls Under Fire:** `/lifestone` and `/marketplace` run a long rooting channel (~15s+) that breaks on damage or movement—never rely on recalls as an escape hatch under fire (see `knowledge/dungeons-and-travel.md` for portal-gem cast times and escape routing).

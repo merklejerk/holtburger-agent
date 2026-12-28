@@ -95,8 +95,8 @@ export type InboxEvent =
       ts: number;
       kind: "strategist-checkin-due";
       source: { kind: "system" };
-      /** Trigger reason: cold-start bootstrap, passive clock cadence, town-hub arrival, or escalation. */
-      reason: "cold-start" | "cadence" | "town-hub" | "escalated";
+      /** Trigger reason: cold-start bootstrap, passive clock cadence, death/Vitae loss, or escalation. */
+      reason: "cold-start" | "cadence" | "death" | "escalated";
       detail?: string;
       /** Last raw session JSONL timestamp reviewed by the Strategist (`0` if never reviewed). */
       lastReviewedTs: number;

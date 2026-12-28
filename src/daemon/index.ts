@@ -7,6 +7,7 @@ import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
 import { createStateStore } from "../sdk/state.js";
 import {
   buildStrategistBrief,
+  type StrategistTriggerReason,
   tryLoadBuildDocument,
   tryLoadStrategyDocument,
 } from "../sdk/strategy.js";
@@ -130,9 +131,62 @@ async function main(): Promise<void> {
     suppressUntil: 0,
     inFlight: false,
   };
+  const deathTracker: DeathEscalationState = {
+    recentCount: 0,
+    lastDeathAt: 0,
+    lastNudgeAt: 0,
+  };
+  let activeCharacterGuid: number | null = null;
+
+  const resetCharacterSessionTrackers = (nextGuid: number | null): void => {
+    if (nextGuid === activeCharacterGuid) return;
+    activeCharacterGuid = nextGuid;
+    deathTracker.recentCount = 0;
+    deathTracker.lastDeathAt = 0;
+    deathTracker.lastNudgeAt = 0;
+    standbyDefense.lastHealth = null;
+    coldStartNudged = false;
+  };
+
+  const pushStrategistCheckin = (
+    reason: StrategistTriggerReason,
+    detail: string,
+    now: number,
+  ): void => {
+    const store = createStateStore({
+      identity: {
+        worldName: liveBridge.info?.worldName ?? null,
+        characterName: liveBridge.self?.name ?? liveBridge.info?.characterName ?? null,
+        characterGuid: liveBridge.self?.guid ?? liveBridge.info?.characterGuid ?? null,
+      },
+    });
+    const strategy = tryLoadStrategyDocument(store);
+    const build = tryLoadBuildDocument(store);
+    const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
+    const sessionFile = sessionLog.getStatus().filePath;
+    lastStrategistCheckinAt = Math.max(lastStrategistCheckinAt, now);
+    coldStartNudged = true;
+    inbox.push({
+      kind: "strategist-checkin-due",
+      source: { kind: "system" },
+      reason,
+      detail,
+      lastReviewedTs,
+      sessionFile,
+      prompt: buildStrategistBrief({
+        reason,
+        detail,
+        sessionFile,
+        lastReviewedTs,
+        hasStrategy: strategy !== null,
+        hasBuild: build !== null,
+      }),
+    });
+  };
 
   const liveBridge = new LiveApiBridge(apiUrl, client, {
     onConnected: (info) => {
+      resetCharacterSessionTrackers(info.characterGuid ?? null);
       hud.setCapabilities(info.capabilities);
       void (async () => {
         if (info.automationPaused) {
@@ -163,7 +217,10 @@ async function main(): Promise<void> {
         supervisor,
         hud,
         standbyDefense,
+        deathTracker,
         sessionLog,
+        pushStrategistCheckin,
+        resetCharacterSessionTrackers,
       );
     },
   });
@@ -187,6 +244,7 @@ async function main(): Promise<void> {
     },
     onStrategistTriggered: (atMs: number) => {
       lastStrategistCheckinAt = Math.max(lastStrategistCheckinAt, atMs);
+      deathTracker.lastNudgeAt = Math.max(deathTracker.lastNudgeAt, atMs);
       coldStartNudged = true;
     },
     onShutdown: async () => {
@@ -194,9 +252,9 @@ async function main(): Promise<void> {
     },
   });
 
-  // Passive Strategist cadence timer (default 30 min; zero rigid death/error thresholds).
-  // Emits a single cold-start nudge after 60s if no strategy/build exists yet and Tactical
-  // hasn't already initiated a Strategist review.
+  // Passive Strategist cadence timer (default 30 min; death/Vitae escalations are handled
+  // separately on `combat-feedback` death events). Emits a single cold-start nudge after 60s
+  // if no strategy/build exists yet and Tactical hasn't already initiated a Strategist review.
   const cadenceEnv = Number(process.env.HOLTBURGER_STRATEGIST_CADENCE_MS ?? "");
   const strategistCadenceMs =
     Number.isFinite(cadenceEnv) && cadenceEnv >= 0 ? cadenceEnv : 30 * 60_000;
@@ -222,29 +280,13 @@ async function main(): Promise<void> {
           const build = tryLoadBuildDocument(store);
           const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
           const now = Date.now();
-          const sessionFile = sessionLog.getStatus().filePath;
 
           if (!coldStartNudged && strategy === null && build === null) {
-            coldStartNudged = true;
-            lastStrategistCheckinAt = now;
-            const detail =
-              "No strategy or build roadmap saved yet for this character; run initial meta review";
-            inbox.push({
-              kind: "strategist-checkin-due",
-              source: { kind: "system" },
-              reason: "cold-start",
-              detail,
-              lastReviewedTs,
-              sessionFile,
-              prompt: buildStrategistBrief({
-                reason: "cold-start",
-                detail,
-                sessionFile,
-                lastReviewedTs,
-                hasStrategy: false,
-                hasBuild: false,
-              }),
-            });
+            pushStrategistCheckin(
+              "cold-start",
+              "No strategy or build roadmap saved yet for this character; run initial meta review",
+              now,
+            );
             return;
           }
 
@@ -252,24 +294,11 @@ async function main(): Promise<void> {
           if (now - baseline < strategistCadenceMs) {
             return;
           }
-          lastStrategistCheckinAt = now;
-          const detail = `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`;
-          inbox.push({
-            kind: "strategist-checkin-due",
-            source: { kind: "system" },
-            reason: "cadence",
-            detail,
-            lastReviewedTs,
-            sessionFile,
-            prompt: buildStrategistBrief({
-              reason: "cadence",
-              detail,
-              sessionFile,
-              lastReviewedTs,
-              hasStrategy: strategy !== null,
-              hasBuild: build !== null,
-            }),
-          });
+          pushStrategistCheckin(
+            "cadence",
+            `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`,
+            now,
+          );
         }, 60_000)
       : null;
   strategistTimer?.unref();
@@ -318,6 +347,16 @@ interface StandbyDefenseState {
   inFlight: boolean;
 }
 
+interface DeathEscalationState {
+  recentCount: number;
+  lastDeathAt: number;
+  lastNudgeAt: number;
+}
+
+const DEATH_DEDUPE_MS = 3_000;
+const DEATH_WINDOW_MS = 15 * 60_000;
+const DEATH_NUDGE_COOLDOWN_MS = 3 * 60_000;
+
 async function handleLiveApiEvent(
   envelope: LiveApiSchemas["ApiEventEnvelope"],
   client: LiveApiClient,
@@ -326,7 +365,10 @@ async function handleLiveApiEvent(
   supervisor: TaskSupervisor,
   hud: HudController,
   standbyDefense: StandbyDefenseState,
+  deathTracker: DeathEscalationState,
   sessionLog: SessionRecorder,
+  pushStrategistCheckin: (reason: StrategistTriggerReason, detail: string, now: number) => void,
+  resetCharacterSessionTrackers: (nextGuid: number | null) => void,
 ): Promise<void> {
   const event = envelope.event;
   sessionLog.recordLiveApiEvent(envelope, bridge.getSelfSummary(), bridge.self?.position ?? null);
@@ -496,7 +538,58 @@ async function handleLiveApiEvent(
       return;
     }
 
+    case "combat-feedback": {
+      const detail = event.detail;
+      if (detail.kind !== "victim-notification" && detail.kind !== "player-killed") {
+        return;
+      }
+      // `player-killed` is a world broadcast for any nearby player death; only count self deaths.
+      const selfGuid = bridge.self?.guid ?? bridge.info?.characterGuid ?? null;
+      if (
+        detail.kind === "player-killed" &&
+        (selfGuid === null || detail.victimId >>> 0 !== selfGuid >>> 0)
+      ) {
+        return;
+      }
+      const now = Date.now();
+      // AC emits both victim-notification and player-killed for a single death; dedupe within 3s.
+      if (now - deathTracker.lastDeathAt < DEATH_DEDUPE_MS) {
+        return;
+      }
+      deathTracker.recentCount =
+        now - deathTracker.lastDeathAt <= DEATH_WINDOW_MS ? deathTracker.recentCount + 1 : 1;
+      deathTracker.lastDeathAt = now;
+
+      if (now - deathTracker.lastNudgeAt < DEATH_NUDGE_COOLDOWN_MS) {
+        return;
+      }
+      const sheet = await client.getSelfSheet().catch(() => null);
+      const vitaePct =
+        sheet && Number.isFinite(sheet.vitae) ? Math.round((1 - sheet.vitae) * 100) : 0;
+      // Trigger Strategist on repeat deaths (2+ within 15m) or significant Vitae (>= 10%) so
+      // Tactical cannot rationalize away a death spiral without meta re-evaluation.
+      if (deathTracker.recentCount < 2 && vitaePct < 10) {
+        return;
+      }
+      deathTracker.lastNudgeAt = now;
+      pushStrategistCheckin(
+        "death",
+        `Character died (${deathTracker.recentCount} recent death(s), Vitae -${vitaePct}%): ${detail.deathMessage}. Re-evaluate effective buffed survivability, Vitae burn-off, and whether to step down content or postpone corpse recovery.`,
+        now,
+      );
+      return;
+    }
+
     case "lifecycle-changed": {
+      if (
+        event.lifecycle.kind === "character-selection" ||
+        event.lifecycle.kind === "logging-out" ||
+        event.lifecycle.kind === "exiting"
+      ) {
+        resetCharacterSessionTrackers(null);
+      } else if (event.lifecycle.kind === "in-world") {
+        resetCharacterSessionTrackers(bridge.self?.guid ?? bridge.info?.characterGuid ?? null);
+      }
       if (event.lifecycle.kind === "in-world" && hud.hasStickyMarkers()) {
         await bridge.refreshSelf();
         await hud.syncStickyMarkersForLocation(bridge.self?.position?.landblockId ?? null);

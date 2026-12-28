@@ -7,6 +7,7 @@ import { createStateStore } from "../src/sdk/state.js";
 import {
   buildStrategistBrief,
   DEFAULT_LOOT_RULES,
+  detectEquipmentSkillWarnings,
   executeBuildXpSpend,
   loadBuildDocument,
   loadLootRules,
@@ -389,5 +390,72 @@ describe("planNextXpSpendStep & executeBuildXpSpend", () => {
       DamageVariance: 0.25,
       WeaponOffense: 1.08,
     });
+  });
+});
+
+describe("detectEquipmentSkillWarnings", () => {
+  it("flags active Vitae (including 5% 1-death Vitae without float jitter) and untrained equipped weapons/shields", () => {
+    const sheet = {
+      vitae: 0.8,
+      skills: [
+        { stat: { skillType: "TwoHandedCombat", training: "Specialized", current: 254 } },
+        { stat: { skillType: "HeavyWeapons", training: "Untrained", current: 110 } },
+        { stat: { skillType: "Shield", training: "Untrained", current: 165 } },
+      ],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const equipment = {
+      items: [
+        { guid: 0x8000_0001, name: "Mace", slots: ["melee-weapon"] },
+        { guid: 0x8000_0002, name: "Kite Shield", slots: ["shield"] },
+      ],
+    } as unknown as LiveApiSchemas["EquipmentView"];
+    const details = new Map<number, LiveApiSchemas["EntityDetail"]>([
+      [
+        0x8000_0001,
+        {
+          guid: 0x8000_0001,
+          weaponProfile: { weaponSkillName: "HeavyWeapons" },
+        } as unknown as LiveApiSchemas["EntityDetail"],
+      ],
+    ]);
+
+    const warnings = detectEquipmentSkillWarnings(sheet, equipment, details);
+    expect(warnings).toHaveLength(3);
+    expect(warnings[0]).toContain("Vitae -20%");
+    expect(warnings[1]).toContain("untrained HeavyWeapons (110)");
+    expect(warnings[1]).toContain("TwoHandedCombat (254)");
+    expect(warnings[2]).toContain("untrained Shield (165)");
+
+    // Exact 0.95 (5% Vitae) triggers cleanly without depending on f32 rounding.
+    const oneDeathSheet = {
+      vitae: 0.95,
+      skills: [{ stat: { skillType: "TwoHandedCombat", training: "Specialized", current: 300 } }],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const oneDeathWarnings = detectEquipmentSkillWarnings(
+      oneDeathSheet,
+      { items: [] } as unknown as LiveApiSchemas["EquipmentView"],
+      new Map(),
+    );
+    expect(oneDeathWarnings).toHaveLength(1);
+    expect(oneDeathWarnings[0]).toContain("Vitae -5%");
+
+    // Properly matched trained weapon & no Vitae produces zero warnings.
+    const cleanSheet = {
+      vitae: 1.0,
+      skills: [{ stat: { skillType: "TwoHandedCombat", training: "Specialized", current: 318 } }],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const cleanEquip = {
+      items: [{ guid: 0x8000_0003, name: "Flaming Nodachi", slots: ["two-handed-weapon"] }],
+    } as unknown as LiveApiSchemas["EquipmentView"];
+    const cleanDetails = new Map<number, LiveApiSchemas["EntityDetail"]>([
+      [
+        0x8000_0003,
+        {
+          guid: 0x8000_0003,
+          weaponProfile: { weaponSkillName: "TwoHandedCombat" },
+        } as unknown as LiveApiSchemas["EntityDetail"],
+      ],
+    ]);
+    expect(detectEquipmentSkillWarnings(cleanSheet, cleanEquip, cleanDetails)).toEqual([]);
   });
 });

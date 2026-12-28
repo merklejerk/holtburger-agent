@@ -26,6 +26,7 @@ import {
   type SurvivalPosture,
   type TaskContext,
   type TaskResult,
+  TOWN_NETWORK_BLOCK,
   type TraversalPolicy,
   type TraverseOptions,
   type TraverseResult,
@@ -34,7 +35,82 @@ import {
   traverse,
   worldDistance,
 } from "../sdk/index.js";
-import { openAndLootWorldContainer } from "./loot.js";
+import { lootOwnCorpsesNearby, openAndLootWorldContainer } from "./loot.js";
+
+/**
+ * Pick up to 4 reachable cardinal wing-tip floor positions inside Town Network (`0x0007`) so
+ * `--to <town>` can sweep across PVS-isolated wings when the destination portal isn't visible from
+ * the arrival wing. Restricts to cells connected by walkable portals (and to `fromPos`'s walkable
+ * component when `fromPos` is inside `0x0007`) so disconnected extreme cells never abort the sweep.
+ */
+export function selectTownNetworkWingAnchors(
+  cells: readonly LiveApiSchemas["CellTopologyView"][],
+  fromPos: LiveApiSchemas["WorldPosition"] | null | undefined,
+): LiveApiSchemas["WorldPosition"][] {
+  const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
+  for (const c of cells) {
+    byId.set(toUint32(c.cellId), c);
+  }
+  const hasPortalGraph = cells.some((c) => c.portals.length > 0);
+  let reachableSet: Set<number> | null = null;
+  if (hasPortalGraph && fromPos && landblockBlock(fromPos.landblockId) === TOWN_NETWORK_BLOCK) {
+    const startId = toUint32(fromPos.landblockId);
+    if (byId.has(startId)) {
+      reachableSet = new Set<number>([startId]);
+      const queue = [startId];
+      while (queue.length > 0) {
+        const cur = queue.shift() as number;
+        const cell = byId.get(cur);
+        for (const p of cell?.portals ?? []) {
+          if (p.otherCellId == null || (p.traversal !== "walk" && !p.walkable)) continue;
+          const next = toUint32(p.otherCellId);
+          if (byId.has(next) && !reachableSet.has(next)) {
+            reachableSet.add(next);
+            queue.push(next);
+          }
+        }
+      }
+    }
+  }
+  const walkable = cells.filter((c) => {
+    if (c.floorPoint == null) return false;
+    const id = toUint32(c.cellId);
+    if (reachableSet !== null) return reachableSet.has(id);
+    return !hasPortalGraph || c.portals.some((p) => p.traversal === "walk" || p.walkable === true);
+  });
+  if (walkable.length === 0) return [];
+
+  let north = walkable[0] as LiveApiSchemas["CellTopologyView"];
+  let south = north;
+  let east = north;
+  let west = north;
+  for (const c of walkable) {
+    const fp = c.floorPoint;
+    if (!fp) continue;
+    if (fp.y > (north.floorPoint?.y ?? -Infinity)) north = c;
+    if (fp.y < (south.floorPoint?.y ?? Infinity)) south = c;
+    if (fp.x > (east.floorPoint?.x ?? -Infinity)) east = c;
+    if (fp.x < (west.floorPoint?.x ?? Infinity)) west = c;
+  }
+
+  const unique = new Map<number, LiveApiSchemas["WorldPosition"]>();
+  for (const c of [north, south, east, west]) {
+    const id = toUint32(c.cellId);
+    if (!unique.has(id)) {
+      unique.set(id, resolveCellFloorPosition(c));
+    }
+  }
+  const anchors = [...unique.values()];
+  if (fromPos) {
+    // Visit closer wings first, leaving the current wing tip last since its PVS was already checked.
+    anchors.sort((a, b) => (worldDistance(fromPos, a) ?? 999) - (worldDistance(fromPos, b) ?? 999));
+    if (anchors.length > 1) {
+      const currentWing = anchors.shift();
+      if (currentWing) anchors.push(currentWing);
+    }
+  }
+  return anchors;
+}
 
 function formatNavIncidents(incidents?: NavIncident[]): string {
   if (!incidents || incidents.length === 0) return "";
@@ -166,14 +242,40 @@ function formatTraverseOutcome(
   };
 }
 
+async function finalizeLootOwn(
+  ctx: TaskContext,
+  goalLabel: string,
+  successLabel: string,
+  res: TraverseResult,
+): Promise<TaskResult> {
+  ctx.hud.setProgress([`- [ ] Looting own corpse(s) near **${goalLabel}**...`]);
+  const looted = await lootOwnCorpsesNearby(ctx);
+  ctx.hud.setProgress([
+    `- [x] Reached **${goalLabel}** (looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} corpse(s))`,
+  ]);
+  const base = formatTraverseOutcome(successLabel, res);
+  return {
+    summary: `${base.summary} Looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} own corpse(s).`,
+    data: {
+      ...base.data,
+      corpsesLooted: looted.corpsesLooted,
+      itemsLooted: looted.itemsLooted,
+    },
+  };
+}
+
 async function runTraverseAndFinalize(
   ctx: TaskContext,
   destinations: readonly LiveApiSchemas["WorldPosition"][],
   options: TraverseOptions,
   successLabel = options.goalLabel,
+  thenArg = "",
 ): Promise<TaskResult> {
   const res = await traverse(ctx, destinations, options);
   await ctx.hud.clearMarkers();
+  if (res.reached && res.reason !== "teleported" && thenArg === "loot-own") {
+    return await finalizeLootOwn(ctx, options.goalLabel, successLabel, res);
+  }
   if (res.reached) {
     ctx.hud.setProgress([`- [x] Reached **${options.goalLabel}**`]);
   }
@@ -304,7 +406,7 @@ export async function resolveTravelEntityTarget(
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--allow-jump] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
@@ -477,14 +579,20 @@ export default defineTask({
           const lastCellId = cellIds[cellIds.length - 1];
           const label =
             lastCellId !== undefined ? `indoor cell ${formatHexId(lastCellId)}` : "indoor cell";
-          return runTraverseAndFinalize(ctx, destinations, {
-            goalLabel: label,
-            policy,
-            arrivalDistance,
-            gait,
-            maxSteps,
-            maxDropHeight,
-          });
+          return await runTraverseAndFinalize(
+            ctx,
+            destinations,
+            {
+              goalLabel: label,
+              policy,
+              arrivalDistance,
+              gait,
+              maxSteps,
+              maxDropHeight,
+            },
+            label,
+            thenArg,
+          );
         }
 
         // 1. Travel to printed outdoor AC coordinates (with optional --seek-portal / --seek-entity).
@@ -501,13 +609,19 @@ export default defineTask({
             label: waypointLabel,
             position: resolved.position,
           });
-          const result = await runTraverseAndFinalize(ctx, [resolved.position], {
-            goalLabel: coordLabel,
-            policy,
-            arrivalDistance,
-            gait,
-            maxSteps,
-          });
+          const result = await runTraverseAndFinalize(
+            ctx,
+            [resolved.position],
+            {
+              goalLabel: coordLabel,
+              policy,
+              arrivalDistance,
+              gait,
+              maxSteps,
+            },
+            coordLabel,
+            thenArg,
+          );
           await ctx.hud.setWaypoint?.(null);
           return result;
         }
@@ -571,6 +685,14 @@ export default defineTask({
           }
           await ctx.hud.clearMarkers();
           if (res.reached) {
+            if (thenArg === "loot-own" && res.reason !== "teleported") {
+              return await finalizeLootOwn(
+                ctx,
+                target.name,
+                formatEntityTag(target.name, target.guid),
+                res,
+              );
+            }
             if (thenArg === "loot") {
               await openAndLootWorldContainer(ctx, target.guid, target.name);
             } else if (thenArg === "open" || thenArg === "use") {
@@ -614,28 +736,80 @@ export default defineTask({
           return { summary: `Entered ${portal.name} → ${entered.where}` };
         }
 
-        // 4. Town-to-town travel via direct portal or Town Network hop.
+        // 4. Town-to-town travel via direct portal or Town Network hop (including PVS wing sweep
+        //    when already inside Town Network `0x0007` and the target wing isn't yet in PVS).
         let destPortal = await findNearbyPortal(ctx, toTown);
         if (!destPortal) {
-          const tnPortal = await findNearbyPortal(ctx, "town network");
-          if (!tnPortal) {
-            ctx.escalate(
-              `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
-            );
-            return { summary: `No route to "${toTown}" from here` };
+          const curSelf = await ctx.client.getSelf(ctx.signal);
+          const inTownNetwork =
+            curSelf.position != null &&
+            landblockBlock(curSelf.position.landblockId) === TOWN_NETWORK_BLOCK;
+
+          if (!inTownNetwork) {
+            const tnPortal = await findNearbyPortal(ctx, "town network");
+            if (!tnPortal) {
+              ctx.escalate(
+                `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
+              );
+              return { summary: `No route to "${toTown}" from here` };
+            }
+
+            ctx.hud.setProgress([
+              `- [ ] Hop 1: Enter **${tnPortal.name}**`,
+              `- [ ] Hop 2: Take **${toTown}** portal in Town Network`,
+            ]);
+            const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
+            if (!hop1.entered) return hop1.failure;
+
+            // Newly entered Town Network cells replicate destination portals briefly after in-world.
+            destPortal = await findNearbyPortal(ctx, toTown, 2_500);
           }
 
-          ctx.hud.setProgress([
-            `- [ ] Hop 1: Enter **${tnPortal.name}**`,
-            `- [ ] Hop 2: Take **${toTown}** portal in Town Network`,
-          ]);
-          const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
-          if (!hop1.entered) return hop1.failure;
-
-          // Newly entered Town Network cells replicate destination portals briefly after in-world.
-          destPortal = await findNearbyPortal(ctx, toTown, 3000);
           if (!destPortal) {
-            ctx.escalate(`Entered Town Network, but found no portal matching "${toTown}".`);
+            // Town Network's 4 wings (Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S) are PVS-isolated:
+            // sweep the wing tips with `seek-portal` so out-of-PVS town portals (e.g. Sanamar in
+            // Annex wing) spawn and are entered automatically.
+            const tnSelf = inTownNetwork ? curSelf : await ctx.client.getSelf(ctx.signal);
+            const tnCells = await ctx.client
+              .getWorldCells({ landblock: TOWN_NETWORK_BLOCK }, ctx.signal)
+              .catch(() => null);
+            const wingAnchors = tnCells
+              ? selectTownNetworkWingAnchors(tnCells.cells, tnSelf.position)
+              : [];
+            if (wingAnchors.length > 0) {
+              ctx.hud.setProgress([
+                `- [ ] Sweeping Town Network wings for **${toTown}** portal...`,
+              ]);
+              const sweep = await traverse(ctx, wingAnchors, {
+                goalLabel: `${toTown} portal in Town Network`,
+                policy: {
+                  combat: "rush",
+                  doors: "open-only",
+                  survival: "sprint",
+                  holdOnEscalate: false,
+                  watch: { kind: "seek-portal", query: toTown, enter: true },
+                },
+                arrivalDistance: 4.0,
+                gait,
+                maxSteps: 60,
+              });
+              await ctx.hud.clearMarkers();
+              if (sweep.reached && sweep.reason === "entered-portal") {
+                const arrivedSelf = await ctx.client.getSelf(ctx.signal);
+                const where = arrivedSelf.outdoorCoords
+                  ? formatOutdoorCoords(arrivedSelf.outdoorCoords)
+                  : "destination";
+                ctx.hud.setProgress([`- [x] Arrived in **${toTown}** (${where})`]);
+                return {
+                  summary: `Arrived in ${toTown} (${where}) via ${sweep.spottedEntity?.name ?? `${toTown} portal`}.`,
+                };
+              }
+              destPortal = await findNearbyPortal(ctx, toTown);
+            }
+          }
+
+          if (!destPortal) {
+            ctx.escalate(`Searched Town Network wings, but found no portal matching "${toTown}".`);
             return { summary: `No portal matching "${toTown}" in Town Network` };
           }
         }

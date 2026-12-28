@@ -480,9 +480,16 @@ export interface ExecuteXpSpendResult {
   error?: string;
 }
 
+export const STRATEGIST_TRIGGER_REASONS = ["cold-start", "cadence", "death", "escalated"] as const;
+export type StrategistTriggerReason = (typeof STRATEGIST_TRIGGER_REASONS)[number];
+
+export function isStrategistTriggerReason(value: string): value is StrategistTriggerReason {
+  return (STRATEGIST_TRIGGER_REASONS as readonly string[]).includes(value);
+}
+
 /** Trigger metadata used to render a canonical, self-contained Strategist subagent prompt. */
 export interface StrategistBriefInput {
-  reason: "cold-start" | "cadence" | "escalated";
+  reason: StrategistTriggerReason;
   detail?: string | null;
   userGoal?: string | null;
   tacticalNotes?: string | null;
@@ -490,6 +497,66 @@ export interface StrategistBriefInput {
   lastReviewedTs: number;
   hasStrategy: boolean;
   hasBuild: boolean;
+}
+
+const WEAPON_COMBAT_SKILLS = new Set<string>([
+  "heavyweapons",
+  "lightweapons",
+  "finesseweapons",
+  "twohandedcombat",
+  "missileweapons",
+]);
+
+/**
+ * Inspect equipped weapons/shields and active Vitae against `/v1/self/sheet` to emit concise,
+ * high-signal survival warnings on `./bot snapshot` (empty array when nothing is misconfigured).
+ */
+export function detectEquipmentSkillWarnings(
+  sheet: LiveApiSchemas["CharacterSheetView"] | null,
+  equipment: LiveApiSchemas["EquipmentView"] | null,
+  detailsByGuid: ReadonlyMap<number, LiveApiSchemas["EntityDetail"]>,
+): string[] {
+  if (!sheet) return [];
+  const warnings: string[] = [];
+
+  const vitaePct = Number.isFinite(sheet.vitae) ? Math.round((1 - sheet.vitae) * 100) : 0;
+  if (vitaePct >= 5) {
+    warnings.push(
+      `Vitae -${vitaePct}% active: attributes & skills reduced; work off Vitae on safe targets before lethal dungeons.`,
+    );
+  }
+
+  const skillByKey = new Map(
+    sheet.skills.map((s) => [normalizeStatKey(s.stat.skillType), s.stat] as const),
+  );
+  const trainedWeaponSkills = sheet.skills
+    .map((s) => s.stat)
+    .filter(
+      (st) =>
+        WEAPON_COMBAT_SKILLS.has(normalizeStatKey(st.skillType)) &&
+        (st.training === "Trained" || st.training === "Specialized"),
+    )
+    .sort((a, b) => b.current - a.current);
+  const bestTrained = trainedWeaponSkills[0] ?? null;
+
+  for (const item of equipment?.items ?? []) {
+    const slots = item.slots.map((s) => s.toLowerCase());
+    const isShield = slots.some((s) => s.includes("shield"));
+    const detail = detailsByGuid.get(item.guid >>> 0);
+    const skillName = detail?.weaponProfile?.weaponSkillName ?? (isShield ? "Shield" : null);
+    if (!skillName) continue;
+    const stat = skillByKey.get(normalizeStatKey(skillName));
+    if (!stat || stat.training === "Trained" || stat.training === "Specialized") continue;
+    const primaryHint =
+      !isShield && bestTrained
+        ? `; primary trained weapon skill is ${bestTrained.skillType} (${bestTrained.current})`
+        : "";
+    warnings.push(
+      `Equipped ${item.name ?? "item"} uses untrained ${stat.skillType} (${stat.current})${primaryHint}.`,
+    );
+  }
+
+  return warnings;
 }
 
 /**

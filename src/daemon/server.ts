@@ -14,8 +14,11 @@ import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from ".
 import { createStateStore, type StateIdentity } from "../sdk/state.js";
 import {
   buildStrategistBrief,
+  detectEquipmentSkillWarnings,
+  isStrategistTriggerReason,
   projectStrategistGearDetail,
   type StrategistGearDetail,
+  type StrategistTriggerReason,
   tryLoadBuildDocument,
   tryLoadLootRules,
   tryLoadStrategyDocument,
@@ -175,22 +178,39 @@ function resolveDaemonIdentity(
 }
 
 async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
-  const [info, self, combat, selection, social, entities, enchantments] = await Promise.all([
-    deps.client.getInfo(),
-    deps.client.getSelf().catch(() => null),
-    deps.client.getCombat().catch(() => null),
-    deps.client.getSelection().catch(() => null),
-    deps.client.getSocial().catch(() => null),
-    deps.client
-      .getEntities({
-        maxDistance: full ? 100 : 40,
-        limit: full ? 60 : 25,
-        includeFacts: true,
-        worldOnly: true,
-      })
-      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
-    deps.client.getEnchantments().catch(() => null),
-  ]);
+  const [info, self, combat, selection, social, entities, enchantments, equipment, sheet] =
+    await Promise.all([
+      deps.client.getInfo(),
+      deps.client.getSelf().catch(() => null),
+      deps.client.getCombat().catch(() => null),
+      deps.client.getSelection().catch(() => null),
+      deps.client.getSocial().catch(() => null),
+      deps.client
+        .getEntities({
+          maxDistance: full ? 100 : 40,
+          limit: full ? 60 : 25,
+          includeFacts: true,
+          worldOnly: true,
+        })
+        .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+      deps.client.getEnchantments().catch(() => null),
+      deps.client.getEquipment().catch(() => null),
+      deps.client.getSelfSheet().catch(() => null),
+    ]);
+
+  // Check cached details for equipped weapons (usually 1 item; shields never carry weaponProfile
+  // and map directly to "Shield" via slots) to flag untrained-skill mismatches without appraisals.
+  const weaponItems = (equipment?.items ?? []).filter((item) =>
+    item.slots.some((s) => /weapon|two-handed/i.test(s)),
+  );
+  const weaponDetails = new Map<number, LiveApiSchemas["EntityDetail"]>();
+  await Promise.all(
+    weaponItems.map(async (item) => {
+      const detail = await deps.client.getEntityDetail(item.guid).catch(() => null);
+      if (detail) weaponDetails.set(item.guid >>> 0, detail);
+    }),
+  );
+  const warnings = detectEquipmentSkillWarnings(sheet, equipment, weaponDetails);
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
@@ -289,14 +309,12 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     selection,
     fellowship: social?.fellowship ?? null,
     activeEnchantmentCount: enchantments?.instances.length ?? 0,
+    ...(warnings.length > 0 ? { warnings } : {}),
     nearbyEntities: compactEntities,
   };
 
   if (full) {
-    const [inventory, equipment] = await Promise.all([
-      deps.client.getInventory().catch(() => null),
-      deps.client.getEquipment().catch(() => null),
-    ]);
+    const inventory = await deps.client.getInventory().catch(() => null);
     snapshot.inventory = inventory;
     snapshot.equipment = equipment;
     snapshot.enchantments = enchantments;
@@ -702,12 +720,11 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
         const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
         const rawReason = typeof body.reason === "string" ? body.reason.trim().toLowerCase() : "";
-        const reason: "cold-start" | "cadence" | "escalated" =
-          rawReason === "cold-start" || rawReason === "cadence" || rawReason === "escalated"
-            ? rawReason
-            : strategy === null && build === null
-              ? "cold-start"
-              : "cadence";
+        const reason: StrategistTriggerReason = isStrategistTriggerReason(rawReason)
+          ? rawReason
+          : strategy === null && build === null
+            ? "cold-start"
+            : "cadence";
         const detail = typeof body.detail === "string" ? body.detail.trim() : "";
         const userGoal = typeof body.goal === "string" ? body.goal.trim() : "";
         const tacticalNotes = typeof body.notes === "string" ? body.notes.trim() : "";
