@@ -337,6 +337,29 @@ describe("planNextXpSpendStep & executeBuildXpSpend", () => {
     expect(prompt).toContain("strategy=present, build=missing");
   });
 
+  it("preserves optional multi-horizon strategy fields (longTermGoal, milestones, landmarks)", () => {
+    const store = makeTempStore();
+    const doc = parseStrategyDocument({
+      longTermGoal: "Reach lv 100 missile/summoner and unlock Aetheria",
+      activeGoal: "Finish Tusker Barracks kill task",
+      milestones: {
+        done: ["Facility Hub lv 30-45"],
+        upcoming: ["Summoning Mastery (lv 50)", "Aetheria slot 1 (lv 75)"],
+      },
+      landmarks: ["Lifestone: Arwic", "Buff bot: Marketplace Buffie"],
+      upgradeTargets: ["Upgrade bow at lv 50"],
+      directives: ["Spend XP on level-up"],
+    });
+    saveStrategyDocument(store, doc);
+    const reloaded = loadStrategyDocument(store);
+    expect(reloaded?.longTermGoal).toBe("Reach lv 100 missile/summoner and unlock Aetheria");
+    expect(reloaded?.milestones).toEqual({
+      done: ["Facility Hub lv 30-45"],
+      upcoming: ["Summoning Mastery (lv 50)", "Aetheria slot 1 (lv 75)"],
+    });
+    expect(reloaded?.landmarks).toEqual(["Lifestone: Arwic", "Buff bot: Marketplace Buffie"]);
+  });
+
   it("projects EntityDetail into a compact Strategist gear summary with appraised flag and keyProps", () => {
     const detail = {
       guid: 0x8000_1234,

@@ -9,16 +9,30 @@ export const BUILD_NAMESPACE = "build";
 /** Character-scope state namespace for declarative corpse looting policy. */
 export const LOOT_RULES_NAMESPACE = "loot-rules";
 
+/** Multi-session campaign milestone tracker persisted inside `character/strategy.json`. */
+export interface StrategyMilestones {
+  /** Completed quests, flags, respecs, or gear/level milestones (keep concise, prune stale noise). */
+  done: string[];
+  /** Ordered upcoming medium/long-term milestones. */
+  upcoming: string[];
+}
+
 /** Durable strategic guidance produced by the Read-Only Strategist and read by Tactical + Spine. */
 export interface StrategyDocument {
   version: 1;
   updatedAt: string;
   /** Wall-clock UTC epoch ms of the latest raw session JSONL event reviewed by the Strategist. */
   lastReviewedTs: number;
+  /** Overarching multi-session campaign goal (preserved across tactical pivots). */
+  longTermGoal?: string;
   /** Short active progression objective (e.g. "Level 40-50 in Tusker Barracks after upgrading bow"). */
   activeGoal: string;
   /** Recommended hunting zone or quest arc. */
   huntingZone?: string;
+  /** Completed and upcoming multi-session milestones. */
+  milestones?: StrategyMilestones;
+  /** Durable character/server landmarks (lifestone tie, housing ties, known buff bots). */
+  landmarks?: string[];
   /** Prioritized equipment, consumable, or buff upgrade targets. */
   upgradeTargets: string[];
   /** Concise behavioral directives Tactical should honor. */
@@ -125,15 +139,29 @@ export function parseStrategyDocument(
     typeof obj.lastReviewedTs === "number" && Number.isFinite(obj.lastReviewedTs)
       ? Math.max(0, Math.round(obj.lastReviewedTs))
       : (options?.defaultLastReviewedTs ?? Date.now());
+  const longTermGoal = optionalTrimmedString(obj.longTermGoal);
   const huntingZone = optionalTrimmedString(obj.huntingZone);
   const notes = optionalTrimmedString(obj.notes);
+  const landmarks = asStringArray(obj.landmarks, "landmarks");
+  let milestones: StrategyMilestones | undefined;
+  if (obj.milestones !== undefined && obj.milestones !== null) {
+    const m = expectPlainObject(obj.milestones, "Strategy milestones");
+    const done = asStringArray(m.done, "milestones.done");
+    const upcoming = asStringArray(m.upcoming, "milestones.upcoming");
+    if (done.length > 0 || upcoming.length > 0) {
+      milestones = { done, upcoming };
+    }
+  }
 
   return {
     version: 1,
     updatedAt: resolveUpdatedAt(obj, options?.nowIso),
     lastReviewedTs,
+    ...(longTermGoal ? { longTermGoal } : {}),
     activeGoal,
     ...(huntingZone ? { huntingZone } : {}),
+    ...(milestones ? { milestones } : {}),
+    ...(landmarks.length > 0 ? { landmarks } : {}),
     upgradeTargets: asStringArray(obj.upgradeTargets, "upgradeTargets"),
     directives: asStringArray(obj.directives, "directives"),
     ...(notes ? { notes } : {}),
@@ -488,11 +516,11 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
     "",
     "Required steps:",
     "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
-    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, and `inventory`.",
+    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, `inventory`, active `quests` (`quest-*` journals), `worldNotes`, and `recentSessionFiles`.",
     "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only, non-intrusive) so you compare real stats—never judge upgrades from item names alone. Remember equipped-item appraisals include active item buffs; normalize them out before comparing against unbuffed backpack loot.",
-    "4. Inspect raw JSONL events in `sessionFile` since `lastReviewedTs` directly to spot deaths, combat/nav stalls, supply drag, or XP bottlenecks.",
+    "4. Inspect raw JSONL events in `sessionFile` (and prior files in `recentSessionFiles` if `lastReviewedTs` predates today's session) since `lastReviewedTs` directly to spot deaths, combat/nav stalls, supply drag, or XP bottlenecks.",
     "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, XP level caps, and gear milestones—never guess from memory.",
-    "6. Persist updated directives via `./bot strategist set strategy '<JSON>'` (advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
+    "6. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
     "7. Return a concise 5–8 bullet report to Tactical with immediate gear/supply/XP actions and the updated progression goal.",
   );
   return lines.join("\n");

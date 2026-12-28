@@ -13,11 +13,11 @@ You own **meta-progression**: build roadmaps, XP/skill-credit allocation, gear &
 ## Required Inputs
 
 1. Run `./bot strategist context` to capture:
-   - `identity`, `sessionFile`, `traceFile`, `lastReviewedTs`
-   - Current `strategy`, `build`, `lootRules`
+   - `identity`, `sessionFile`, `recentSessionFiles` (up to 3 newest `.bot/sessions/*.jsonl` files so you never miss the tail of a prior session), `traceFile`, `lastReviewedTs`
+   - Current `strategy` (including `longTermGoal`, `milestones`, `landmarks`), `build`, `lootRules`, active `quests` (`character/quest-*.json`), and `worldNotes` (`world/notes.json`, server-specific buff bots / hub facts)
    - Live read-only `self`, `sheet` (including `maxRanks`, `nextRankXp`, `unspentXp`, `unspentSkillPoints`), `equipment`, `equipmentDetails`, `unappraisedEquipmentGuids`, `backpackGearDetails`, `unappraisedBackpackGearGuids`, `enchantments`, and `inventory`.
 2. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` lists equipped gear or backpack upgrade candidates you need to evaluate, run `./bot strategist appraise <guid1> [guid2 ...]` (up to 12 per call, non-intrusive) so you compare real weapon/armor/cantrip/mana stats—never guess upgrades from item names alone.
-3. Inspect raw events in `sessionFile` (`.bot/sessions/*.jsonl`) **since `lastReviewedTs`** directly (e.g., via `jq` / Node / grep)—do not rely on pre-aggregated summaries. Record the newest reviewed event's epoch `ts` as `lastReviewedTs` in your updated `strategy`.
+3. Inspect raw events in `sessionFile` (and any prior file in `recentSessionFiles` whose events overlap `ts >= lastReviewedTs`) directly (e.g., via `jq` / Node / grep)—do not rely on pre-aggregated summaries. Record the newest reviewed event's epoch `ts` as `lastReviewedTs` in your updated `strategy`.
 
 ## Meta Audit Checklist
 
@@ -49,8 +49,18 @@ All three commands validate strictly against `src/sdk/strategy.ts`:
 ```json
 {
   "lastReviewedTs": 1735350000000,
+  "longTermGoal": "Reach lv 100 missile/summoner, unlock Aetheria (lv 75), full cantrip+rend kit",
   "activeGoal": "Level 45->55 via Tusker Barracks kill task after equipping cantrip chest upgrade",
   "huntingZone": "Tusker Barracks (0x5A4A)",
+  "milestones": {
+    "done": ["Facility Hub lv 30-45 wing", "Hunting Aun Ralirea (+1 credit)"],
+    "upcoming": [
+      "Summoning Mastery (lv 50)",
+      "Explorer/Olthoi bow upgrade",
+      "Aetheria slot 1 (lv 75)"
+    ]
+  },
+  "landmarks": ["Lifestone: Arwic", "Buff bot: Marketplace 'Buffie' (whisper 'missile')"],
   "upgradeTargets": [
     "Equip Major Coordination bracelet in pack 1 (beats current unenchanted ring)",
     "Upgrade to Olthoi/Explorer bow at lv 50 and complete Summoning Mastery"
@@ -65,7 +75,7 @@ All three commands validate strictly against `src/sdk/strategy.ts`:
 ```
 
 - Required: non-empty `activeGoal`.
-- Optional: `lastReviewedTs` (epoch ms of newest reviewed JSONL event), `huntingZone`, `upgradeTargets` (`string[]`), `directives` (`string[]`), `notes`.
+- Optional: `lastReviewedTs` (epoch ms of newest reviewed JSONL event), `longTermGoal` (preserve across tactical pivots!), `huntingZone`, `milestones` (`{ done: string[], upcoming: string[] }`), `landmarks` (`string[]`), `upgradeTargets` (`string[]`), `directives` (`string[]`), `notes`.
 
 ### 2. `build` (`./bot strategist set build '<JSON>'`)
 

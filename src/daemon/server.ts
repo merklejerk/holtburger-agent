@@ -71,6 +71,40 @@ function isStrategistBackpackGear(item: LiveApiSchemas["InventoryItemView"]): bo
   return STRATEGIST_GEAR_CATEGORIES.has(item.category) || STRATEGIST_GEAR_NAME_RE.test(item.name);
 }
 
+function listRecentSessionFiles(
+  rootDir: string | undefined,
+  currentSessionFile: string | null,
+  limit = 3,
+): string[] {
+  const candidates: { filePath: string; mtimeMs: number }[] = [];
+  const sessionsDir = rootDir ? path.join(rootDir, ".bot", "sessions") : null;
+  if (sessionsDir && fs.existsSync(sessionsDir)) {
+    try {
+      for (const entry of fs.readdirSync(sessionsDir)) {
+        if (!entry.endsWith(".jsonl")) continue;
+        const full = path.join(sessionsDir, entry);
+        try {
+          const stat = fs.statSync(full);
+          if (stat.isFile()) {
+            candidates.push({ filePath: full, mtimeMs: stat.mtimeMs });
+          }
+        } catch {
+          // Ignore transient vanished file.
+        }
+      }
+    } catch {
+      // Ignore unreadable sessions dir.
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || b.filePath.localeCompare(a.filePath));
+  const ordered = candidates.slice(0, limit).map((c) => c.filePath);
+  if (currentSessionFile && !ordered.includes(currentSessionFile)) {
+    ordered.unshift(currentSessionFile);
+    if (ordered.length > limit) ordered.pop();
+  }
+  return ordered;
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
   res.writeHead(status, {
@@ -194,6 +228,8 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
   });
   const activeStrategy = tryLoadStrategyDocument(stateStore);
   const activeBuild = tryLoadBuildDocument(stateStore);
+  const savedCharNamespaces = stateStore.hasScope("character") ? stateStore.list("character") : [];
+  const savedWorldNamespaces = stateStore.hasScope("world") ? stateStore.list("world") : [];
 
   const snapshot: Record<string, unknown> = {
     lifecycle: info.lifecycle,
@@ -205,18 +241,29 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     ...(activeStrategy
       ? {
           strategy: {
+            ...(activeStrategy.longTermGoal ? { longTermGoal: activeStrategy.longTermGoal } : {}),
             activeGoal: activeStrategy.activeGoal,
             ...(activeStrategy.huntingZone ? { huntingZone: activeStrategy.huntingZone } : {}),
+            ...(activeStrategy.milestones ? { milestones: activeStrategy.milestones } : {}),
+            ...(activeStrategy.landmarks ? { landmarks: activeStrategy.landmarks } : {}),
             upgradeTargets: activeStrategy.upgradeTargets,
             directives: activeStrategy.directives,
             lastReviewedTs: activeStrategy.lastReviewedTs,
           },
         }
       : {}),
+    ...(savedCharNamespaces.length > 0 || savedWorldNamespaces.length > 0
+      ? {
+          savedState: {
+            character: savedCharNamespaces,
+            world: savedWorldNamespaces,
+          },
+        }
+      : {}),
     ...(activeStrategy === null && activeBuild === null
       ? {
           strategistHint:
-            'No strategy or build saved yet. Run `./bot strategist brief --goal "<user goal>"` and spawn an async read-only Strategist subagent.',
+            'No strategy or build saved yet. Run `./bot strategist brief --goal "<user goal>"` and spawn an async shell/network-capable Strategist subagent.',
         }
       : {}),
     self: self
@@ -837,14 +884,39 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           if (!projected.appraised) unappraisedBackpackGearGuids.push(item.guid);
         }
 
+        const quests: Record<string, unknown> = {};
+        if (store.hasScope("character")) {
+          for (const ns of store.list("character")) {
+            if (!ns.startsWith("quest-")) continue;
+            try {
+              const doc = store.get("character", ns);
+              if (doc !== null) quests[ns] = doc;
+            } catch {
+              // Ignore corrupt quest journal so strategist-context stays resilient.
+            }
+          }
+        }
+        let worldNotes: unknown = null;
+        if (store.hasScope("world")) {
+          try {
+            worldNotes = store.get("world", "notes");
+          } catch {
+            worldNotes = null;
+          }
+        }
+        const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+
         sendJson(res, 200, {
           identity,
           sessionFile,
+          recentSessionFiles,
           traceFile,
           lastReviewedTs: strategy?.lastReviewedTs ?? 0,
           strategy,
           build,
           lootRules,
+          quests,
+          worldNotes,
           self,
           sheet,
           equipment,

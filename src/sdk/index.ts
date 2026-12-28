@@ -192,6 +192,7 @@ export {
   type StrategistBriefInput,
   type StrategistGearDetail,
   type StrategyDocument,
+  type StrategyMilestones,
   saveBuildDocument,
   saveLootRules,
   saveStrategyDocument,
