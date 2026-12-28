@@ -13,6 +13,9 @@ import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
 import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
 import { createStateStore, type StateIdentity } from "../sdk/state.js";
 import {
+  buildStrategistBrief,
+  projectStrategistGearDetail,
+  type StrategistGearDetail,
   tryLoadBuildDocument,
   tryLoadLootRules,
   tryLoadStrategyDocument,
@@ -55,7 +58,17 @@ interface DaemonServerDeps {
   hud?: HudController;
   sessionLog?: SessionRecorder;
   onRecallDispatched?: () => void;
+  onStrategistTriggered?: (atMs: number) => void;
   onShutdown: () => Promise<void>;
+}
+
+const STRATEGIST_GEAR_CATEGORIES = new Set(["weapon", "apparel", "jewelry", "caster", "shield"]);
+const STRATEGIST_GEAR_NAME_RE = /\b(cloak|aetheria)\b/i;
+const MAX_BACKPACK_GEAR_DETAILS = 40;
+const MAX_STRATEGIST_APPRAISE_BATCH = 12;
+
+function isStrategistBackpackGear(item: LiveApiSchemas["InventoryItemView"]): boolean {
+  return STRATEGIST_GEAR_CATEGORIES.has(item.category) || STRATEGIST_GEAR_NAME_RE.test(item.name);
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -180,6 +193,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     identity: resolveDaemonIdentity(info, null, self),
   });
   const activeStrategy = tryLoadStrategyDocument(stateStore);
+  const activeBuild = tryLoadBuildDocument(stateStore);
 
   const snapshot: Record<string, unknown> = {
     lifecycle: info.lifecycle,
@@ -197,6 +211,12 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
             directives: activeStrategy.directives,
             lastReviewedTs: activeStrategy.lastReviewedTs,
           },
+        }
+      : {}),
+    ...(activeStrategy === null && activeBuild === null
+      ? {
+          strategistHint:
+            'No strategy or build saved yet. Run `./bot strategist brief --goal "<user goal>"` and spawn an async read-only Strategist subagent.',
         }
       : {}),
     self: self
@@ -576,28 +596,166 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       }
 
       if (pathname === "/daemon/escalate-strategist" && method === "POST") {
-        const body = await readJsonBody<{ reason?: unknown }>(req, res);
+        const body = await readJsonBody<{ reason?: unknown; goal?: unknown; notes?: unknown }>(
+          req,
+          res,
+        );
         if (!body) return;
         const reason = typeof body.reason === "string" ? body.reason.trim() : "";
         if (!reason) {
           sendJson(res, 400, { error: "Missing required non-empty 'reason' field" });
           return;
         }
+        const userGoal = typeof body.goal === "string" ? body.goal.trim() : "";
+        const tacticalNotes = typeof body.notes === "string" ? body.notes.trim() : "";
         const store = createStateStore({
           identity: resolveDaemonIdentity(deps.bridge.info, null, deps.bridge.getSelfSummary()),
         });
-        const lastReviewedTs = tryLoadStrategyDocument(store)?.lastReviewedTs ?? 0;
+        const strategy = tryLoadStrategyDocument(store);
+        const build = tryLoadBuildDocument(store);
+        const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
         const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
         deps.sessionLog?.recordNote("pivot", `Escalated to Strategist: ${reason}`);
-        const pushed = deps.inbox.push({
-          kind: "strategist-checkin-due",
-          source: { kind: "system" },
+        deps.onStrategistTriggered?.(Date.now());
+        const prompt = buildStrategistBrief({
           reason: "escalated",
           detail: reason,
+          ...(userGoal ? { userGoal } : {}),
+          ...(tacticalNotes ? { tacticalNotes } : {}),
+          sessionFile,
+          lastReviewedTs,
+          hasStrategy: strategy !== null,
+          hasBuild: build !== null,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          reason: "escalated",
           lastReviewedTs,
           sessionFile,
+          hasStrategy: strategy !== null,
+          hasBuild: build !== null,
+          prompt,
         });
-        sendJson(res, 200, { ok: true, event: pushed });
+        return;
+      }
+
+      if (pathname === "/daemon/strategist-brief" && method === "POST") {
+        const body = await readJsonBody<{
+          reason?: unknown;
+          detail?: unknown;
+          goal?: unknown;
+          notes?: unknown;
+        }>(req, res);
+        if (!body) return;
+        const store = createStateStore({
+          identity: resolveDaemonIdentity(deps.bridge.info, null, deps.bridge.getSelfSummary()),
+        });
+        const strategy = tryLoadStrategyDocument(store);
+        const build = tryLoadBuildDocument(store);
+        const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const rawReason = typeof body.reason === "string" ? body.reason.trim().toLowerCase() : "";
+        const reason: "cold-start" | "cadence" | "escalated" =
+          rawReason === "cold-start" || rawReason === "cadence" || rawReason === "escalated"
+            ? rawReason
+            : strategy === null && build === null
+              ? "cold-start"
+              : "cadence";
+        const detail = typeof body.detail === "string" ? body.detail.trim() : "";
+        const userGoal = typeof body.goal === "string" ? body.goal.trim() : "";
+        const tacticalNotes = typeof body.notes === "string" ? body.notes.trim() : "";
+        deps.onStrategistTriggered?.(Date.now());
+        const prompt = buildStrategistBrief({
+          reason,
+          ...(detail ? { detail } : {}),
+          ...(userGoal ? { userGoal } : {}),
+          ...(tacticalNotes ? { tacticalNotes } : {}),
+          sessionFile,
+          lastReviewedTs,
+          hasStrategy: strategy !== null,
+          hasBuild: build !== null,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          reason,
+          lastReviewedTs,
+          sessionFile,
+          hasStrategy: strategy !== null,
+          hasBuild: build !== null,
+          prompt,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/strategist-appraise" && method === "POST") {
+        const body = await readJsonBody<{ guids?: unknown }>(req, res);
+        if (!body) return;
+        if (!Array.isArray(body.guids) || body.guids.length === 0) {
+          sendJson(res, 400, { error: "Missing required non-empty 'guids' array" });
+          return;
+        }
+        const guids: number[] = [];
+        for (const raw of body.guids.slice(0, MAX_STRATEGIST_APPRAISE_BATCH)) {
+          const parsed =
+            typeof raw === "number" && Number.isFinite(raw)
+              ? raw >>> 0
+              : typeof raw === "string"
+                ? parseUint32Id(raw)
+                : null;
+          if (parsed !== null && parsed > 0 && !guids.includes(parsed)) {
+            guids.push(parsed);
+          }
+        }
+        if (guids.length === 0) {
+          sendJson(res, 400, { error: "No valid item GUIDs provided" });
+          return;
+        }
+        const [equipment, inventory] = await Promise.all([
+          deps.client.getEquipment().catch(() => null),
+          deps.client.getInventory().catch(() => null),
+        ]);
+        const equippedByGuid = new Map(
+          (equipment?.items ?? []).map((item) => [item.guid >>> 0, item]),
+        );
+        const backpackByGuid = new Map<number, LiveApiSchemas["InventoryItemView"]>();
+        for (const container of inventory?.containers ?? []) {
+          for (const item of container.items) {
+            backpackByGuid.set(item.guid >>> 0, item);
+          }
+        }
+        const items: StrategistGearDetail[] = [];
+        const missing: number[] = [];
+        const batchSize = 4;
+        for (let i = 0; i < guids.length; i += batchSize) {
+          const chunk = guids.slice(i, i + batchSize);
+          const details = await Promise.all(
+            chunk.map((guid) =>
+              deps.client
+                .appraiseEntityProperties(guid, undefined, { includeInspection: true })
+                .catch(() => null),
+            ),
+          );
+          for (let j = 0; j < chunk.length; j++) {
+            const guid = chunk[j] as number;
+            const detail = details[j];
+            if (!detail) {
+              missing.push(guid);
+              continue;
+            }
+            const eq = equippedByGuid.get(guid);
+            const bp = backpackByGuid.get(guid);
+            items.push(
+              projectStrategistGearDetail(detail, {
+                location: eq ? "equipped" : "backpack",
+                ...(eq ? { slots: eq.slots } : {}),
+                ...(bp
+                  ? { container: bp.container, category: bp.category, isRare: bp.isRare }
+                  : {}),
+              }),
+            );
+          }
+        }
+        sendJson(res, 200, { items, ...(missing.length > 0 ? { missing } : {}) });
         return;
       }
 
@@ -619,6 +777,66 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const candidateTrace = deps.rootDir ? path.join(deps.rootDir, ".bot", "trace.jsonl") : null;
         const traceFile = candidateTrace && fs.existsSync(candidateTrace) ? candidateTrace : null;
 
+        // Attach cached EntityDetail stats for equipped items and backpack gear candidates
+        // (zero extra wire packets; unappraised GUIDs are listed for read-only `./bot strategist appraise`).
+        const equippedItems = equipment?.items ?? [];
+        const equippedSet = new Set(equippedItems.map((i) => i.guid >>> 0));
+        const backpackGearCandidates: LiveApiSchemas["InventoryItemView"][] = [];
+        for (const container of inventory?.containers ?? []) {
+          if (inventory?.openWorldContainer === container.guid) continue;
+          for (const item of container.items) {
+            if (equippedSet.has(item.guid >>> 0)) continue;
+            if (isStrategistBackpackGear(item)) {
+              backpackGearCandidates.push(item);
+              if (backpackGearCandidates.length >= MAX_BACKPACK_GEAR_DETAILS) break;
+            }
+          }
+          if (backpackGearCandidates.length >= MAX_BACKPACK_GEAR_DETAILS) break;
+        }
+
+        const [rawEqDetails, rawBpDetails] = await Promise.all([
+          Promise.all(
+            equippedItems.map((item) =>
+              deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
+            ),
+          ),
+          Promise.all(
+            backpackGearCandidates.map((item) =>
+              deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
+            ),
+          ),
+        ]);
+
+        const equipmentDetails: StrategistGearDetail[] = [];
+        const unappraisedEquipmentGuids: number[] = [];
+        for (let i = 0; i < equippedItems.length; i++) {
+          const item = equippedItems[i];
+          const detail = rawEqDetails[i];
+          if (!item || !detail) continue;
+          const projected = projectStrategistGearDetail(detail, {
+            location: "equipped",
+            slots: item.slots,
+          });
+          equipmentDetails.push(projected);
+          if (!projected.appraised) unappraisedEquipmentGuids.push(item.guid);
+        }
+
+        const backpackGearDetails: StrategistGearDetail[] = [];
+        const unappraisedBackpackGearGuids: number[] = [];
+        for (let i = 0; i < backpackGearCandidates.length; i++) {
+          const item = backpackGearCandidates[i];
+          const detail = rawBpDetails[i];
+          if (!item || !detail) continue;
+          const projected = projectStrategistGearDetail(detail, {
+            location: "backpack",
+            container: item.container,
+            category: item.category,
+            isRare: item.isRare,
+          });
+          backpackGearDetails.push(projected);
+          if (!projected.appraised) unappraisedBackpackGearGuids.push(item.guid);
+        }
+
         sendJson(res, 200, {
           identity,
           sessionFile,
@@ -630,6 +848,10 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           self,
           sheet,
           equipment,
+          equipmentDetails,
+          unappraisedEquipmentGuids,
+          backpackGearDetails,
+          unappraisedBackpackGearGuids,
           enchantments,
           inventory,
         });

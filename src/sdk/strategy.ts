@@ -452,6 +452,129 @@ export interface ExecuteXpSpendResult {
   error?: string;
 }
 
+/** Trigger metadata used to render a canonical, self-contained Strategist subagent prompt. */
+export interface StrategistBriefInput {
+  reason: "cold-start" | "cadence" | "escalated";
+  detail?: string | null;
+  userGoal?: string | null;
+  tacticalNotes?: string | null;
+  sessionFile: string | null;
+  lastReviewedTs: number;
+  hasStrategy: boolean;
+  hasBuild: boolean;
+}
+
+/**
+ * Render a deterministic, self-contained prompt for the async read-only Strategist subagent so
+ * Tactical never drops required context, schemas, or gear-appraisal reminders under load.
+ */
+export function buildStrategistBrief(input: StrategistBriefInput): string {
+  const lines: string[] = [
+    "You are the async, read-only Strategist subagent for holtburger-agent (Topology A).",
+    "STRICT BOUNDARY: Read-only toward the live game. NEVER run `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, or `./bot server-cmd`.",
+    "Allowed writes: ONLY `./bot strategist set <strategy|build|loot-rules> '<JSON>'`.",
+    "",
+    `Trigger: ${input.reason}${input.detail ? ` — ${input.detail}` : ""}`,
+  ];
+  if (input.userGoal?.trim()) {
+    lines.push(`User goal: ${input.userGoal.trim()}`);
+  }
+  if (input.tacticalNotes?.trim()) {
+    lines.push(`Tactical observations: ${input.tacticalNotes.trim()}`);
+  }
+  lines.push(
+    `Session JSONL: ${input.sessionFile ?? "(none open yet)"} (review events with ts >= ${input.lastReviewedTs})`,
+    `Existing durable state: strategy=${input.hasStrategy ? "present" : "missing"}, build=${input.hasBuild ? "present" : "missing"}`,
+    "",
+    "Required steps:",
+    "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
+    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, and `inventory`.",
+    "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only, non-intrusive) so you compare real stats—never judge upgrades from item names alone. Remember equipped-item appraisals include active item buffs; normalize them out before comparing against unbuffed backpack loot.",
+    "4. Inspect raw JSONL events in `sessionFile` since `lastReviewedTs` directly to spot deaths, combat/nav stalls, supply drag, or XP bottlenecks.",
+    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, XP level caps, and gear milestones—never guess from memory.",
+    "6. Persist updated directives via `./bot strategist set strategy '<JSON>'` (advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
+    "7. Return a concise 5–8 bullet report to Tactical with immediate gear/supply/XP actions and the updated progression goal.",
+  );
+  return lines.join("\n");
+}
+
+/** Compact high-signal item detail projection exposed to Strategist for gear comparison. */
+export interface StrategistGearDetail {
+  guid: number;
+  name: string;
+  location: "equipped" | "backpack";
+  slots?: string[];
+  container?: number;
+  category?: string;
+  isRare?: boolean;
+  appraised: boolean;
+  weaponProfile: LiveApiSchemas["WeaponProfileView"] | null;
+  armorProfile: unknown;
+  inspection: LiveApiSchemas["ObjectInspectionView"] | null;
+  keyProps: Record<string, number | string | boolean>;
+}
+
+const GEAR_KEY_INT_PROPS = [
+  "Value",
+  "EncumbranceVal",
+  "ItemCurMana",
+  "ItemMaxMana",
+  "Structure",
+  "MaxStructure",
+  "ItemWorkmanship",
+  "WieldDifficulty",
+  "WieldRequirements",
+  "WieldSkilltype",
+  "ItemUseable",
+  "ArmorLevel",
+  "Damage",
+] as const;
+
+/** Project an `EntityDetail` into a compact, token-efficient summary for Strategist gear audits. */
+export function projectStrategistGearDetail(
+  detail: LiveApiSchemas["EntityDetail"],
+  meta: {
+    location: "equipped" | "backpack";
+    slots?: string[];
+    container?: number;
+    category?: string;
+    isRare?: boolean;
+  },
+): StrategistGearDetail {
+  const keyProps: Record<string, number | string | boolean> = {};
+  const ints = detail.properties?.ints ?? {};
+  for (const key of GEAR_KEY_INT_PROPS) {
+    const val = ints[key];
+    if (typeof val === "number") {
+      keyProps[key] = val;
+    }
+  }
+  const floats = detail.properties?.floats ?? {};
+  if (typeof floats.DamageVariance === "number") {
+    keyProps.DamageVariance = Number(floats.DamageVariance.toFixed(3));
+  }
+  if (typeof floats.WeaponOffense === "number") {
+    keyProps.WeaponOffense = Number(floats.WeaponOffense.toFixed(3));
+  }
+  if (typeof floats.WeaponDefense === "number") {
+    keyProps.WeaponDefense = Number(floats.WeaponDefense.toFixed(3));
+  }
+  return {
+    guid: detail.guid,
+    name: detail.name,
+    location: meta.location,
+    ...(meta.slots ? { slots: meta.slots } : {}),
+    ...(meta.container !== undefined ? { container: meta.container } : {}),
+    ...(meta.category ? { category: meta.category } : {}),
+    ...(meta.isRare !== undefined ? { isRare: meta.isRare } : {}),
+    appraised: detail.inspection !== null && detail.inspection !== undefined,
+    weaponProfile: detail.weaponProfile ?? null,
+    armorProfile: detail.armorProfile ?? null,
+    inspection: detail.inspection ?? null,
+    keyProps,
+  };
+}
+
 /**
  * Deterministically spend unassigned XP according to `build` by stepping rank-by-rank against
  * live `/v1/self/sheet` (using exact cumulative `nextRankXp - spentXp` and `maxRanks`).

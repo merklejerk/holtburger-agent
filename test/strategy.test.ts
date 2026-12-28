@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import { createStateStore } from "../src/sdk/state.js";
 import {
+  buildStrategistBrief,
   DEFAULT_LOOT_RULES,
   executeBuildXpSpend,
   loadBuildDocument,
@@ -14,6 +15,7 @@ import {
   parseLootRulesDocument,
   parseStrategyDocument,
   planNextXpSpendStep,
+  projectStrategistGearDetail,
   saveBuildDocument,
   saveLootRules,
   saveStrategyDocument,
@@ -311,5 +313,58 @@ describe("planNextXpSpendStep & executeBuildXpSpend", () => {
     expect(live.spentXp).toBe(12_000);
     expect(live.remainingUnassignedXp).toBe(3_000);
     expect(coordRanks).toBe(190);
+  });
+
+  it("renders a canonical self-contained Strategist brief with goal, notes, and appraisal guidance", () => {
+    const prompt = buildStrategistBrief({
+      reason: "escalated",
+      detail: "dying to Tusker Guards",
+      userGoal: "Level 40 to 60 cleanly",
+      tacticalNotes: "Pathwarden armor getting chunked; 2 unappraised bows in pack 1",
+      sessionFile: "/tmp/session.jsonl",
+      lastReviewedTs: 1735350000000,
+      hasStrategy: true,
+      hasBuild: false,
+    });
+    expect(prompt).toContain("STRICT BOUNDARY: Read-only toward the live game");
+    expect(prompt).toContain("Trigger: escalated — dying to Tusker Guards");
+    expect(prompt).toContain("User goal: Level 40 to 60 cleanly");
+    expect(prompt).toContain("Tactical observations: Pathwarden armor getting chunked");
+    expect(prompt).toContain("/tmp/session.jsonl");
+    expect(prompt).toContain("ts >= 1735350000000");
+    expect(prompt).toContain("./bot strategist appraise");
+    expect(prompt).toContain("knowledge/gear-and-economy.md");
+    expect(prompt).toContain("strategy=present, build=missing");
+  });
+
+  it("projects EntityDetail into a compact Strategist gear summary with appraised flag and keyProps", () => {
+    const detail = {
+      guid: 0x8000_1234,
+      name: "Composite Bow",
+      weaponProfile: { damageType: 2, weaponTime: 40, weaponSkill: 47, weaponOffense: 1.08 },
+      armorProfile: null,
+      inspection: { kind: "weapon", details: { spells: ["Blood Drinker VI"] } },
+      properties: {
+        ints: { Value: 4500, EncumbranceVal: 350, ItemCurMana: 120, ItemMaxMana: 500 },
+        floats: { DamageVariance: 0.25, WeaponOffense: 1.08 },
+      },
+    } as unknown as LiveApiSchemas["EntityDetail"];
+
+    const projected = projectStrategistGearDetail(detail, {
+      location: "equipped",
+      slots: ["missile-weapon"],
+    });
+    expect(projected.guid).toBe(0x8000_1234);
+    expect(projected.location).toBe("equipped");
+    expect(projected.slots).toEqual(["missile-weapon"]);
+    expect(projected.appraised).toBe(true);
+    expect(projected.keyProps).toEqual({
+      Value: 4500,
+      EncumbranceVal: 350,
+      ItemCurMana: 120,
+      ItemMaxMana: 500,
+      DamageVariance: 0.25,
+      WeaponOffense: 1.08,
+    });
   });
 });

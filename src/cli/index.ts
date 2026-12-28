@@ -583,8 +583,8 @@ function printHelp(): void {
       "  weakness <wcid|guid|typeId> [--guid | --type]           Query creature weaknesses without loading raw JSON",
       "  loadout <list|add|add-equipped|import-bars|remove|clear> Manage character equipment whitelist for combat swaps",
       "  state <list|get|set|delete|path> [ns] [json] [--scope character|world|global] Read/write durable JSON state",
-      "  escalate-strategist <reason>                            Wake Strategist review loop with a tactical struggle report",
-      "  strategist <context|set> ...                            Read-only context bundle or validated strategy/build/loot-rules write",
+      "  escalate-strategist <reason> [--goal <text>] [--notes <text>] Log struggle & emit canonical Strategist brief",
+      "  strategist <brief|context|appraise|set> ...             Canonical brief, context/gear appraisal, or validated directive write",
       "  spend-xp [--dry-run] [--max-steps <n>]                  Deterministically spend XP per character/build.json + maxRanks",
       "",
     ].join("\n"),
@@ -1585,14 +1585,46 @@ async function main(): Promise<void> {
     case "escalate-strategist": {
       const reason = positional.join(" ").trim();
       if (!reason) {
-        throw new Error('Usage: ./bot escalate-strategist "<reason>"');
+        throw new Error(
+          'Usage: ./bot escalate-strategist "<reason>" [--goal "<user goal>"] [--notes "<tactical notes>"]',
+        );
       }
-      await callDaemonAndPrint(rootDir, "POST", "/daemon/escalate-strategist", { reason });
+      const goal = typeof flags.goal === "string" ? flags.goal.trim() : undefined;
+      const notes = typeof flags.notes === "string" ? flags.notes.trim() : undefined;
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/escalate-strategist", {
+        reason,
+        ...(goal ? { goal } : {}),
+        ...(notes ? { notes } : {}),
+      });
       return;
     }
 
     case "strategist": {
       const action = (positional[0] ?? "context").toLowerCase();
+      if (action === "brief") {
+        const reason = typeof flags.reason === "string" ? flags.reason.trim() : undefined;
+        const detail = typeof flags.detail === "string" ? flags.detail.trim() : undefined;
+        const goal = typeof flags.goal === "string" ? flags.goal.trim() : undefined;
+        const notes = typeof flags.notes === "string" ? flags.notes.trim() : undefined;
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/strategist-brief", {
+          ...(reason ? { reason } : {}),
+          ...(detail ? { detail } : {}),
+          ...(goal ? { goal } : {}),
+          ...(notes ? { notes } : {}),
+        });
+        return;
+      }
+
+      if (action === "appraise") {
+        const rawGuids = positional.slice(1);
+        if (rawGuids.length === 0) {
+          throw new Error("Usage: ./bot strategist appraise <guid1> [guid2 ...]");
+        }
+        const guids = rawGuids.map((raw) => parseNumericId(raw, "item GUID"));
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/strategist-appraise", { guids });
+        return;
+      }
+
       if (action === "context") {
         const { baseUrl } = await requireLiveDaemon(rootDir);
         const context = await daemonJson<Record<string, unknown>>(
@@ -1664,7 +1696,7 @@ async function main(): Promise<void> {
       }
 
       throw new Error(
-        "Usage: ./bot strategist <context [--since <ts>] [--tail <n>] | set <strategy|build|loot-rules> '<JSON>'>",
+        "Usage: ./bot strategist <brief [--reason <r>] [--goal <g>] [--notes <n>] | context [--since <ts>] [--tail <n>] | appraise <guid...> | set <strategy|build|loot-rules> '<JSON>'>",
       );
     }
 

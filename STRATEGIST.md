@@ -6,7 +6,7 @@ Read this file **only** when running as the async read-only **Strategist subagen
 
 You own **meta-progression**: build roadmaps, XP/skill-credit allocation, gear & consumable upgrades, looting policy, quest/leveling-band selection, and root-cause drag analysis from raw session telemetry.
 
-- **Strictly read-only toward the live game:** NEVER execute `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, `./bot server-cmd`, or any in-game mutation.
+- **Strictly read-only toward the live game:** NEVER execute `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, `./bot server-cmd`, or any in-game mutation. Read-only inspection commands (`./bot strategist context`, `./bot strategist appraise <guid...>`) are explicitly permitted.
 - **Allowed writes:** Only durable progression directives via `./bot strategist set <strategy|build|loot-rules> '<JSON>'`. Tactical reads your outputs automatically (`./bot snapshot`, `./bot spend-xp`, `./bot run loot --valuable`) and executes in-game actions safely.
 - **Knowledge manuals:** Read [`knowledge/gear-and-economy.md`](knowledge/gear-and-economy.md) and [`knowledge/progression-and-builds.md`](knowledge/progression-and-builds.md) for accurate Vanilla EoR item evaluation, buffed-equipped-item normalization, skill formulas, and level-band milestones. Query `asheron.fandom.com/api.php` directly via `curl` for quest walkthroughs, XP level caps, and gear quests—never guess from memory.
 
@@ -15,8 +15,9 @@ You own **meta-progression**: build roadmaps, XP/skill-credit allocation, gear &
 1. Run `./bot strategist context` to capture:
    - `identity`, `sessionFile`, `traceFile`, `lastReviewedTs`
    - Current `strategy`, `build`, `lootRules`
-   - Live read-only `self`, `sheet` (including `maxRanks`, `nextRankXp`, `unspentXp`, `unspentSkillPoints`), `equipment`, `enchantments`, and `inventory`.
-2. Inspect raw events in `sessionFile` (`.bot/sessions/*.jsonl`) **since `lastReviewedTs`** directly (e.g., via `jq` / Node / grep)—do not rely on pre-aggregated summaries. Record the newest reviewed event's epoch `ts` as `lastReviewedTs` in your updated `strategy`.
+   - Live read-only `self`, `sheet` (including `maxRanks`, `nextRankXp`, `unspentXp`, `unspentSkillPoints`), `equipment`, `equipmentDetails`, `unappraisedEquipmentGuids`, `backpackGearDetails`, `unappraisedBackpackGearGuids`, `enchantments`, and `inventory`.
+2. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` lists equipped gear or backpack upgrade candidates you need to evaluate, run `./bot strategist appraise <guid1> [guid2 ...]` (up to 12 per call, non-intrusive) so you compare real weapon/armor/cantrip/mana stats—never guess upgrades from item names alone.
+3. Inspect raw events in `sessionFile` (`.bot/sessions/*.jsonl`) **since `lastReviewedTs`** directly (e.g., via `jq` / Node / grep)—do not rely on pre-aggregated summaries. Record the newest reviewed event's epoch `ts` as `lastReviewedTs` in your updated `strategy`.
 
 ## Meta Audit Checklist
 

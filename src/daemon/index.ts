@@ -5,7 +5,11 @@ import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiClient } from "../sdk/client.js";
 import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
 import { createStateStore } from "../sdk/state.js";
-import { tryLoadStrategyDocument } from "../sdk/strategy.js";
+import {
+  buildStrategistBrief,
+  tryLoadBuildDocument,
+  tryLoadStrategyDocument,
+} from "../sdk/strategy.js";
 import { HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
@@ -165,6 +169,9 @@ async function main(): Promise<void> {
   });
   bridge = liveBridge;
 
+  let lastStrategistCheckinAt = startedAt;
+  let coldStartNudged = false;
+
   const { server, listen } = createDaemonServer({
     rootDir,
     apiUrl,
@@ -178,17 +185,21 @@ async function main(): Promise<void> {
     onRecallDispatched: () => {
       standbyDefense.suppressUntil = Date.now() + 18_000;
     },
+    onStrategistTriggered: (atMs: number) => {
+      lastStrategistCheckinAt = Math.max(lastStrategistCheckinAt, atMs);
+      coldStartNudged = true;
+    },
     onShutdown: async () => {
       await shutdown();
     },
   });
 
   // Passive Strategist cadence timer (default 30 min; zero rigid death/error thresholds).
-  // Tactical stays in control of struggle escalations via `./bot escalate-strategist`.
+  // Emits a single cold-start nudge after 60s if no strategy/build exists yet and Tactical
+  // hasn't already initiated a Strategist review.
   const cadenceEnv = Number(process.env.HOLTBURGER_STRATEGIST_CADENCE_MS ?? "");
   const strategistCadenceMs =
     Number.isFinite(cadenceEnv) && cadenceEnv >= 0 ? cadenceEnv : 30 * 60_000;
-  let lastStrategistCheckinAt = startedAt;
   const strategistTimer =
     strategistCadenceMs > 0
       ? setInterval(() => {
@@ -207,20 +218,57 @@ async function main(): Promise<void> {
               characterGuid: liveBridge.self?.guid ?? liveBridge.info?.characterGuid ?? null,
             },
           });
-          const lastReviewedTs = tryLoadStrategyDocument(store)?.lastReviewedTs ?? 0;
+          const strategy = tryLoadStrategyDocument(store);
+          const build = tryLoadBuildDocument(store);
+          const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
           const now = Date.now();
+          const sessionFile = sessionLog.getStatus().filePath;
+
+          if (!coldStartNudged && strategy === null && build === null) {
+            coldStartNudged = true;
+            lastStrategistCheckinAt = now;
+            const detail =
+              "No strategy or build roadmap saved yet for this character; run initial meta review";
+            inbox.push({
+              kind: "strategist-checkin-due",
+              source: { kind: "system" },
+              reason: "cold-start",
+              detail,
+              lastReviewedTs,
+              sessionFile,
+              prompt: buildStrategistBrief({
+                reason: "cold-start",
+                detail,
+                sessionFile,
+                lastReviewedTs,
+                hasStrategy: false,
+                hasBuild: false,
+              }),
+            });
+            return;
+          }
+
           const baseline = Math.max(lastStrategistCheckinAt, lastReviewedTs);
           if (now - baseline < strategistCadenceMs) {
             return;
           }
           lastStrategistCheckinAt = now;
+          const detail = `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`;
           inbox.push({
             kind: "strategist-checkin-due",
             source: { kind: "system" },
             reason: "cadence",
-            detail: `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`,
+            detail,
             lastReviewedTs,
-            sessionFile: sessionLog.getStatus().filePath,
+            sessionFile,
+            prompt: buildStrategistBrief({
+              reason: "cadence",
+              detail,
+              sessionFile,
+              lastReviewedTs,
+              hasStrategy: strategy !== null,
+              hasBuild: build !== null,
+            }),
           });
         }, 60_000)
       : null;
