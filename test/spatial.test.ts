@@ -8,6 +8,7 @@ import {
   formatOutdoorCoords,
   forwardUnit2d,
   isIndoorLandblock,
+  isUnexpectedTeleportTransition,
   landblockBlock,
   landblockCell,
   parseUint32Id,
@@ -117,5 +118,33 @@ describe("spatial helpers", () => {
     // Falls back cleanly when cell list is empty.
     expect(resolveIndoorCellId([], { x: 0, y: 0, z: 0 }, 0x880202c0)).toBe(0x880202c0);
     expect(resolveIndoorCellId([], { x: 0, y: 0, z: 0 })).toBeNull();
+  });
+
+  it("allows adjacent indoor-outdoor building crossings without triggering unexpected teleport", () => {
+    const rot = { w: 1, x: 0, y: 0, z: 0 };
+    // Exiting Frest Greelving Mansion indoor cell in 0xB687 to adjacent outdoor block 0xB686.
+    const indoorMansion = {
+      landblockId: 0xb6870101,
+      coords: { x: 10, y: 10, z: 80 },
+      rotation: rot,
+    };
+    const outdoorAdjacent = {
+      landblockId: 0xb686003f,
+      coords: { x: 10, y: 188, z: 80 },
+      rotation: rot,
+    };
+    expect(isUnexpectedTeleportTransition(indoorMansion, outdoorAdjacent)).toBe(false);
+    expect(isUnexpectedTeleportTransition(outdoorAdjacent, indoorMansion)).toBe(false);
+
+    // Jumping to a distant indoor dungeon block IS an unexpected teleport.
+    const distantDungeon = { landblockId: 0x01640101, coords: { x: 0, y: 0, z: 0 }, rotation: rot };
+    expect(isUnexpectedTeleportTransition(indoorMansion, distantDungeon)).toBe(true);
+    // Jumping to a distant outdoor block from indoors IS an unexpected teleport.
+    const distantOutdoor = {
+      landblockId: 0xa9b40029,
+      coords: { x: 10, y: 10, z: 90 },
+      rotation: rot,
+    };
+    expect(isUnexpectedTeleportTransition(indoorMansion, distantOutdoor)).toBe(true);
   });
 });

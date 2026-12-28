@@ -5,6 +5,7 @@ import {
   collectWalkableComponentToCell,
   DEFAULT_SURFACE_CLEARANCE_M,
   executeJumpChain,
+  findIndoorJumpGap,
   isGoalSurface,
   MAX_GOAL_FLOOR_Z_DELTA_M,
   planJumpChain,
@@ -487,14 +488,14 @@ describe("jump-nav vertical surface solver", () => {
               truncated: false,
             };
           }
-          if (req.kind === "indoor-path") {
+          if (req.kind === "path") {
             // Only the open floor (x < 314) has a walkable path to the hallway; behind-bar (x > 315) is still trapped.
             const escaped = (req.from?.coords.x ?? 999) < 314;
             return {
-              kind: "indoor-path" as const,
+              kind: "path" as const,
               reachable: escaped,
+              reachedGoal: escaped,
               waypoints: escaped ? [req.from ?? curPos, req.to] : [],
-              cellIds: escaped ? [tavernCell, hallwayCell] : [],
               totalDistance: escaped ? 8 : 0,
             };
           }
@@ -536,5 +537,101 @@ describe("jump-nav vertical surface solver", () => {
     expect(res.reached).toBe(true);
     expect(res.hopsExecuted).toBe(1);
     expect(curPos.coords.x).toBeCloseTo(312.5, 1);
+  });
+
+  it("localizes a remote indoor jumping shaft via cell-portal graph, skipping mid-shaft ledges", () => {
+    const mkCell = (
+      cellId: number,
+      floorPoint: LiveApiSchemas["Vector3"] | null,
+      portals: Array<{ otherCellId: number; traversal: "walk" | "drop" | "ledge" | "none" }>,
+    ): LiveApiSchemas["WorldCellsView"]["cells"][number] => ({
+      cellId,
+      origin: floorPoint ?? { x: 50, y: -70, z: 12 },
+      floorPoint,
+      seenOutside: false,
+      visibleCells: [],
+      portals: portals.map((p) => ({
+        otherCellId: p.otherCellId,
+        isOutdoor: false,
+        center: { x: 0, y: 0, z: 0 },
+        floorCenter: { x: 0, y: 0, z: 0 },
+        minZ: 0,
+        height: 3,
+        width: 3,
+        walkable: p.traversal === "walk",
+        traversal: p.traversal,
+        vertices: [],
+      })),
+    });
+
+    const cells = [
+      // Lower corridor -> shaft base
+      mkCell(0x58600104, { x: 14, y: -70, z: 0 }, [{ otherCellId: 0x5860013b, traversal: "walk" }]),
+      mkCell(0x5860013b, { x: 50, y: -70, z: 0 }, [
+        { otherCellId: 0x58600104, traversal: "walk" },
+        { otherCellId: 0x58600221, traversal: "none" },
+      ]),
+      // Vertical shaft with floorless air cell and mid-shaft ledge (z=13)
+      mkCell(0x58600221, null, [
+        { otherCellId: 0x5860013b, traversal: "drop" },
+        { otherCellId: 0x58600253, traversal: "none" },
+      ]),
+      mkCell(0x58600253, { x: 54.6, y: -70.4, z: 13.05 }, [
+        { otherCellId: 0x58600221, traversal: "drop" },
+        { otherCellId: 0x586002cd, traversal: "none" },
+      ]),
+      // Top rim -> upper hallway -> deep goal
+      mkCell(0x586002cd, { x: 54.6, y: -70, z: 30.03 }, [
+        { otherCellId: 0x58600253, traversal: "drop" },
+        { otherCellId: 0x586002d8, traversal: "walk" },
+      ]),
+      mkCell(0x586002d8, { x: 60, y: -70, z: 30 }, [
+        { otherCellId: 0x586002cd, traversal: "walk" },
+        { otherCellId: 0x586002ee, traversal: "walk" },
+      ]),
+      mkCell(0x586002ee, { x: 90, y: -70, z: 30 }, [
+        { otherCellId: 0x586002d8, traversal: "walk" },
+      ]),
+    ];
+
+    const gap = findIndoorJumpGap(cells, 0x58600104, 0x586002ee);
+    expect(gap).not.toBeNull();
+    expect(gap?.approachCell.cellId).toBe(0x5860013b);
+    expect(gap?.exitCell.cellId).toBe(0x586002cd);
+
+    // Purely walkable routes return null (no bogus jump gap).
+    expect(findIndoorJumpGap(cells, 0x58600104, 0x5860013b)).toBeNull();
+    expect(findIndoorJumpGap(cells, 0x586002cd, 0x586002ee)).toBeNull();
+  });
+
+  it("allows high-rise vertical hops (>10.5m) supported by maxed Jump skill", async () => {
+    const startPos = makeWorldPos(0x58600274, 35.5, -70.5, 18.2);
+    const upperHall = {
+      ...makePad(0x586002d8, 58.3, -70.0, 30.0, 3.0, 3.0),
+      jump: { reachable: false, power: null, landedPosition: null, apexZ: null },
+    };
+
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "walkable-surfaces") {
+        return { kind: "walkable-surfaces" as const, surfaces: [upperHall], truncated: false };
+      }
+      if (req.kind === "jump-to") {
+        // +11.8m vertical climb succeeds at 61% power.
+        return { kind: "jump-to" as const, reachable: true, attempts: 1, power: 0.61, apexZ: 31.2 };
+      }
+      throw new Error(`Unexpected preview: ${req.kind}`);
+    });
+
+    const ctx = makeTaskContext({ client: { preview } });
+    const plan = await planJumpChain(
+      ctx,
+      startPos,
+      { kind: "cells", cellIds: new Set([0x586002d8]), targetPos: upperHall.position },
+      { topology: { landblockId: 0x58600000, isOutdoor: false, cells: [] } },
+    );
+
+    expect(plan).not.toBeNull();
+    expect(plan?.hops).toHaveLength(1);
+    expect(plan?.hops[0]?.target.landblockId).toBe(0x586002d8);
   });
 });

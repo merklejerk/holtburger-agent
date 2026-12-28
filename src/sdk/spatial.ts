@@ -80,6 +80,30 @@ export function hasIndoorCellAt(
 }
 
 /**
+ * Determine whether moving from `prevPos` to `currPos` represents an unexpected teleport.
+ * Allows crossing directly between an outdoor landblock and an adjacent indoor building block
+ * (e.g., exiting a mansion straddling `0xB687 -> 0xB686`) where `worldDistance` returns `null`.
+ */
+export function isUnexpectedTeleportTransition(
+  prevPos: LiveApiSchemas["WorldPosition"],
+  currPos: LiveApiSchemas["WorldPosition"],
+): boolean {
+  const stepFromLast = worldDistance(prevPos, currPos);
+  if (stepFromLast !== null) return false;
+  const prevBlock = landblockBlock(prevPos.landblockId);
+  const currBlock = landblockBlock(currPos.landblockId);
+  const bxPrev = (prevBlock >>> 24) & 0xff;
+  const byPrev = (prevBlock >>> 16) & 0xff;
+  const bxCurr = (currBlock >>> 24) & 0xff;
+  const byCurr = (currBlock >>> 16) & 0xff;
+  const adjacentOutdoorBuildingCrossing =
+    Math.abs(bxPrev - bxCurr) <= 1 &&
+    Math.abs(byPrev - byCurr) <= 1 &&
+    isIndoorLandblock(prevPos.landblockId) !== isIndoorLandblock(currPos.landblockId);
+  return !adjacentOutdoorBuildingCrossing;
+}
+
+/**
  * Resolve the indoor EnvCell ID containing `(point.x, point.y, point.z)` from a `/v1/world/cells` list.
  * Prefers cells whose 10m x 10m box contains `(x, y)` on the same floor band (`|floorZ - z| <= 2m`),
  * then picks the closest cell center (`floorPoint ?? origin`). Falls back to `fallbackCellId ?? null`.

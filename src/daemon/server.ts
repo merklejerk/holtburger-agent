@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import type {
   BotPausedPayload,
   DaemonStatus,
@@ -9,6 +11,12 @@ import type {
 import type { LiveApiClient } from "../sdk/client.js";
 import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
 import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
+import { createStateStore, type StateIdentity } from "../sdk/state.js";
+import {
+  tryLoadBuildDocument,
+  tryLoadLootRules,
+  tryLoadStrategyDocument,
+} from "../sdk/strategy.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
 import type { HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
@@ -34,6 +42,7 @@ const ALWAYS_ALLOWED_COMMAND_KINDS = new Set<string>([
 ]);
 
 interface DaemonServerDeps {
+  rootDir?: string;
   apiUrl: string;
   startedAt: number;
   client: LiveApiClient;
@@ -45,6 +54,7 @@ interface DaemonServerDeps {
   supervisor: TaskSupervisor;
   hud?: HudController;
   sessionLog?: SessionRecorder;
+  onRecallDispatched?: () => void;
   onShutdown: () => Promise<void>;
 }
 
@@ -99,6 +109,24 @@ function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
   };
 }
 
+interface DaemonIdentityInfo {
+  worldName?: string | null;
+  characterName?: string | null;
+  characterGuid?: number | null;
+}
+
+function resolveDaemonIdentity(
+  info: DaemonIdentityInfo | null | undefined,
+  fallbackInfo: DaemonIdentityInfo | null | undefined,
+  self: { name?: string | null; guid?: number | null } | null | undefined,
+): StateIdentity {
+  return {
+    worldName: info?.worldName ?? fallbackInfo?.worldName ?? null,
+    characterName: self?.name ?? info?.characterName ?? fallbackInfo?.characterName ?? null,
+    characterGuid: self?.guid ?? info?.characterGuid ?? fallbackInfo?.characterGuid ?? null,
+  };
+}
+
 async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
   const [info, self, combat, selection, social, entities, enchantments] = await Promise.all([
     deps.client.getInfo(),
@@ -148,6 +176,11 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     };
   });
 
+  const stateStore = createStateStore({
+    identity: resolveDaemonIdentity(info, null, self),
+  });
+  const activeStrategy = tryLoadStrategyDocument(stateStore);
+
   const snapshot: Record<string, unknown> = {
     lifecycle: info.lifecycle,
     automationPaused: info.automationPaused,
@@ -155,6 +188,17 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     pauseReasons: deps.supervisor.getPauseReasons(),
     multiplayer: deps.supervisor.multiplayer,
     activeTask: deps.supervisor.activeTask,
+    ...(activeStrategy
+      ? {
+          strategy: {
+            activeGoal: activeStrategy.activeGoal,
+            ...(activeStrategy.huntingZone ? { huntingZone: activeStrategy.huntingZone } : {}),
+            upgradeTargets: activeStrategy.upgradeTargets,
+            directives: activeStrategy.directives,
+            lastReviewedTs: activeStrategy.lastReviewedTs,
+          },
+        }
+      : {}),
     self: self
       ? {
           guid: self.guid,
@@ -531,6 +575,67 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         return;
       }
 
+      if (pathname === "/daemon/escalate-strategist" && method === "POST") {
+        const body = await readJsonBody<{ reason?: unknown }>(req, res);
+        if (!body) return;
+        const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+        if (!reason) {
+          sendJson(res, 400, { error: "Missing required non-empty 'reason' field" });
+          return;
+        }
+        const store = createStateStore({
+          identity: resolveDaemonIdentity(deps.bridge.info, null, deps.bridge.getSelfSummary()),
+        });
+        const lastReviewedTs = tryLoadStrategyDocument(store)?.lastReviewedTs ?? 0;
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        deps.sessionLog?.recordNote("pivot", `Escalated to Strategist: ${reason}`);
+        const pushed = deps.inbox.push({
+          kind: "strategist-checkin-due",
+          source: { kind: "system" },
+          reason: "escalated",
+          detail: reason,
+          lastReviewedTs,
+          sessionFile,
+        });
+        sendJson(res, 200, { ok: true, event: pushed });
+        return;
+      }
+
+      if (pathname === "/daemon/strategist-context" && method === "GET") {
+        const [info, self, sheet, equipment, enchantments, inventory] = await Promise.all([
+          deps.client.getInfo().catch(() => null),
+          deps.client.getSelf().catch(() => null),
+          deps.client.getSelfSheet().catch(() => null),
+          deps.client.getEquipment().catch(() => null),
+          deps.client.getEnchantments().catch(() => null),
+          deps.client.getInventory().catch(() => null),
+        ]);
+        const identity = resolveDaemonIdentity(info, deps.bridge.info, self);
+        const store = createStateStore({ identity });
+        const strategy = tryLoadStrategyDocument(store);
+        const build = tryLoadBuildDocument(store);
+        const lootRules = tryLoadLootRules(store);
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const candidateTrace = deps.rootDir ? path.join(deps.rootDir, ".bot", "trace.jsonl") : null;
+        const traceFile = candidateTrace && fs.existsSync(candidateTrace) ? candidateTrace : null;
+
+        sendJson(res, 200, {
+          identity,
+          sessionFile,
+          traceFile,
+          lastReviewedTs: strategy?.lastReviewedTs ?? 0,
+          strategy,
+          build,
+          lootRules,
+          self,
+          sheet,
+          equipment,
+          enchantments,
+          inventory,
+        });
+        return;
+      }
+
       if (pathname === "/daemon/shutdown" && method === "POST") {
         sendJson(res, 200, { ok: true });
         void deps.onShutdown();
@@ -645,9 +750,14 @@ async function proxyToLiveApi(
     deps.sessionLog?.recordCliAction("screenshot", "Captured viewport screenshot");
   }
 
-  if (method === "POST" && parsedUrl.pathname === "/v1/command" && rawBody !== undefined) {
-    let commandKind: string | null = null;
-    let parsedCmd: Record<string, unknown> | null = null;
+  const isCommandPost =
+    method === "POST" && parsedUrl.pathname === "/v1/command" && rawBody !== undefined;
+  let commandKind: string | null = null;
+  let parsedCmd: Record<string, unknown> | null = null;
+  const callerRole: "cli" | "worker" | "unknown" =
+    caller === "cli" || caller === "worker" ? caller : "unknown";
+
+  if (isCommandPost) {
     try {
       const parsed = JSON.parse(rawBody) as { command?: Record<string, unknown> };
       if (parsed.command && typeof parsed.command.kind === "string") {
@@ -657,6 +767,10 @@ async function proxyToLiveApi(
     } catch {
       sendJson(res, 400, { code: "invalid_request", message: "Invalid JSON body" });
       return;
+    }
+
+    if (commandKind === "recall") {
+      deps.onRecallDispatched?.();
     }
 
     // Keep daemon sticky-marker cache consistent whenever any caller clears markers.
@@ -768,6 +882,43 @@ async function proxyToLiveApi(
 
   const buf = Buffer.from(await upstreamRes.arrayBuffer());
   res.off("close", onClientClose);
+  if (isCommandPost && commandKind !== null && deps.sessionLog) {
+    let parsedRes: Record<string, unknown> | null = null;
+    try {
+      parsedRes = JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
+    } catch {
+      parsedRes = null;
+    }
+    const outcome = parsedRes?.outcome as Record<string, unknown> | undefined;
+    const completion = outcome?.completion as Record<string, unknown> | undefined;
+    const isRejectedOutcome =
+      outcome?.settledBy === "rejected" ||
+      completion?.kind === "rejected" ||
+      outcome?.succeeded === false;
+    const isFailure =
+      upstreamRes.status >= 400 ||
+      parsedRes?.accepted === false ||
+      parsedRes?.timedOut === true ||
+      isRejectedOutcome;
+    if (callerRole === "cli" || isFailure) {
+      const errMsg =
+        typeof parsedRes?.message === "string"
+          ? parsedRes.message
+          : typeof outcome?.error === "string"
+            ? outcome.error
+            : typeof completion?.reason === "string"
+              ? completion.reason
+              : null;
+      deps.sessionLog.recordCommandResult({
+        caller: callerRole,
+        commandKind,
+        status: upstreamRes.status,
+        ...(parsedCmd ? { command: parsedCmd } : {}),
+        ...(outcome !== undefined ? { outcome } : {}),
+        ...(errMsg !== null ? { error: errMsg } : {}),
+      });
+    }
+  }
   if (res.destroyed || res.writableEnded) {
     return;
   }

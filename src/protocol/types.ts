@@ -89,6 +89,19 @@ export type InboxEvent =
       kind: "lifecycle-changed";
       source: { kind: "system" };
       lifecycle: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "strategist-checkin-due";
+      source: { kind: "system" };
+      /** Trigger reason: passive clock cadence, town-hub arrival, or explicit Tactical escalation. */
+      reason: "cadence" | "town-hub" | "escalated";
+      detail?: string;
+      /** Last raw session JSONL timestamp reviewed by the Strategist (`0` if never reviewed). */
+      lastReviewedTs: number;
+      /** Path to the active lossless `.bot/sessions/*.jsonl` file, if open. */
+      sessionFile: string | null;
     };
 
 /** Compact summary of the currently supervised task worker. */

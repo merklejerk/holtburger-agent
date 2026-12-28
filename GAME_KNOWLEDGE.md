@@ -24,7 +24,7 @@ Field manual of verified Asheron's Call (End-of-Retail / ACE) mechanics that tri
   - Below **Level 50** (before choosing a Summoning Mastery), only **Golem** essences (bludgeon, sold by `Geomancers`) are usable.
   - Pets are stationary/tethered to their spawn point—only summon inside engagement range and do not kite mobs away from an active pet.
   - Using an essence on its final charge (`Structure === 1`) **permanently destroys it**; recharge with an `Encapsulated Spirit` first.
-- **Foci & Recalls:** School Foci (`Verdancy`=Life, `Strife`=War, `Shadow`=Void, `Artifice`=Item, `Enchantment`=Creature) replace components. `/lifestone` and `/marketplace` take zero components but channel ~10s and break on damage/movement (not mid-combat escapes—use portal gems, world portals, or break LoS first). Item-school recalls require `Foci of Artifice` + Item skill.
+- **Foci & Recalls:** School Foci (`Verdancy`=Life, `Strife`=War, `Shadow`=Void, `Artifice`=Item, `Enchantment`=Creature) replace components. `/lifestone` and `/marketplace` take zero components but run a long rooting channel (~15s+ observed live) that locks you in place unable to fight or heal and breaks on damage/movement (never use as a mid-combat escape—clear/break LoS and aggro first, or take a world portal). Item-school recalls require `Foci of Artifice` + Item skill.
 - **Buffs & Dispels:** Buffs drive most survivability, damage, and wield checks (item buffs like `Blood Drinker`/`Impenetrability` live on equipped items, not player enchantments). If stripped by enemy Dispel or a dispel floor trap, stop pushing and rebuff immediately.
 - **LoS Through Floors/Doors:** Mobs behind closed doors or underground bunkers can appear within 5–10m in 3D while unreachable; drop obstructed targets.
 
@@ -45,6 +45,7 @@ Field manual of verified Asheron's Call (End-of-Retail / ACE) mechanics that tri
   - Entity spawns and door/lever updates are **cell-PVS scoped**, not 3D-distance scoped.
   - Multi-wing dungeons share `z`-elevations across disconnected wings—BFS connected components from connecting stairs rather than slicing by raw `x`/`y`.
   - Verify a pit's target cell component has a walkable exit/portal before dropping (`> 3m`), and use screenshots on tight spiral stairs/bridges if indoor A\* stalls.
+  - **Edge Guard Physics:** In AC, walking/running cannot cross steep drops (`>= 1.2m` / `normal.z < 0.664`)—the only way past an `edge-drop` lip is a verified low-power `jump-to` (never retry forward run/drive pulses).
 
 ---
 
@@ -68,13 +69,14 @@ Field manual of verified Asheron's Call (End-of-Retail / ACE) mechanics that tri
 - **Phased Build Roadmaps & Resets (`Attribute_and_Skill_Redistribution`, `Fianhe`):**
   - Training a skill (`progression train`) works anytime; **specializing or untraining** requires the lv25+ `Temple of Enlightenment` / `Temple of Forgetfulness` herb-word quests (or `Fianhe`'s 1 free full reset at `Asheron's_Castle`; later resets cost 10 MMDs + 100k Luminance/month).
   - Plan **short / medium / long-term** phases (early leveling utility → mid-game core specs within 70 credits → endgame rounding) and save the plan in `./bot state set build ...`.
-- **Attribute-First XP:** Compare `nextRankXp` and `breakdown.formula` on `/v1/self/sheet`—raising parent attributes scales multiple vitals and skills far more cheaply than pumping raw vitals or high-rank skills directly.
+- **Attribute-First XP & Rank Caps:** Compare `nextRankXp` and `breakdown.formula` on `/v1/self/sheet`—raising parent attributes scales multiple vitals and skills far more cheaply than pumping raw vitals or high-rank skills directly. Respect `maxRanks` on `/v1/self/sheet` (**190** attributes, **196** vitals, **208** trained skills, **226** specialized skills) and note that `nextRankXp` is cumulative to the next rank (`null` for untrained/unusable skills).
 - **Buff & Gear Layering (`Spell_Stacking`):** Cast buffs (I–VIII) do not stack (highest wins). Cantrips (`Minor`–`Legendary`) layer over cast buffs, but all cantrip tiers for the same stat share one group. `Item_Sets`, `Aetheria`, `Cloaks`, and `Rating` layer on top. Enchanted gear needs `Arcane Lore` (or school) to activate and stops working at `0` mana (`Mana_Stones`).
 - **Permanent Power Systems & Economy:**
   - `Aetheria_Quest` unlocks 3 slots (lv 75/150/225); `Augmentations` (125+, +1 free racial) grant permanent stats/burden/death-item perks; `Luminance` (200+) grants aura/rating upgrades; `Societies` (180+, one faction) grant dailies/gear.
   - `Salvaging` + `Tinkering` (elemental rends, crit imbues) dominate mid/late-game gear.
   - Level 1–6 scrolls are bought from town `Archmage`/`Scrivener` vendors; 7–8 come from loot/quests/scribing.
   - Burden `> 100%` cripples movement; death adds `Vitae` and drops highest-value unbonded items (protect with `Attuned & Bonded`, `Ivory`, `Death_Items`, or `Clutch of the Miser`). Verify quest XP level caps and repeat timers (20h/6d/20d/27d) before turning in early.
+  - **`Attuned` Disposal (`Category:Attuned`):** `Attuned` items cannot be dropped on the ground, traded, or handed to players; dispose of unwanted unsellable (`Cannot be Sold`) ones by giving them to a `Town Crier` or draining them with a `Mana Stone` (if enchanted with mana).
 
 ### Primary Attributes (`Attributes`)
 

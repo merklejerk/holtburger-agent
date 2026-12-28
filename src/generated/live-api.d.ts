@@ -4,175 +4,6 @@
  */
 
 export interface paths {
-    "/v1/info": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get client capabilities and session metadata
-         * @description Returns API version, client kind, mounted capabilities, lifecycle state, character identity, pause state, and latest event sequence.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Top-level metadata returned by `GET /v1/info`. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ApiInfo"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/schemas": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List OpenAPI component schema names
-         * @description Returns the sorted list of schema names available under `GET /v1/schema/{name}`.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": string[];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/schema/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get one OpenAPI component schema by name
-         * @description Returns the single JSON Schema definition from `components.schemas[name]` (case-insensitive fallback) without downloading the full OpenAPI document.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
-                    name: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": unknown;
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/events": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Poll or long-poll semantic events
-         * @description Returns ordered events with `seq > since`, optionally filtered by comma-separated `topics` and long-polled up to `waitMs` (max 30000ms).
-         */
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Maximum number of events to return in one page (`1..=500`, default `100`). */
-                    limit?: number;
-                    /** @description Return events with `seq > since` (default `0`). */
-                    since?: number;
-                    /**
-                     * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
-                     *      Valid topics match `ApiEventTopic`.
-                     */
-                    topics?: string | null;
-                    /** @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`). */
-                    waitMs?: number;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Cursor-paginated response from `GET /v1/events`. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["EventsPage"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/characters": {
         parameters: {
             query?: never;
@@ -211,7 +42,121 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/self": {
+    "/v1/combat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get combat stance and engagement state */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CombatView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/command": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute a live automation or UI/HUD command
+         * @description Submits an `ApiCommand` wrapped in `{"command": {"kind": "...", ...}}` with an optional `wait` policy (`accepted` or `settled`). All errors return structured JSON `{"code", "message"}`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            /** @description Request envelope for `POST /v1/command`. */
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CommandRequest"];
+                };
+            };
+            responses: {
+                /** @description Response returned by `POST /v1/command` and WS `command` requests. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CommandResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/content/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List static skill definitions */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SkillDefinitionView"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/content/spell-components": {
         parameters: {
             query?: never;
             header?: never;
@@ -219,25 +164,27 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get local player vitals, pose, and status
-         * @description Returns current local player GUID, name, world position, outdoor map coordinates (when outdoors), heading, health/stamina/mana, pyreals, burden, combat mode, busy operation, confirmation, and navigation status.
+         * List or search the spell component catalog
+         * @description Maps formula component IDs to names, categories, and item template IDs (WCIDs) for restocking.
          */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Case-insensitive substring match on component name. */
+                    search?: string | null;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SelfView"];
+                        "application/json": components["schemas"]["SpellComponentView"][];
                     };
                 };
             };
@@ -250,7 +197,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/self/sheet": {
+    "/v1/content/spells": {
         parameters: {
             query?: never;
             header?: never;
@@ -258,12 +205,25 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get full character sheet
-         * @description Returns level, XP, attributes, vitals breakdown, skills, armor, resistances, vitae, and titles.
+         * Search static spell catalog
+         * @description Filter definitions by name, school, known spells, or comma-separated spell IDs. Request `include=effectiveComponents` for the active character's foci-aware formula and resolved item template IDs.
          */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Restrict results to spells for which the character currently carries all effective components. */
+                    hasComponents?: boolean;
+                    /** @description Comma-separated decimal spell IDs. */
+                    ids?: string | null;
+                    /** @description Include the active character's effective ingredients. */
+                    include?: components["schemas"]["SpellInclude"] | null;
+                    /** @description When `true`, returns only spells known by the local character. */
+                    known?: boolean;
+                    /** @description Case-insensitive substring match on magic school name. */
+                    school?: string | null;
+                    /** @description Case-insensitive substring match on spell name. */
+                    search?: string | null;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -275,7 +235,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["CharacterSheetView"] | null;
+                        "application/json": components["schemas"]["SpellDefinitionView"][];
                     };
                 };
             };
@@ -288,7 +248,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/self/enchantments": {
+    "/v1/content/spells/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -296,212 +256,31 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get active enchantments
-         * @description Returns active buffs, debuffs, and enchantment layers on the local player.
+         * Get a spell definition by ID
+         * @description Request `include=effectiveComponents` for the active character's resolved ingredients.
          */
         get: {
             parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ResolvedEnchantments"] | null;
-                    };
+                query?: {
+                    /** @description Include the active character's effective ingredients. */
+                    include?: components["schemas"]["SpellInclude"] | null;
                 };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/spells": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get known spells and cast target
-         * @description Returns known spell IDs and the active spell cast target GUID.
-         */
-        get: {
-            parameters: {
-                query?: never;
                 header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Known spells and active cast target (`GET /v1/self/spells`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SpellbookView"];
-                    };
+                path: {
+                    /** @description Decimal spell ID. */
+                    id: number;
                 };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/recalls": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List available recall destinations */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
+                /** @description Static spell metadata from `SpellCatalog`. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["RecallDestination"][];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/options": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get server-stored character options
-         * @description Returns all server-stored CharacterOption flags (e.g. IgnoreFellowshipRequests, AutoRepeatAttacks).
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Server-stored character preference flags (`GET /v1/self/options`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["CharacterOptionsView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/component-targets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get saved component restock targets */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Saved targets for the active character, independent of vendor and catalog availability. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ComponentTargets"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/death-locations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get recorded death locations
-         * @description Returns the last outdoor death location and recent death locations.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["DeathLocationsView"];
+                        "application/json": components["schemas"]["SpellDefinitionView"];
                     };
                 };
             };
@@ -637,44 +416,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/inventory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get inventory containers and currency
-         * @description Returns pyreals, burden, carried containers with item GUIDs, open world container, and projectile supply.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["InventoryView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/equipment": {
         parameters: {
             query?: never;
@@ -713,100 +454,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/combat": {
+    "/v1/events": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Get combat stance and engagement state */
+        /**
+         * Poll or long-poll semantic events
+         * @description Returns ordered events with `seq > since`, optionally filtered by comma-separated `topics` and long-polled up to `waitMs` (max 30000ms).
+         */
         get: {
             parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["CombatView"];
-                    };
+                query?: {
+                    /** @description Maximum number of events to return in one page (`1..=500`, default `100`). */
+                    limit?: number;
+                    /** @description Return events with `seq > since` (default `0`). */
+                    since?: number;
+                    /**
+                     * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
+                     *      Valid topics match `ApiEventTopic`.
+                     */
+                    topics?: string | null;
+                    /** @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`). */
+                    waitMs?: number;
                 };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/trade": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get active player-to-player trade state */
-        get: {
-            parameters: {
-                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
+                /** @description Cursor-paginated response from `GET /v1/events`. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["TradeView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/vendor": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get currently open vendor inventory and rates */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["VendorView"] | null;
+                        "application/json": components["schemas"]["EventsPage"];
                     };
                 };
             };
@@ -855,79 +541,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/social": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get fellowship, allegiance, friends, squelch, and contracts */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Combined social state (`GET /v1/social`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SocialView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/selection": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get currently selected entity GUID */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SelectionView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/hud/waypoint": {
+    "/v1/hud/bars": {
         parameters: {
             query?: never;
             header?: never;
@@ -935,8 +549,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get active outdoor navigation waypoint (h3d only)
-         * @description Returns the active outdoor navigation waypoint shown on h3d's compass, minimap, and world map, or `null` when unset.
+         * Get configured action bars and spell bar (h3d only)
+         * @description Returns a read-only snapshot of the active character's configured h3d action bars (item shortcuts, named equipment loadouts, chat macros) and spell bar tabs.
          */
         get: {
             parameters: {
@@ -947,13 +561,52 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
+                /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["WaypointView"];
+                        "application/json": components["schemas"]["HudBarsView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hud/chat-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get active declarative chat-filter rules (h3d only)
+         * @description Returns all active non-expired declarative chat-filter rules mirrored by h3d (with ID, namespace, channels, matcher, action, and remaining TTL) plus the maximum rule capacity.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["HudChatRulesView"];
                     };
                 };
             };
@@ -1044,7 +697,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/hud/bars": {
+    "/v1/hud/waypoint": {
         parameters: {
             query?: never;
             header?: never;
@@ -1052,8 +705,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get configured action bars and spell bar (h3d only)
-         * @description Returns a read-only snapshot of the active character's configured h3d action bars (item shortcuts, named equipment loadouts, chat macros) and spell bar tabs.
+         * Get active outdoor navigation waypoint (h3d only)
+         * @description Returns the active outdoor navigation waypoint shown on h3d's compass, minimap, and world map, or `null` when unset.
          */
         get: {
             parameters: {
@@ -1064,13 +717,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
+                /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["HudBarsView"];
+                        "application/json": components["schemas"]["WaypointView"];
                     };
                 };
             };
@@ -1083,7 +736,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/world/cells": {
+    "/v1/info": {
         parameters: {
             query?: never;
             header?: never;
@@ -1091,28 +744,25 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get resident indoor cell-portal topology
-         * @description Returns the indoor EnvCell connectivity graph (origins, visibility lists, and landblock-space doorway portal polygons/centers) for the player's current landblock or an optional decimal `landblock` ID.
+         * Get client capabilities and session metadata
+         * @description Returns API version, client kind, mounted capabilities, lifecycle state, character identity, pause state, and latest event sequence.
          */
         get: {
             parameters: {
-                query?: {
-                    /** @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock. */
-                    landblock?: number | null;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
+                /** @description Top-level metadata returned by `GET /v1/info`. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["WorldCellsView"];
+                        "application/json": components["schemas"]["ApiInfo"];
                     };
                 };
             };
@@ -1125,7 +775,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/screenshot": {
+    "/v1/inventory": {
         parameters: {
             query?: never;
             header?: never;
@@ -1133,187 +783,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Capture a HUD-free 3D viewport screenshot and camera projection (h3d only)
-         * @description Captures the next WebGL2 3D world frame without 2D HUD overlays and returns `ScreenshotView` JSON containing base64-encoded `image/jpeg` bytes plus frame-atomic AC-space pinhole camera projection (`camera`, or `null` on non-world screens). Optional `maxWidth` and `quality` query parameters.
+         * Get inventory containers and currency
+         * @description Returns pyreals, burden, carried containers with item GUIDs, open world container, and projectile supply.
          */
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Maximum image width in pixels (`64..=2560`, default `960`; aspect ratio preserved). */
-                    maxWidth?: number;
-                    /** @description JPEG quality in `[0.1, 1.0]` (default `0.8`). */
-                    quality?: number;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ScreenshotView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/content/spells": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Search static spell catalog
-         * @description Filter definitions by name, school, known spells, or comma-separated spell IDs. Request `include=effectiveComponents` for the active character's foci-aware formula and resolved item template IDs.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Restrict results to spells for which the character currently carries all effective components. */
-                    hasComponents?: boolean;
-                    /** @description Comma-separated decimal spell IDs. */
-                    ids?: string | null;
-                    /** @description Include the active character's effective ingredients. */
-                    include?: components["schemas"]["SpellInclude"] | null;
-                    /** @description When `true`, returns only spells known by the local character. */
-                    known?: boolean;
-                    /** @description Case-insensitive substring match on magic school name. */
-                    school?: string | null;
-                    /** @description Case-insensitive substring match on spell name. */
-                    search?: string | null;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SpellDefinitionView"][];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/content/spells/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get a spell definition by ID
-         * @description Request `include=effectiveComponents` for the active character's resolved ingredients.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Include the active character's effective ingredients. */
-                    include?: components["schemas"]["SpellInclude"] | null;
-                };
-                header?: never;
-                path: {
-                    /** @description Decimal spell ID. */
-                    id: number;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Static spell metadata from `SpellCatalog`. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SpellDefinitionView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/content/spell-components": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List or search the spell component catalog
-         * @description Maps formula component IDs to names, categories, and item template IDs (WCIDs) for restocking.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Case-insensitive substring match on component name. */
-                    search?: string | null;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SpellComponentView"][];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/content/skills": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List static skill definitions */
         get: {
             parameters: {
                 query?: never;
@@ -1328,7 +800,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SkillDefinitionView"][];
+                        "application/json": components["schemas"]["InventoryView"];
                     };
                 };
             };
@@ -1385,44 +857,611 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/command": {
+    "/v1/schema/{name}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Execute a live automation or UI/HUD command
-         * @description Submits an `ApiCommand` wrapped in `{"command": {"kind": "...", ...}}` with an optional `wait` policy (`accepted` or `settled`). All errors return structured JSON `{"code", "message"}`.
+         * Get one OpenAPI component schema by name
+         * @description Returns the single JSON Schema definition from `components.schemas[name]` (case-insensitive fallback) without downloading the full OpenAPI document.
          */
-        post: {
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/schemas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List OpenAPI component schema names
+         * @description Returns the sorted list of schema names available under `GET /v1/schema/{name}`.
+         */
+        get: {
             parameters: {
                 query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
-            /** @description Request envelope for `POST /v1/command`. */
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["CommandRequest"];
-                };
-            };
+            requestBody?: never;
             responses: {
-                /** @description Response returned by `POST /v1/command` and WS `command` requests. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["CommandResponse"];
+                        "application/json": string[];
                     };
                 };
             };
         };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/screenshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Capture a HUD-free 3D viewport screenshot and camera projection (h3d only)
+         * @description Captures the next WebGL2 3D world frame without 2D HUD overlays and returns `ScreenshotView` JSON containing base64-encoded `image/jpeg` bytes plus frame-atomic AC-space pinhole camera projection (`camera`, or `null` on non-world screens). Optional `maxWidth` and `quality` query parameters.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Maximum image width in pixels (`64..=2560`, default `960`; aspect ratio preserved). */
+                    maxWidth?: number;
+                    /** @description JPEG quality in `[0.1, 1.0]` (default `0.8`). */
+                    quality?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ScreenshotView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/selection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get currently selected entity GUID */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SelectionView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get local player vitals, pose, and status
+         * @description Returns current local player GUID, name, world position, outdoor map coordinates (when outdoors), heading, health/stamina/mana, pyreals, burden, combat mode, busy operation, confirmation, and navigation status.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SelfView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/component-targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get saved component restock targets */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Saved targets for the active character, independent of vendor and catalog availability. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ComponentTargets"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/death-locations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get recorded death locations
+         * @description Returns the last outdoor death location and recent death locations.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DeathLocationsView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/enchantments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get active enchantments
+         * @description Returns active buffs, debuffs, and enchantment layers on the local player.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ResolvedEnchantments"] | null;
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get server-stored character options
+         * @description Returns all server-stored CharacterOption flags (e.g. IgnoreFellowshipRequests, AutoRepeatAttacks).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Server-stored character preference flags (`GET /v1/self/options`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CharacterOptionsView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/recalls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List available recall destinations */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RecallDestination"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/sheet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get full character sheet
+         * @description Returns level, XP, attributes, vitals breakdown, skills, armor, resistances, vitae, and titles.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CharacterSheetView"] | null;
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/spells": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get known spells and cast target
+         * @description Returns known spell IDs and the active spell cast target GUID.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Known spells and active cast target (`GET /v1/self/spells`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpellbookView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/social": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get fellowship, allegiance, friends, squelch, and contracts */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Combined social state (`GET /v1/social`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SocialView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/trade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get active player-to-player trade state */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TradeView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vendor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get currently open vendor inventory and rates */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["VendorView"] | null;
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/world/cells": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get resident indoor cell-portal topology
+         * @description Returns the indoor EnvCell connectivity graph (origins, visibility lists, and landblock-space doorway portal polygons/centers) for the player's current landblock or an optional decimal `landblock` ID.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock. */
+                    landblock?: number | null;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["WorldCellsView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1453,9 +1492,9 @@ export interface paths {
                 101: {
                     headers: {
                         connection?: "upgrade";
-                        upgrade?: "websocket";
                         "sec-websocket-key"?: string;
                         "sec-websocket-protocol"?: string;
+                        upgrade?: "websocket";
                         [name: string]: unknown;
                     };
                     content?: never;
@@ -1535,7 +1574,6 @@ export interface components {
         };
         /** @description One member entry in an allegiance hierarchy. */
         AllegianceMemberView: {
-            title?: string | null;
             /** Format: uint32 */
             contributedXp: number;
             guid: components["schemas"]["Guid"];
@@ -1545,6 +1583,7 @@ export interface components {
             online: boolean;
             /** Format: uint16 */
             rank: number;
+            title?: string | null;
         };
         /** @description Resolved allegiance hierarchy profile (`AllegianceView.profile`). */
         AllegianceProfileView: {
@@ -1568,7 +1607,8 @@ export interface components {
             refreshing: boolean;
         };
         /**
-         * @description Unified mutation command accepted by `POST /v1/command`, `WS /v1/ws`, and TUI V8 scripting.
+         * @description Unified mutation command accepted by `POST /v1/command`, `WS /v1/ws`, TUI V8 scripting, and
+         *      `holtburger-3d` plugins.
          *
          *      Flat commands carry their fields directly alongside `"kind"`. Sub-domain command unions
          *      (`chat`, `fellowship`, `allegiance`, `friends`, `squelch`, `corpse-consent`, `trade`)
@@ -1811,6 +1851,13 @@ export interface components {
              */
             targetPosition: components["schemas"]["WorldPosition"] | null;
         } | {
+            /**
+             * Format: float
+             * @description Optional decoupled horizontal launch speed in m/s (from `JumpToPreview.horizontalSpeedOverride`).
+             *      Requires explicit `power` to be set.
+             * @default null
+             */
+            horizontalSpeedOverride: number | null;
             /** @constant */
             kind: "jump-to";
             /**
@@ -1864,8 +1911,6 @@ export interface components {
             /** @default null */
             waypoint: components["schemas"]["HudWaypointInput"] | null;
         } | {
-            /** @description Optional single-line heading shown in the status panel header. */
-            title?: string | null;
             /**
              * @description Basic markdown body (`**bold**`, `*italic*`, `__underline__`, `~~strikethrough~~`,
              *      `- ` bullets, `- [ ] ` / `- [x] ` checkboxes, `1. ` lists). Omit or pass `null` to clear
@@ -1874,10 +1919,28 @@ export interface components {
             content?: string | null;
             /** @constant */
             kind: "hud-set-status";
+            /** @description Optional single-line heading shown in the status panel header. */
+            title?: string | null;
         } | {
             cue: components["schemas"]["HudAudioCue"];
             /** @constant */
             kind: "hud-play-cue";
+        } | {
+            /** @constant */
+            kind: "hud-upsert-chat-rules";
+            rules: components["schemas"]["HudChatRuleSpec"][];
+        } | {
+            /** @constant */
+            kind: "hud-clear-chat-rules";
+            /** @default null */
+            namespace: string | null;
+        } | {
+            dataBase64: string;
+            envelope: components["schemas"]["OutgoingCustomOpcodeKind"];
+            /** @constant */
+            kind: "send-custom-opcode";
+            /** Format: uint32 */
+            opcode: number;
         };
         /** @description Structured API error returned by `LiveApiEngine`, REST routes, WebSocket responses, and V8 ops. */
         ApiError: {
@@ -1908,11 +1971,18 @@ export interface components {
             /** @constant */
             kind: "confirmation-changed";
         } | {
+            /** @description Associated item GUID when the error originated from `InventoryServerSaveFailed`. */
+            itemGuid?: components["schemas"]["Guid"] | null;
             /** @constant */
             kind: "error-notice";
             message: string;
+            /** @description Origin of the error notice: `"wire"`, `"weenie"`, `"client"`, `"container"`, or `"chat"`. */
             source: string;
             weenieError?: string | null;
+        } | {
+            item: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "inventory-item-examined";
         } | {
             guid: components["schemas"]["Guid"];
             /** @constant */
@@ -2027,6 +2097,12 @@ export interface components {
             result: components["schemas"]["HousingManagementResult"];
         } | {
             channel: string;
+            /**
+             * Format: uint32
+             * @description Raw retail/custom `ChatMessageType` numeric ID when originating from a typed server
+             *      text message.
+             */
+            chatTypeId?: number | null;
             /** @constant */
             kind: "chat";
             message: string;
@@ -2109,6 +2185,13 @@ export interface components {
             soundId: number;
             /** Format: float */
             volume: number;
+        } | {
+            dataBase64: string;
+            envelope: components["schemas"]["IncomingCustomOpcodeKind"];
+            /** @constant */
+            kind: "custom-opcode";
+            /** Format: uint32 */
+            opcode: number;
         };
         /** @description Ordered event envelope returned by `GET /v1/events` and pushed on `WS /v1/ws`. */
         ApiEventEnvelope: {
@@ -2123,7 +2206,7 @@ export interface components {
          * @description Subscription topics for `GET /v1/events` and `WS /v1/ws`.
          * @enum {string}
          */
-        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "books" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "housing" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation";
+        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "books" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "housing" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation" | "custom_opcodes";
         /** @description Top-level metadata returned by `GET /v1/info`. */
         ApiInfo: {
             accountName: string;
@@ -2241,128 +2324,61 @@ export interface components {
         } | {
             /**
              * Format: float
-             * @description Optional planar arrival tolerance in meters around `to` inside the resident collision
-             *      window (default `0.0`; finite in `[0.0, 16.0]`). When `> 0.0`, succeeds upon reaching
-             *      any walkable non-avoid point within `arrivalRadius` of `to` without a closed door
-             *      between that point and `to` — useful for solid outdoor props/POIs.
+             * @description Optional horizontal arrival tolerance in meters around `to` (default `1.0`; finite in
+             *      `[0.0, 8.0]`) — useful for behind-counter vendors or solid props/chests.
              * @default null
              */
             arrivalRadius: number | null;
             /**
-             * @description When `true` (default), avoids currently visible/retained non-target outdoor world
-             *      portal trigger zones (portals containing `to` are automatically exempted so routing
-             *      into an intended outdoor portal still succeeds).
-             * @default true
-             */
-            avoidPortals: boolean;
-            /**
-             * @description Optional circular hazard/mob avoidance zones (`0..=64`) honored by the resident solver.
-             * @default null
-             */
-            avoidPositions: components["schemas"]["OutdoorAvoidZoneSpec"][] | null;
-            /**
-             * Format: float
-             * @description Horizontal capsule clearance radius in meters from tree trunks, rocks, fences, and
-             *      walls (default `0.55`; finite in `[0.25, 1.5]`).
-             * @default null
-             */
-            clearanceRadius: number | null;
-            /**
-             * @description Start outdoor position (defaults to the local player's position). Must be outdoor.
-             * @default null
-             */
-            from: components["schemas"]["WorldPosition"] | null;
-            /**
-             * @description When `true` (default), treats currently visible/retained solid closed dynamic outdoor
-             *      doors/gates in `WorldState` as obstacles (routing around them when open detours exist,
-             *      or returning `blockedByDoor` + ~1.5m approach prefix for walled keeps/fortresses).
-             * @default true
-             */
-            includeDynamicDoors: boolean;
-            /** @constant */
-            kind: "outdoor-path";
-            /**
-             * Format: float
-             * @description Minimum upward terrain/deck normal Z considered walkable (default retail `0.66417414`;
-             *      finite in `(0.0, 1.0]`). Use a stricter margin such as `0.72` to stay clear of cliff rims.
-             * @default null
-             */
-            minSlopeNormalZ: number | null;
-            /**
-             * Format: float
-             * @description Planar A* lattice spacing in meters inside the resident window (default `2.0`; finite
-             *      in `[1.0, 4.0]`). Every step and chord runs 3D sphere sweeps regardless of spacing.
-             * @default null
-             */
-            spacing: number | null;
-            /** @description Target outdoor position anywhere on Dereth within `8192m`. Must be outdoor. */
-            to: components["schemas"]["WorldPosition"];
-        } | {
-            /**
-             * Format: float
-             * @description Optional planar arrival tolerance in meters around `to` (default `0.0`; finite in
-             *      `[0.0, 16.0]`). When `> 0.0`, succeeds upon reaching any walkable, non-avoid floor
-             *      node on the same level within `arrivalRadius` of `to` without a closed door between
-             *      that node and `to` — useful for targeting solid indoor props, chests, pedestals, or
-             *      NPCs.
-             * @default null
-             */
-            arrivalRadius: number | null;
-            /**
-             * @description Optional indoor EnvCell GUIDs (`0..=256`, same landblock) to exclude from routing.
+             * @description Optional indoor EnvCell GUIDs (`0..=256`) to exclude from indoor routing.
              * @default null
              */
             avoidCellIds: components["schemas"]["Guid"][] | null;
             /**
              * @description When `true` (default), avoids currently visible/retained non-target world portal
-             *      trigger zones in the same dungeon landblock (portals containing `to` are automatically
-             *      exempted so routing into an intended portal alcove still succeeds).
+             *      trigger zones (portals covering `to` are automatically exempted).
              * @default true
              */
             avoidPortals: boolean;
             /**
-             * Format: float
-             * @description Horizontal capsule clearance radius in meters from walls, pillars, and balustrades
-             *      (default `0.45`; finite in `[0.25, 1.0]`).
+             * @description Optional circular hazard/mob avoidance zones (`0..=64`) applied at query time.
              * @default null
              */
-            clearanceRadius: number | null;
+            avoidPositions: components["schemas"]["PathAvoidZoneSpec"][] | null;
             /**
-             * @description Optional indoor EnvCell GUID corridor (`1..=256`, same landblock) constraining search.
-             *      Auto-expanded by 1 portal hop so multi-cell staircase wings are not clipped.
-             *      When omitted, expands lazily across the resident dungeon landblock.
+             * @description Optional indoor EnvCell GUID corridor (`1..=256`) constraining indoor search.
              * @default null
              */
             corridorCellIds: components["schemas"]["Guid"][] | null;
             /**
-             * @description Start indoor position (defaults to the local player's position). Must be indoor.
+             * @description Start position (defaults to the local player's position). May be indoor or outdoor.
              * @default null
              */
             from: components["schemas"]["WorldPosition"] | null;
             /**
-             * @description When `true` (default), treats currently visible/retained solid closed dynamic door
-             *      entities in `WorldState` as obstacles (unseen doors beyond PVS are discovered on
-             *      approach).
+             * @description When `true` (default), treats currently visible/retained solid closed dynamic doors as
+             *      obstacles (routing around open detours first, or reporting `blockedByDoor` when all
+             *      routes pass through a closed door).
              * @default true
              */
             includeDynamicDoors: boolean;
             /** @constant */
-            kind: "indoor-path";
+            kind: "path";
             /**
              * Format: float
-             * @description Maximum downward step/drop height in meters admitted per step (default `1.5`, retail
-             *      grounded step-down; finite in `[0.5, 48.0]`). Drops `> 1.5m` are never string-pulled
-             *      across open air and emit explicit lip -> landing waypoint pairs.
+             * @description Maximum vertical drop (meters) allowed across authored indoor drop portals (default
+             *      `0.0`, walkable-only; finite in `[0.0, 12.0]`).
              * @default null
              */
             maxDropHeight: number | null;
             /**
              * Format: float
-             * @description Horizontal grid sample spacing in meters (default `0.75`; finite in `[0.4, 1.5]`).
+             * @description Minimum upward walkable surface normal Z (default retail `0.66417414`; finite in
+             *      `(0.0, 1.0]`).
              * @default null
              */
-            spacing: number | null;
-            /** @description Target indoor position in the same dungeon landblock. Must be indoor. */
+            minSlopeNormalZ: number | null;
+            /** @description Target position anywhere in the resident scene or outdoors within `8192m`. */
             to: components["schemas"]["WorldPosition"];
         } | {
             /**
@@ -2500,11 +2516,8 @@ export interface components {
             kind: "sphere-sweep";
         } & components["schemas"]["SphereSweepPreview"]) | ({
             /** @constant */
-            kind: "outdoor-path";
-        } & components["schemas"]["OutdoorPathPreview"]) | ({
-            /** @constant */
-            kind: "indoor-path";
-        } & components["schemas"]["IndoorPathPreview"]) | ({
+            kind: "path";
+        } & components["schemas"]["PathPreview"]) | ({
             /** @constant */
             kind: "outdoor-coords";
         } & components["schemas"]["OutdoorCoordsPreview"]) | ({
@@ -2605,6 +2618,9 @@ export interface components {
             kind: "hud-bars";
         } | {
             /** @constant */
+            kind: "hud-chat-rules";
+        } | {
+            /** @constant */
             kind: "world-cells";
             /** @default null */
             landblock: components["schemas"]["Guid"] | null;
@@ -2656,6 +2672,8 @@ export interface components {
         };
         /** @description Flattened outcome status of an appraisal (`request-appraisal` / `AppraisalCompleted`). */
         AppraisalStatus: "facts-only" | "ready" | "rejected" | "missing" | "unavailable";
+        /** @description Resolved semantic classification of a server `AttackDone` event. */
+        AttackDoneOutcomeView: "repeat-ready" | "sequence-ended" | "interrupted" | "failed";
         /** @enum {string} */
         AttackHeightSpec: "low" | "medium" | "high";
         AttackProfileSpec: {
@@ -2833,7 +2851,7 @@ export interface components {
             cellId: components["schemas"]["Guid"];
             /**
              * @description Verified walkable interior floor point inside this cell (`null` for floorless air/shaft
-             *      cells). Prefer this over `origin` when targeting `indoor-path`, since `origin` can sit
+             *      cells). Prefer this over `origin` when targeting `path`, since `origin` can sit
              *      inside solid rock on curved cave elbows, mid-air over pits, or outside thin archways.
              */
             floorPoint?: components["schemas"]["Vector3"] | null;
@@ -2850,7 +2868,15 @@ export interface components {
             breakdown: components["schemas"]["AttributeBreakdownView"];
             /** Format: uint32 */
             current: number;
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed by the portal XP table (190 in vanilla EoR).
+             */
+            maxRanks: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
+             */
             nextRankXp?: number | null;
             /** Format: uint32 */
             ranks: number;
@@ -2936,7 +2962,6 @@ export interface components {
         };
         /** @description Complete character sheet snapshot (`GET /v1/self/sheet`). */
         CharacterSheetView: {
-            title?: string | null;
             /** Format: int32 */
             armor: number;
             attributes: components["schemas"]["CharacterAttributeView"][];
@@ -2949,6 +2974,7 @@ export interface components {
             name?: string | null;
             resistances: components["schemas"]["Resistances"];
             skills: components["schemas"]["CharacterSkillView"][];
+            title?: string | null;
             titleSelection?: components["schemas"]["ClientCharacterTitleSelection"] | null;
             /** Format: float */
             vitae: number;
@@ -2956,8 +2982,8 @@ export interface components {
         };
         /** @description One character skill row (`CharacterSheetView.skills`). */
         CharacterSkillView: {
-            description?: string | null;
             availableInEor: boolean;
+            description?: string | null;
             stat: components["schemas"]["SkillStatView"];
         };
         /** @description Effective spell formula bound to the character used to evaluate it. */
@@ -2995,7 +3021,15 @@ export interface components {
             buffedMax: number;
             /** Format: uint32 */
             current: number;
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed by the portal XP table (196 in vanilla EoR).
+             */
+            maxRanks: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
+             */
             nextRankXp?: number | null;
             /** Format: uint32 */
             ranks: number;
@@ -3115,10 +3149,14 @@ export interface components {
         };
         /** @description Typed combat feedback payload emitted by `ApiEvent::CombatFeedback`. */
         CombatFeedbackDetail: {
-            error: string;
+            /** @description Resolved `WeenieError` name when `outcome` is `interrupted` or `failed`; `null` on clean completions. */
+            error?: string | null;
             /** @constant */
             kind: "attack-done";
+            /** @description True for `repeat-ready` and `sequence-ended`; false only for genuine interruptions/failures. */
             ok: boolean;
+            /** @description Semantic outcome normalized by core from ACE's wire `AttackDone` + preceding errors. */
+            outcome: components["schemas"]["AttackDoneOutcomeView"];
         } | {
             /** @constant */
             kind: "attack-commenced";
@@ -3165,6 +3203,18 @@ export interface components {
             /** @constant */
             kind: "player-killed";
             victimId: components["schemas"]["Guid"];
+        } | {
+            /** Format: uint32 */
+            amount: number;
+            criticalHit: boolean;
+            /** @constant */
+            kind: "spell-damage";
+            message: string;
+        } | {
+            /** @constant */
+            kind: "spell-resisted";
+            message: string;
+            selfResisted: boolean;
         };
         /** @description Settlement outcome of `set-combat-mode`. */
         CombatModeOutcome: {
@@ -3383,14 +3433,14 @@ export interface components {
         };
         /** @description Resolved journal facts or an explicit content lookup failure for one identity. */
         ContractRow: {
-            /** @description Authored quest notes. */
-            description: string;
             /** @description Authored quest-area destination. */
             area: components["schemas"]["ContractLocation"];
             /** @description Selected authored contact, absent only when both names are empty. */
             contact?: components["schemas"]["ContractContact"] | null;
             /** @description Absent when no deadline flag exists. */
             deadline?: components["schemas"]["ContractDeadline"] | null;
+            /** @description Authored quest notes. */
+            description: string;
             /**
              * Format: uint32
              * @description Stable identity, never the name.
@@ -3529,7 +3579,6 @@ export interface components {
          *      and optional raw `properties`.
          */
         EntityDetail: {
-            properties?: components["schemas"]["EntityPropertiesView"] | null;
             armorProfile?: unknown;
             /**
              * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
@@ -3576,6 +3625,7 @@ export interface components {
             name: string;
             /** @description Last server-authoritative entity position (`Entity::position`). */
             position: components["schemas"]["WorldPosition"];
+            properties?: components["schemas"]["EntityPropertiesView"] | null;
             /**
              * Format: float
              * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
@@ -3730,6 +3780,8 @@ export interface components {
             strings: {
                 [key: string]: string;
             };
+            /** @description Custom-server / non-retail properties keyed by decimal numeric property ID; omitted when empty. */
+            unknown?: components["schemas"]["UnknownEntityPropertiesView"] | null;
         };
         /** @description Compact summary row returned by `GET /v1/entities`. */
         EntitySummary: {
@@ -4494,6 +4546,85 @@ export interface components {
             actionBars: components["schemas"]["HudActionBar"][];
             spellBar: components["schemas"]["HudSpellBar"];
         };
+        /**
+         * @description UI presentation action applied by a declarative chat-filter rule (never hides the underlying
+         *      chat event from `LiveApiEngine` or other subscribers).
+         */
+        HudChatRuleAction: {
+            /** @constant */
+            kind: "eat";
+        } | {
+            /** @constant */
+            kind: "style";
+            prefix: string;
+        };
+        /**
+         * @description Matching mode of a declarative chat-filter rule evaluated locally in h3d.
+         *
+         *      Patterns are validated with linear-time regular expression syntax (no lookaround or
+         *      backreferences).
+         */
+        HudChatRuleMatch: {
+            /** @constant */
+            kind: "line";
+            pattern: string;
+        } | {
+            endPattern?: string | null;
+            /**
+             * Format: uint32
+             * @description Silence window in milliseconds (`100..=30_000`) after which the active block closes.
+             */
+            idleTimeoutMs: number;
+            /** @constant */
+            kind: "block";
+            /**
+             * Format: uint32
+             * @description Optional maximum lines captured per block (`1..=2_000`).
+             */
+            maxLines?: number | null;
+            startPattern: string;
+        };
+        /** @description One keyed declarative chat-filter rule (`hud-upsert-chat-rules`, `GET /v1/hud/chat-rules`). */
+        HudChatRuleSpec: {
+            /** @description UI presentation action applied when the rule matches. */
+            action: components["schemas"]["HudChatRuleAction"];
+            /** @description Optional lowercase channel names to match (empty matches all inbound chat channels). */
+            channels?: string[];
+            /** @description Stable identifier within `namespace`; upserting the same ID replaces the rule in place. */
+            id: string;
+            /** @description Line or multi-line block matcher evaluated locally in h3d. */
+            match: components["schemas"]["HudChatRuleMatch"];
+            /** @description Optional logical group (e.g. `"oracle"`, `"spam"`) used for targeted clearing. */
+            namespace?: string | null;
+            /**
+             * Format: uint32
+             * @description Optional auto-expiration TTL in milliseconds (`250..=3_600_000`), or `null` / omitted for
+             *      persistent rules.
+             */
+            ttlMs?: number | null;
+        };
+        /** @description One active declarative chat-filter rule returned by `GET /v1/hud/chat-rules`. */
+        HudChatRuleView: {
+            action: components["schemas"]["HudChatRuleAction"];
+            channels?: string[];
+            id: string;
+            match: components["schemas"]["HudChatRuleMatch"];
+            namespace?: string | null;
+            /** Format: uint32 */
+            remainingTtlMs?: number | null;
+            /** Format: uint32 */
+            ttlMs?: number | null;
+        };
+        /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
+        HudChatRulesView: {
+            /**
+             * Format: uint
+             * @description Maximum concurrently retained chat-filter rules before oldest entries are evicted.
+             */
+            capacity: number;
+            /** @description Active non-expired rules in ascending revision order (oldest first). */
+            rules: components["schemas"]["HudChatRuleView"][];
+        };
         /** @description Activation mode of an inventory-backed action-bar item shortcut. */
         HudItemActionMode: "equipment" | "direct" | "targeted";
         /**
@@ -4678,14 +4809,14 @@ export interface components {
         };
         /** @description Persistent text-only status panel displayed in h3d's HUD (`hud-set-status`, `GET /v1/hud/status`). */
         HudStatusPanel: {
-            /** @description Optional single-line heading shown in the status panel header. */
-            title?: string | null;
             /**
              * @description Basic markdown body supporting bold (`**text**`), italic (`*text*`), underline (`__text__`),
              *      strikethrough (`~~text~~`), bullet lists (`- ` / `* `), task checkboxes (`- [ ] ` / `- [x] `),
              *      and numbered lists (`1. `).
              */
             content: string;
+            /** @description Optional single-line heading shown in the status panel header. */
+            title?: string | null;
         };
         /** @description Active persistent API status HUD panel (`GET /v1/hud/status`, h3d only). */
         HudStatusView: {
@@ -4737,41 +4868,8 @@ export interface components {
             /** @description Normalized outdoor `WorldPosition` (`coords.z` is `0.0` when created from map coordinates). */
             position: components["schemas"]["WorldPosition"];
         };
-        /** @description Structured diagnostic reason returned when [`IndoorPathResult::reachable`] is `false`. */
-        IndoorPathFailureReason: "start-off-mesh" | "goal-off-mesh" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
-        /** @description Result of `ApiPreviewRequest::IndoorPath`. */
-        IndoorPathPreview: {
-            /**
-             * @description Present when `includeDynamicDoors: true` and all routes are blocked by a currently visible/
-             *      retained solid closed door.
-             */
-            blockedByDoor?: components["schemas"]["Guid"] | null;
-            /**
-             * @description Present when `waypoints` includes one or more drop edges (`> 1.5m`), listing 0-based
-             *      indices of each pre-drop lip waypoint (whose immediate successor is the post-drop landing).
-             */
-            dropWaypointIndices?: number[];
-            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
-            failureReason?: components["schemas"]["IndoorPathFailureReason"] | null;
-            /**
-             * @description `true` when a complete collision-free route from `from` to `to` exists without hitting a
-             *      currently visible/retained solid closed door.
-             */
-            reachable: boolean;
-            /**
-             * Format: float
-             * @description Total 3D polyline length of `waypoints` from `from` in meters.
-             */
-            totalDistance: number;
-            /** @description Distinct indoor EnvCell GUIDs traversed by `waypoints` in travel order. */
-            visitedCellIds: components["schemas"]["Guid"][];
-            /**
-             * @description Ordered, string-pulled `WorldPosition` waypoints ready for `steer` (`kind: "follow-path"`),
-             *      capped at `128`. When `blockedByDoor` is set, contains the walkable prefix stopping ~1.5m
-             *      in front of that door (empty if already within ~1.5m).
-             */
-            waypoints: components["schemas"]["WorldPosition"][];
-        };
+        /** @description Wire envelope carrying an incoming unknown / custom-server opcode. */
+        IncomingCustomOpcodeKind: "message" | "game-event";
         /**
          * @description Subject classification of a flattened `ObjectInspectionView`.
          * @enum {string}
@@ -4818,7 +4916,7 @@ export interface components {
             createdItem?: components["schemas"]["InventoryItemView"] | null;
             error?: string | null;
             item: components["schemas"]["Guid"];
-            /** @description `"updated"`, `"despawned"`, `"already-in-target"`, or `"rejected"`. */
+            /** @description `"updated"`, `"despawned"`, `"already-in-target"`, `"examined"`, or `"rejected"`. */
             settledBy: string;
             /**
              * Format: uint32
@@ -4946,6 +5044,10 @@ export interface components {
             weenieError?: string | null;
         } | {
             /** @constant */
+            kind: "rejected";
+            reason: string;
+        } | {
+            /** @constant */
             kind: "timed-out";
         } | {
             /** @constant */
@@ -5002,7 +5104,7 @@ export interface components {
             apexZ?: number | null;
             /**
              * Format: uint8
-             * @description Number of collision rollouts performed (`0` on pre-flight rejection, `1` for explicit power, `1..=10` for auto-solve).
+             * @description Number of collision rollouts performed (`0` on pre-flight rejection, `1` for explicit power, `1..=17` for auto-solve).
              */
             attempts: number;
             /**
@@ -5010,6 +5112,13 @@ export interface components {
              * @description Predicted flight duration in milliseconds for the selected or best attempt.
              */
             flightDurationMs?: number | null;
+            /**
+             * Format: float
+             * @description Optional decoupled horizontal launch speed in m/s selected by auto-solve on deep downward
+             *      drops (e.g. under low doorway lintels). Pass back alongside `power` on `jump-to` to replay
+             *      the exact previewed trajectory.
+             */
+            horizontalSpeedOverride?: number | null;
             /**
              * @description Predicted first-impact touchdown surface position (not the final post-slide resting
              *      position; the character may coast slightly forward on touchdown under ground friction),
@@ -5329,17 +5438,6 @@ export interface components {
             level?: number | null;
             name: string;
         };
-        /** @description One circular outdoor hazard/avoidance zone accepted by `POST /v1/preview` (`kind: "outdoor-path"`). */
-        OutdoorAvoidZoneSpec: {
-            /** @description Center outdoor position of the avoidance circle. */
-            position: components["schemas"]["WorldPosition"];
-            /**
-             * Format: float
-             * @description Horizontal exclusion radius in meters (default `4.0`; finite in `[0.5, 128.0]`).
-             * @default null
-             */
-            radius: number | null;
-        };
         /** @description Result of `ApiPreviewRequest::OutdoorCoords`. */
         OutdoorCoordsPreview: {
             /** @description Equivalent AC outdoor map coordinates (`lat`, `lon`, `alt`, and printed `label`). */
@@ -5373,30 +5471,47 @@ export interface components {
              */
             lon: number;
         };
-        /** @description Structured diagnostic reason returned when [`OutdoorPathResult::reachable`] is `false`. */
-        OutdoorPathFailureReason: "start-unwalkable" | "goal-unwalkable" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
-        /** @description Result of `ApiPreviewRequest::OutdoorPath`. */
-        OutdoorPathPreview: {
-            /**
-             * @description Present when `includeDynamicDoors: true` and all routes are blocked by a currently visible/
-             *      retained solid closed outdoor door or fortress gate.
-             */
-            blockedByDoor?: components["schemas"]["Guid"] | null;
-            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
-            failureReason?: components["schemas"]["OutdoorPathFailureReason"] | null;
+        /** @description Wire envelope carrying an outgoing unknown / custom-server opcode. */
+        OutgoingCustomOpcodeKind: "message" | "game-action";
+        /** @description One circular hazard/avoidance zone accepted by `POST /v1/preview` (`kind: "path"`). */
+        PathAvoidZoneSpec: {
+            /** @description Center of the avoid zone (indoor or outdoor `WorldPosition`). */
+            position: components["schemas"]["WorldPosition"];
             /**
              * Format: float
-             * @description Remaining estimated macro corridor distance (meters) from the final waypoint to `to` when
+             * @description Horizontal exclusion radius in meters (default `3.0`; finite in `[0.5, 25.0]`).
+             * @default null
+             */
+            radius: number | null;
+        };
+        /** @description Structured diagnostic reason returned when [`PathResult::reachable`] is `false`. */
+        PathFailureReason: "start-off-mesh" | "goal-off-mesh" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
+        /** @description Result of unified `ApiPreviewRequest::Path`. */
+        PathPreview: {
+            /**
+             * @description Present when `includeDynamicDoors: true` and all routes are blocked by a currently visible/
+             *      retained solid closed dynamic door.
+             */
+            blockedByDoor?: components["schemas"]["Guid"] | null;
+            /** @description Indices into `waypoints` where the path steps across a directed vertical drop portal. */
+            dropWaypointIndices?: number[];
+            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
+            failureReason?: components["schemas"]["PathFailureReason"] | null;
+            /**
+             * Format: float
+             * @description Remaining estimated macro distance (meters) from the final waypoint to `to` when
              *      `reachedGoal` is `false` and macro terrain routing ran.
              */
             macroRemainingDistance?: number | null;
-            /** @description `true` when a collision-free route (full to `to`, or receding-horizon leg toward `to`) exists. */
+            /**
+             * @description `true` when a traversable route (full to `to`, or receding-horizon leg toward a far-field
+             *      outdoor target) exists without hitting a currently visible/retained solid closed door.
+             */
             reachable: boolean;
             /**
-             * @description `true` when `waypoints` reach the requested `to` destination (or within `arrivalRadius`);
-             *      `false` when `to` lies outside the resident collision window (or requires an out-of-window
-             *      detour) and `waypoints` advance to a receding-horizon carrot near the resident frontier,
-             *      or when `reachable` is `false`.
+             * @description `true` when `waypoints` reach `to` (or within `arrivalRadius`); `false` when returning a
+             *      receding-horizon resident frontier prefix toward a non-resident outdoor target, or when
+             *      `reachable` is `false`.
              */
             reachedGoal: boolean;
             /**
@@ -5405,11 +5520,9 @@ export interface components {
              */
             totalDistance: number;
             /**
-             * @description Ordered, string-pulled outdoor `WorldPosition` waypoints ready for `steer`
-             *      (`kind: "follow-path"`), capped at `128`. When `blockedByDoor` is set, contains the
-             *      walkable approach prefix stopping ~1.5m in front of that door. When `reachable` is `false`
-             *      due to `goal-unreachable` or `node-budget-exceeded` for a resident target, contains the
-             *      closest reachable frontier prefix if near-field search progressed toward `to`.
+             * @description Ordered, funnel-smoothed 3D `WorldPosition` waypoints ready for `steer`
+             *      (`kind: "follow-path"`), capped at `128`. Each waypoint carries its exact owning
+             *      `landblockId` (indoor `EnvCell` ID indoors, normalized outdoor cell ID outdoors).
              */
             waypoints: components["schemas"]["WorldPosition"][];
         };
@@ -5946,7 +6059,15 @@ export interface components {
             current: number;
             /** Format: uint32 */
             init: number;
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed for the current training level (0 untrained/unusable, 208 trained, 226 specialized).
+             */
+            maxRanks: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` when untrained/unusable or at cap.
+             */
             nextRankXp?: number | null;
             /** Format: uint32 */
             ranks: number;
@@ -6030,7 +6151,6 @@ export interface components {
         };
         /** @description Static spell metadata from `SpellCatalog`. */
         SpellDefinitionView: {
-            description: string;
             /** Format: uint32 */
             baseMana: number;
             /** Format: float */
@@ -6045,6 +6165,7 @@ export interface components {
             category: number;
             /** @description Authored formula component IDs, independent of the current character. */
             components: number[];
+            description: string;
             /** Format: double */
             duration?: number | null;
             /** @description Character-specific formula, present when requested. */
@@ -6374,6 +6495,30 @@ export interface components {
          * @enum {string}
          */
         UiPrintStyle: "info" | "warn" | "error" | "system" | "combat" | "magic" | "trade";
+        /** @description Non-retail / custom-server raw property maps keyed by decimal numeric property ID. */
+        UnknownEntityPropertiesView: {
+            bools?: {
+                [key: string]: boolean;
+            };
+            dids?: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            floats?: {
+                [key: string]: number;
+            };
+            iids?: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            int64s?: {
+                [key: string]: number;
+            };
+            ints?: {
+                [key: string]: number;
+            };
+            strings?: {
+                [key: string]: string;
+            };
+        };
         Vector3: {
             /** Format: float */
             x: number;

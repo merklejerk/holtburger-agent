@@ -153,57 +153,6 @@ export function resolveCellFloorPosition(
   };
 }
 
-/**
- * Find the uncompressed sequence of indoor EnvCell GUIDs from `startCellId` to `goalCellId`
- * for corridor chunking and outdoor <-> indoor doorway matching.
- */
-export function findIndoorCellCorridor(
-  cells: readonly LiveApiSchemas["CellTopologyView"][],
-  startCellId: number,
-  goalCellId: number,
-  maxDropHeight = 1.5,
-  avoidCellIds?: ReadonlySet<number>,
-): number[] | null {
-  const start = toUint32(startCellId);
-  const goal = toUint32(goalCellId);
-  if (start === goal) return [start];
-
-  const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
-  for (const c of cells) {
-    byId.set(toUint32(c.cellId), c);
-  }
-
-  const prev = new Map<number, number | null>([[start, null]]);
-  const queue: number[] = [start];
-  while (queue.length > 0) {
-    const cur = queue.shift() as number;
-    if (cur === goal) break;
-    const cell = byId.get(cur);
-    if (!cell) continue;
-    for (const p of cell.portals) {
-      if (p.isOutdoor || p.otherCellId === null || p.otherCellId === undefined) continue;
-      if (p.traversal === "none" || p.traversal === "ledge") continue;
-      if (p.traversal === "drop" && (p.dropHeight ?? Number.POSITIVE_INFINITY) > maxDropHeight) {
-        continue;
-      }
-      const next = toUint32(p.otherCellId);
-      if (avoidCellIds?.has(next)) continue;
-      if (!prev.has(next)) {
-        prev.set(next, cur);
-        queue.push(next);
-      }
-    }
-  }
-
-  if (!prev.has(goal)) return null;
-  const corridor: number[] = [];
-  for (let cur: number | null = goal; cur !== null; cur = prev.get(cur) ?? null) {
-    corridor.push(cur);
-  }
-  corridor.reverse();
-  return corridor.length <= 256 ? corridor : null;
-}
-
 /** Normalize a portal/town name for fuzzy matching (strips "Portal to", "Portal", punctuation). */
 export function normalizePlaceName(name: string): string {
   return name
@@ -670,11 +619,39 @@ async function tryPickLockedDoor(ctx: TaskContext, doorGuid: number): Promise<bo
   return !isLockedDoorOutcome(openRes);
 }
 
-/** Open a door, optionally lockpicking it if `doorPolicy === "open-and-pick"`. */
+/** Attempt to unlock a locked door using a carried key item GUID, then open it. */
+async function tryUnlockDoorWithKey(
+  ctx: TaskContext,
+  doorGuid: number,
+  keyGuid: number,
+): Promise<boolean> {
+  const unlockRes = await ctx.client
+    .command(
+      { kind: "use-item", source: keyGuid, target: doorGuid },
+      { until: "settled", timeoutMs: 6_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  const itemOutcome = unlockRes?.outcome?.kind === "item-use" ? unlockRes.outcome : null;
+  if (itemOutcome?.completion?.kind === "rejected") {
+    return false;
+  }
+  const openRes = await ctx.client
+    .command(
+      { kind: "use-entity", guid: doorGuid, unrestricted: false },
+      { until: "settled", timeoutMs: 6_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return isDoorOpenSucceeded(openRes);
+}
+
+/** Open a door, unlocking with `keyGuid` when provided or lockpicking if `doorPolicy === "open-and-pick"`. */
 export async function openOrPickDoor(
   ctx: TaskContext,
   doorGuid: number,
   doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
+  keyGuid?: number,
 ): Promise<boolean> {
   if (doorPolicy === "avoid") return false;
   const res = await ctx.client
@@ -693,8 +670,13 @@ export async function openOrPickDoor(
       return true;
     }
   }
-  if (isLockedDoorOutcome(res) && doorPolicy === "open-and-pick") {
-    return tryPickLockedDoor(ctx, doorGuid);
+  if (isLockedDoorOutcome(res)) {
+    if (keyGuid !== undefined && (await tryUnlockDoorWithKey(ctx, doorGuid, keyGuid))) {
+      return true;
+    }
+    if (doorPolicy === "open-and-pick") {
+      return tryPickLockedDoor(ctx, doorGuid);
+    }
   }
   return false;
 }
@@ -794,6 +776,7 @@ export async function openNearbyClosedDoors(
   maxDistance = 4.5,
   doorPolicy: DoorPolicy = DEFAULT_DOOR_POLICY,
   filter?: DoorProximityFilter,
+  keyGuid?: number,
 ): Promise<
   | { status: "opened" }
   | { status: "locked"; lockedDoorGuid: number; reason: BlockedDoorReason }
@@ -825,10 +808,9 @@ export async function openNearbyClosedDoors(
     }
     const opened =
       door.facts.isLocked === true
-        ? doorPolicy === "open-and-pick"
-          ? await tryPickLockedDoor(ctx, door.guid)
-          : false
-        : await openOrPickDoor(ctx, door.guid, doorPolicy);
+        ? (keyGuid !== undefined && (await tryUnlockDoorWithKey(ctx, door.guid, keyGuid))) ||
+          (doorPolicy === "open-and-pick" ? await tryPickLockedDoor(ctx, door.guid) : false)
+        : await openOrPickDoor(ctx, door.guid, doorPolicy, keyGuid);
     if (opened) openedAny = true;
     else blockedDoor ??= { guid: door.guid, reason };
   }
@@ -947,7 +929,13 @@ export async function jumpOffDropLip(
   for (const power of attempts) {
     const res = await ctx.client
       .command(
-        { kind: "jump-to", target: landing, normal: null, power },
+        {
+          kind: "jump-to",
+          target: landing,
+          normal: null,
+          power,
+          horizontalSpeedOverride: null,
+        },
         { until: "settled", timeoutMs: 8_000 },
         ctx.signal,
       )
@@ -1063,7 +1051,14 @@ export async function escapeEdgeDrop(
 
       const res = await ctx.client
         .command(
-          { kind: "jump-to", target, normal: null, power },
+          {
+            kind: "jump-to",
+            target,
+            normal: null,
+            power: power ?? preview.power ?? null,
+            horizontalSpeedOverride:
+              (power ?? preview.power) != null ? (preview.horizontalSpeedOverride ?? null) : null,
+          },
           { until: "settled", timeoutMs: 8_000 },
           ctx.signal,
         )
@@ -1171,7 +1166,14 @@ export async function escapeSteepSlopeDownhill(
     if (!preview?.reachable) continue;
     const res = await ctx.client
       .command(
-        { kind: "jump-to", target: candidate, normal: null, power: null },
+        {
+          kind: "jump-to",
+          target: candidate,
+          normal: null,
+          power: preview.power ?? null,
+          horizontalSpeedOverride:
+            preview.power != null ? (preview.horizontalSpeedOverride ?? null) : null,
+        },
         { until: "settled", timeoutMs: 8_000 },
         ctx.signal,
       )
@@ -1185,7 +1187,7 @@ export async function escapeSteepSlopeDownhill(
 
 /**
  * Step a few meters radially away from a wall, pillar, or tight town archway when
- * `outdoor-path` reports flat `start-unwalkable` from the player's pinched start position.
+ * unified `path` reports `start-off-mesh` from the player's pinched start position.
  */
 export async function unpinchOutdoorStart(
   ctx: TaskContext,
@@ -1233,14 +1235,15 @@ export async function unpinchOutdoorStart(
     const probe = await ctx.client
       .preview(
         {
-          kind: "outdoor-path",
+          kind: "path",
           from: cand.pos,
           to: destination,
           arrivalRadius: null,
+          corridorCellIds: null,
+          avoidCellIds: null,
           avoidPortals: true,
           avoidPositions: null,
-          clearanceRadius: null,
-          spacing: null,
+          maxDropHeight: null,
           minSlopeNormalZ: null,
           includeDynamicDoors: true,
         },
@@ -1248,7 +1251,7 @@ export async function unpinchOutdoorStart(
       )
       .catch(() => null);
     if (
-      probe?.kind === "outdoor-path" &&
+      probe?.kind === "path" &&
       (probe.reachable || probe.blockedByDoor != null || probe.waypoints.length > 0)
     ) {
       await runSteer(

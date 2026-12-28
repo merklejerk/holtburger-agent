@@ -3,8 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiClient } from "../sdk/client.js";
-import { hasSameFloorHostile } from "../sdk/combat.js";
+import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
 import { createStateStore } from "../sdk/state.js";
+import { tryLoadStrategyDocument } from "../sdk/strategy.js";
 import { HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
@@ -122,6 +123,7 @@ async function main(): Promise<void> {
     lastHealth: null,
     lastCheckAt: 0,
     lastTriggeredAt: 0,
+    suppressUntil: 0,
     inFlight: false,
   };
 
@@ -164,6 +166,7 @@ async function main(): Promise<void> {
   bridge = liveBridge;
 
   const { server, listen } = createDaemonServer({
+    rootDir,
     apiUrl,
     startedAt,
     client,
@@ -172,16 +175,65 @@ async function main(): Promise<void> {
     supervisor,
     hud,
     sessionLog,
+    onRecallDispatched: () => {
+      standbyDefense.suppressUntil = Date.now() + 18_000;
+    },
     onShutdown: async () => {
       await shutdown();
     },
   });
+
+  // Passive Strategist cadence timer (default 30 min; zero rigid death/error thresholds).
+  // Tactical stays in control of struggle escalations via `./bot escalate-strategist`.
+  const cadenceEnv = Number(process.env.HOLTBURGER_STRATEGIST_CADENCE_MS ?? "");
+  const strategistCadenceMs =
+    Number.isFinite(cadenceEnv) && cadenceEnv >= 0 ? cadenceEnv : 30 * 60_000;
+  let lastStrategistCheckinAt = startedAt;
+  const strategistTimer =
+    strategistCadenceMs > 0
+      ? setInterval(() => {
+          if (
+            shuttingDown ||
+            !liveBridge.connected ||
+            liveBridge.info?.lifecycle !== "in-world" ||
+            supervisor.isPaused()
+          ) {
+            return;
+          }
+          const store = createStateStore({
+            identity: {
+              worldName: liveBridge.info?.worldName ?? null,
+              characterName: liveBridge.self?.name ?? liveBridge.info?.characterName ?? null,
+              characterGuid: liveBridge.self?.guid ?? liveBridge.info?.characterGuid ?? null,
+            },
+          });
+          const lastReviewedTs = tryLoadStrategyDocument(store)?.lastReviewedTs ?? 0;
+          const now = Date.now();
+          const baseline = Math.max(lastStrategistCheckinAt, lastReviewedTs);
+          if (now - baseline < strategistCadenceMs) {
+            return;
+          }
+          lastStrategistCheckinAt = now;
+          inbox.push({
+            kind: "strategist-checkin-due",
+            source: { kind: "system" },
+            reason: "cadence",
+            detail: `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`,
+            lastReviewedTs,
+            sessionFile: sessionLog.getStatus().filePath,
+          });
+        }, 60_000)
+      : null;
+  strategistTimer?.unref();
 
   async function shutdown(): Promise<void> {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
+    if (strategistTimer) {
+      clearInterval(strategistTimer);
+    }
     inbox.closeAllWaiters();
     await supervisor.stopTask("daemon-shutdown", false);
     sessionLog.finalizeCurrentSession();
@@ -214,6 +266,7 @@ interface StandbyDefenseState {
   lastHealth: number | null;
   lastCheckAt: number;
   lastTriggeredAt: number;
+  suppressUntil: number;
   inFlight: boolean;
 }
 
@@ -336,6 +389,10 @@ async function handleLiveApiEvent(
         if (!self) {
           return;
         }
+        // Never hijack an active recall channel or in-progress healing kit / consumable use.
+        if (self.busy || now < standbyDefense.suppressUntil) {
+          return;
+        }
         const prevHealth = standbyDefense.lastHealth;
         standbyDefense.lastHealth = self.health;
         const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
@@ -368,9 +425,15 @@ async function handleLiveApiEvent(
         ]);
         const recentAttackers = new Set(combatState?.recentAttackers ?? []);
         const selfZ = self.position?.coords.z ?? 0;
+        const losMap = await resolveRampHostileLos(client, monsters, self.position, {
+          targetingOnly: true,
+          recentAttackers,
+          limit: 16,
+        });
         const hasSameFloorAttacker = hasSameFloorHostile(monsters, selfZ, {
           targetingOnly: true,
           recentAttackers,
+          ...(losMap ? { losMap } : {}),
         });
         if (!hasSameFloorAttacker) {
           return;

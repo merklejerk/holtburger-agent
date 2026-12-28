@@ -1,5 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { LiveApiError } from "./client.js";
+import { type LiveApiClient, LiveApiError } from "./client.js";
 import {
   type CombatStyle,
   createLoadoutSwapSession,
@@ -47,7 +47,10 @@ const FALLBACK_ELEMENT_ORDER: readonly DamageElement[] = [
   "acid",
   "slash",
 ];
-const SAME_FLOOR_MAX_DZ = 3.5;
+/** Standard vertical delta (m) for same-floor indoor hostiles without requiring a raycast. */
+export const SAME_FLOOR_MAX_DZ = 3.5;
+/** Maximum vertical delta (m) for open-air dungeon ramp/ledge hostiles verified by clear LoS. */
+export const OPEN_AIR_LOS_MAX_DZ = 12;
 const KITE_INTERRUPT_COOLDOWN_MS = 2_200;
 const RANGED_STRAFE_REFRESH_MS = 260;
 const RANGED_STRAFE_PULSE_MS = 450;
@@ -78,13 +81,18 @@ const APPROACH_STALL_MAX_TICKS = 4;
 const PHYSICAL_STEER_THROTTLE_MS = 900;
 
 /**
- * Return true if any alive hostile monster is vertically on the same floor (`|dz| <= 3.5m`),
- * optionally restricted to active attackers (`targetingOnly`).
+ * Return true if any alive hostile monster is vertically reachable on the same floor
+ * (`|dz| <= SAME_FLOOR_MAX_DZ`) or on an open-air ramp/ledge (`|dz| <= OPEN_AIR_LOS_MAX_DZ`)
+ * verified by clear line-of-sight (`losMap`), optionally restricted to active attackers.
  */
 export function hasSameFloorHostile(
   monsters: readonly LiveApiSchemas["EntitySummary"][],
   selfZ: number,
-  options?: { targetingOnly?: boolean; recentAttackers?: ReadonlySet<number> },
+  options?: {
+    targetingOnly?: boolean;
+    recentAttackers?: ReadonlySet<number>;
+    losMap?: ReadonlyMap<number, boolean>;
+  },
 ): boolean {
   return monsters.some((m) => {
     if (m.isDead || !m.isHostile) return false;
@@ -92,7 +100,10 @@ export function hasSameFloorHostile(
       return false;
     }
     const mZ = m.position?.coords.z;
-    return mZ === undefined || Math.abs(mZ - selfZ) <= SAME_FLOOR_MAX_DZ;
+    if (mZ === undefined) return true;
+    const dz = Math.abs(mZ - selfZ);
+    if (dz <= SAME_FLOOR_MAX_DZ) return true;
+    return dz <= OPEN_AIR_LOS_MAX_DZ && options?.losMap?.get(m.guid) === true;
   });
 }
 
@@ -196,13 +207,24 @@ export function pickHostileTarget(
   return rankHostileCandidates(entities, options)[0] ?? null;
 }
 
+/** Minimum vertical delta (m) before a blocked chest ray triggers an angled head-to-upper-torso ramp fallback. */
+export const RAMP_LOS_MIN_DZ = 0.75;
+const CHEST_RAY_Z_OFFSET_M = 1.2;
+const HEAD_RAY_FROM_Z_OFFSET_M = 1.55;
+const HEAD_RAY_TO_Z_OFFSET_M = 1.45;
+
 /**
- * Batch-verify chest-height line-of-sight (`z + 1.2 m`) to candidate targets via `POST /v1/preview` `raycast`.
- * Returns a map of `guid -> hasClearLos`.
+ * Batch-verify line-of-sight to candidate targets via `POST /v1/preview` `raycast`.
+ * Pass 1 casts chest-height rays (`z + 1.2m`). For any blocked target with a ramp/ledge elevation
+ * offset (`RAMP_LOS_MIN_DZ < |dz| <= OPEN_AIR_LOS_MAX_DZ`), Pass 2 retries an angled head-to-upper-
+ * torso ray (`self.z + 1.55m -> target.z + 1.45m`) so dungeon ramp lips do not cause false-negative
+ * `"no targets"` drops. Returns a map of `guid -> hasClearLos`.
  */
-export async function checkTargetsLineOfSight(
-  ctx: TaskContext,
-  targets: LiveApiSchemas["EntitySummary"][],
+export async function checkTargetsLineOfSightWithClient(
+  client: Pick<LiveApiClient, "preview">,
+  targets: readonly LiveApiSchemas["EntitySummary"][],
+  selfPosition?: LiveApiSchemas["WorldPosition"] | null,
+  signal?: AbortSignal,
 ): Promise<Map<number, boolean>> {
   const result = new Map<number, boolean>();
   const batch = targets.slice(0, 64);
@@ -219,33 +241,134 @@ export async function checkTargetsLineOfSight(
         coords: {
           x: pose.coords.x,
           y: pose.coords.y,
-          z: pose.coords.z + 1.2,
+          z: pose.coords.z + CHEST_RAY_Z_OFFSET_M,
         },
         rotation: pose.rotation,
       },
     };
   });
 
-  const preview = await ctx.client.preview(
+  const preview = await client.preview(
     {
       kind: "raycast",
       includeDynamicDoors: true,
       rays,
     },
-    ctx.signal,
+    signal,
   );
 
+  const rampFallbackTargets: LiveApiSchemas["EntitySummary"][] = [];
   if (preview.kind === "raycast") {
+    const selfZ = selfPosition?.coords.z;
     for (let i = 0; i < batch.length; i++) {
       const target = batch[i];
       const hit = preview.results[i];
-      if (target) {
-        result.set(target.guid, hit ? !hit.hit : true);
+      if (!target) continue;
+      const clear = hit ? !hit.hit : true;
+      result.set(target.guid, clear);
+      if (!clear && selfPosition && selfZ !== undefined) {
+        const pose = target.bodyPosition ?? target.position;
+        const dz = Math.abs(pose.coords.z - selfZ);
+        if (dz > RAMP_LOS_MIN_DZ && dz <= OPEN_AIR_LOS_MAX_DZ) {
+          rampFallbackTargets.push(target);
+        }
+      }
+    }
+  }
+
+  if (rampFallbackTargets.length > 0 && selfPosition) {
+    const headFrom: LiveApiSchemas["WorldPosition"] = {
+      landblockId: selfPosition.landblockId >>> 0,
+      coords: {
+        x: selfPosition.coords.x,
+        y: selfPosition.coords.y,
+        z: selfPosition.coords.z + HEAD_RAY_FROM_Z_OFFSET_M,
+      },
+      rotation: selfPosition.rotation,
+    };
+    const angledRays: LiveApiSchemas["RaycastSpec"][] = rampFallbackTargets.map((target) => {
+      const pose = target.bodyPosition ?? target.position;
+      return {
+        from: headFrom,
+        to: {
+          landblockId: pose.landblockId >>> 0,
+          coords: {
+            x: pose.coords.x,
+            y: pose.coords.y,
+            z: pose.coords.z + HEAD_RAY_TO_Z_OFFSET_M,
+          },
+          rotation: pose.rotation,
+        },
+      };
+    });
+    const angledPreview = await client
+      .preview(
+        {
+          kind: "raycast",
+          includeDynamicDoors: true,
+          rays: angledRays,
+        },
+        signal,
+      )
+      .catch(() => null);
+    if (angledPreview?.kind === "raycast") {
+      for (let i = 0; i < rampFallbackTargets.length; i++) {
+        const target = rampFallbackTargets[i];
+        const hit = angledPreview.results[i];
+        if (target && hit && !hit.hit) {
+          result.set(target.guid, true);
+        }
       }
     }
   }
 
   return result;
+}
+
+export function checkTargetsLineOfSight(
+  ctx: TaskContext,
+  targets: LiveApiSchemas["EntitySummary"][],
+  selfPosition?: LiveApiSchemas["WorldPosition"] | null,
+): Promise<Map<number, boolean>> {
+  return checkTargetsLineOfSightWithClient(ctx.client, targets, selfPosition, ctx.signal);
+}
+
+/**
+ * Filter indoor hostiles sitting on open-air ramps/ledges (`SAME_FLOOR_MAX_DZ < |dz| <=
+ * OPEN_AIR_LOS_MAX_DZ`) and batch-verify their 2-pass line-of-sight. Returns `undefined` when no
+ * ramp candidates exist so callers avoid redundant preview RPCs.
+ */
+export async function resolveRampHostileLos(
+  client: Pick<LiveApiClient, "preview">,
+  monsters: readonly LiveApiSchemas["EntitySummary"][],
+  selfPosition: LiveApiSchemas["WorldPosition"] | null | undefined,
+  options?: {
+    maxDistance?: number;
+    targetingOnly?: boolean;
+    recentAttackers?: ReadonlySet<number>;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<Map<number, boolean> | undefined> {
+  if (!selfPosition) return undefined;
+  const selfZ = selfPosition.coords.z;
+  const maxDist = options?.maxDistance;
+  const candidates = monsters.filter((m) => {
+    if (m.isDead || !m.isHostile || m.position == null) return false;
+    if (maxDist !== undefined && (m.distanceToSelf ?? Number.POSITIVE_INFINITY) > maxDist) {
+      return false;
+    }
+    if (options?.targetingOnly && !m.isTargetingSelf && !options.recentAttackers?.has(m.guid)) {
+      return false;
+    }
+    const dz = Math.abs(m.position.coords.z - selfZ);
+    return dz > SAME_FLOOR_MAX_DZ && dz <= OPEN_AIR_LOS_MAX_DZ;
+  });
+  if (candidates.length === 0) return undefined;
+  const limited = options?.limit ? candidates.slice(0, options.limit) : candidates;
+  return checkTargetsLineOfSightWithClient(client, limited, selfPosition, options?.signal).catch(
+    () => new Map<number, boolean>(),
+  );
 }
 
 /** Infer default combat style from the character's current stance and equipped gear. */
@@ -329,6 +452,16 @@ export interface EngageCombatResult {
   lastTargetGuid: number | null;
   /** Present when `reason === "flee-needed"` (`"overwhelmed"` or `"exhausted"`). */
   fleeReason?: "overwhelmed" | "exhausted";
+  /** Rich diagnostic snapshot recorded when `reason === "stalled"`. */
+  stallDetails?: {
+    targetGuid: number;
+    targetName: string;
+    distanceM: number;
+    deltaZ: number | null;
+    combatMode: string;
+    lastTargetHp: number | null;
+    noProgressMs: number;
+  };
 }
 
 /** Default active attacker threshold that triggers a disengage/flee when HP drops below 70%. */
@@ -946,26 +1079,27 @@ async function issueCombatSteer(
   destination: LiveApiSchemas["WorldPosition"],
   indoor: boolean,
 ): Promise<boolean> {
+  const preview = await ctx.client
+    .preview(
+      {
+        kind: "path",
+        from: null,
+        to: destination,
+        arrivalRadius: indoor ? 1.5 : 2.0,
+        corridorCellIds: null,
+        avoidCellIds: null,
+        avoidPositions: null,
+        maxDropHeight: indoor ? 1.5 : 0.0,
+        minSlopeNormalZ: indoor ? null : 0.72,
+        includeDynamicDoors: true,
+        avoidPortals: true,
+      },
+      ctx.signal,
+    )
+    .catch(() => null);
+
   if (indoor) {
-    const preview = await ctx.client
-      .preview(
-        {
-          kind: "indoor-path",
-          from: null,
-          to: destination,
-          arrivalRadius: null,
-          corridorCellIds: null,
-          avoidCellIds: null,
-          maxDropHeight: 1.5,
-          spacing: null,
-          clearanceRadius: null,
-          includeDynamicDoors: true,
-          avoidPortals: true,
-        },
-        ctx.signal,
-      )
-      .catch(() => null);
-    if (preview?.kind !== "indoor-path" || !preview.reachable || preview.waypoints.length === 0) {
+    if (preview?.kind !== "path" || !preview.reachable || preview.waypoints.length === 0) {
       return false;
     }
     const res = await ctx.client
@@ -983,26 +1117,8 @@ async function issueCombatSteer(
     return Boolean(res?.accepted);
   }
 
-  const preview = await ctx.client
-    .preview(
-      {
-        kind: "outdoor-path",
-        from: null,
-        to: destination,
-        arrivalRadius: 2.0,
-        avoidPortals: true,
-        avoidPositions: null,
-        clearanceRadius: null,
-        spacing: null,
-        minSlopeNormalZ: 0.72,
-        includeDynamicDoors: true,
-      },
-      ctx.signal,
-    )
-    .catch(() => null);
-
   const goal: LiveApiSchemas["LocalSteeringGoal"] =
-    preview?.kind === "outdoor-path" && preview.reachable && preview.waypoints.length > 0
+    preview?.kind === "path" && preview.reachable && preview.waypoints.length > 0
       ? makePathGoal(preview.waypoints, 1.5, 2.0, "run")
       : {
           kind: "move-to",
@@ -1070,6 +1186,8 @@ interface CombatSessionState {
   orbitSign: 1 | -1;
   lastOrbitFlipAt: number;
   lastSteerAt: number;
+  /** Timestamp of the most recent successful corner-escape `steer`, protected from `drive-pulse` clobbering. */
+  lastEscapeSteerAt: number;
   pullRetreating: boolean;
   /** Tracks consecutive physical-approach ticks without closing distance (e.g. target across a pit/ledge). */
   approachStall: { guid: number; lastDist: number; ticks: number } | null;
@@ -1274,7 +1392,7 @@ async function selectCombatTarget(
   // time steering into floors/walls/closed doors at mobs on other dungeon levels. For explicit
   // targets behind a door/corner, navigate into range (opening doors) instead of dropping them.
   const batch = ranked.slice(0, 16);
-  const losMap = await checkTargetsLineOfSight(ctx, batch);
+  const losMap = await checkTargetsLineOfSight(ctx, batch, self.position);
   if (losMap.get(primary.guid) !== false) {
     state.losMissStreaks.delete(primary.guid);
     return primary;
@@ -1437,7 +1555,10 @@ async function stepCombatMovement(
     return;
   }
 
+  const inActiveEscape =
+    !isIdleStanding && now - state.lastEscapeSteerAt < KITE_INTERRUPT_COOLDOWN_MS;
   if (
+    !inActiveEscape &&
     (cfg.style === "magic" || cfg.style === "missile") &&
     now - state.lastSteerAt >= RANGED_STRAFE_REFRESH_MS
   ) {
@@ -1491,16 +1612,20 @@ async function stepCombatMovement(
         .catch(() => {});
       state.lastSteerAt = now;
     } else if (closestThreatDist < 6.5) {
-      const escapeDest = pickCornerEscapePoint(
-        self.position,
-        target.position,
-        indoor,
-        cfg.topology,
-        state.visitedCellIds,
-        aliveHostiles,
-        state.orbitSign,
-      );
-      if (escapeDest && (await issueCombatSteer(ctx, escapeDest, indoor))) {
+      if (isIdleStanding || canInterruptActiveSteer) {
+        const escapeDest = pickCornerEscapePoint(
+          self.position,
+          target.position,
+          indoor,
+          cfg.topology,
+          state.visitedCellIds,
+          aliveHostiles,
+          state.orbitSign,
+        );
+        if (escapeDest && (await issueCombatSteer(ctx, escapeDest, indoor))) {
+          state.lastEscapeSteerAt = now;
+        }
+        // Advance lastSteerAt even when corner-escape fails so failed previews don't spam at 4 Hz.
         state.lastSteerAt = now;
       }
     } else {
@@ -1829,6 +1954,7 @@ export async function engageCombat(
     orbitSign: 1,
     lastOrbitFlipAt: Date.now(),
     lastSteerAt: 0,
+    lastEscapeSteerAt: 0,
     pullRetreating: false,
     approachStall: null,
     lastProgressAt: Date.now(),
@@ -1837,6 +1963,7 @@ export async function engageCombat(
 
   let exitReason: EngageCombatResult["reason"] = "cleared";
   let fleeReason: EngageCombatResult["fleeReason"];
+  let stallDetails: EngageCombatResult["stallDetails"];
   const fleeOnOverwhelmed = options.fleeOnOverwhelmed === true;
   const maxActiveAttackers = options.maxActiveAttackers ?? DEFAULT_FLEE_ATTACKER_THRESHOLD;
   ctx.hud.setProgress([`${cfg.hudPrefix}Style: **${style}**`, "Scanning for hostiles..."]);
@@ -1918,6 +2045,25 @@ export async function engageCombat(
         cfg.noProgressTimeoutMs > 0 &&
         Date.now() - state.lastProgressAt >= cfg.noProgressTimeoutMs
       ) {
+        const deltaZ =
+          self.position && target.position
+            ? Number((target.position.coords.z - self.position.coords.z).toFixed(2))
+            : null;
+        const noProgressMs = Date.now() - state.lastProgressAt;
+        stallDetails = {
+          targetGuid: target.guid,
+          targetName: target.name,
+          distanceM: Number(dist.toFixed(1)),
+          deltaZ,
+          combatMode: self.combatMode,
+          lastTargetHp: target.healthFraction ?? null,
+          noProgressMs,
+        };
+        ctx.beat?.(
+          "combat",
+          `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${target.healthFraction !== null && target.healthFraction !== undefined ? Math.round(target.healthFraction * 100) : "?"}%)`,
+          stallDetails,
+        );
         exitReason = "stalled";
         break;
       }
@@ -2112,5 +2258,6 @@ export async function engageCombat(
     reason: exitReason,
     lastTargetGuid: state.lastTargetGuid,
     ...(fleeReason ? { fleeReason } : {}),
+    ...(stallDetails ? { stallDetails } : {}),
   };
 }

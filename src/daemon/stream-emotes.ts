@@ -3,7 +3,7 @@ import { hasSameFloorHostile } from "../sdk/combat.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
 
 /** Minimum interval (ms) between automatic stream-mode soul emotes. */
-export const STREAM_EMOTE_COOLDOWN_MS = 35_000;
+export const STREAM_EMOTE_COOLDOWN_MS = 90_000;
 
 /** Minimum health fraction required before firing any automatic stream emote. */
 export const STREAM_EMOTE_MIN_HP_FRACTION = 0.75;
@@ -20,8 +20,8 @@ export type StreamEmoteMood = "thinking" | "celebrate" | "mistake";
  * - `thinking` rotates across varied idle poses/gestures strictly during safe standby lulls.
  */
 export const STREAM_EMOTE_POOLS: Record<StreamEmoteMood, readonly string[]> = {
-  thinking: ["scratch head", "bow", "atoyot", "drudgedance", "snow angel"],
-  celebrate: ["cheer", "ymca", "wave"],
+  thinking: ["scratch head", "bow"],
+  celebrate: ["cheer", "wave"],
   mistake: ["smack your head"],
 };
 

@@ -10,6 +10,7 @@ import {
   MAX_SAFE_RAW_WORLD_USE_DISTANCE_M,
   parseFlags,
   readChatMessages,
+  validateCmdFlags,
 } from "../src/cli/index.js";
 import { MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../src/sdk/nav.js";
 import { makeWorldPos } from "./helpers.js";
@@ -267,5 +268,12 @@ describe("CLI isDaemonStale", () => {
 
     expect(isDaemonStale(dir, mtimeMs - 5_000)).toBe(true);
     expect(isDaemonStale(dir, mtimeMs + 5_000)).toBe(false);
+  });
+
+  it("rejects unknown flags passed to ./bot cmd while accepting supported flags", () => {
+    expect(() => validateCmdFlags({ settled: true, timeout: "5000", force: true })).not.toThrow();
+    expect(() => validateCmdFlags({ version: true })).toThrow(
+      /Unknown flag\(s\) for \.\/bot cmd: --version/,
+    );
   });
 });

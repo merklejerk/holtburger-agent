@@ -11,6 +11,7 @@ import {
   formatHexId,
   formatOutdoorCoords,
   isIndoorLandblock,
+  landblockBlock,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
@@ -33,6 +34,7 @@ import {
   traverse,
   worldDistance,
 } from "../sdk/index.js";
+import { openAndLootWorldContainer } from "./loot.js";
 
 function formatNavIncidents(incidents?: NavIncident[]): string {
   if (!incidents || incidents.length === 0) return "";
@@ -208,12 +210,18 @@ async function waitForTriggeredDoorOpen(
 async function findNearbyPortal(
   ctx: TaskContext,
   query: string,
+  waitMs = 0,
 ): Promise<LiveApiSchemas["EntitySummary"] | null> {
-  const portals = await ctx.client.getEntities(
-    { category: "portal", maxDistance: 200, limit: 200, worldOnly: true },
-    ctx.signal,
-  );
-  return matchPortalEntity(portals, query);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const portals = await ctx.client.getEntities(
+      { category: "portal", maxDistance: 200, limit: 200, worldOnly: true },
+      ctx.signal,
+    );
+    const match = matchPortalEntity(portals, query);
+    if (match || Date.now() >= deadline) return match;
+    await ctx.sleep(250);
+  }
 }
 
 async function tryEnterPortal(
@@ -235,6 +243,62 @@ async function tryEnterPortal(
   const where = self.outdoorCoords ? formatOutdoorCoords(self.outdoorCoords) : "destination";
   ctx.beat?.("nav", `Entered ${portal.name} -> ${where}`, { portal: portal.name, where });
   return { entered: true, where };
+}
+
+export type ResolvedTravelEntity =
+  | { ok: true; entity: LiveApiSchemas["EntitySummary"] }
+  | { ok: false; reason: string; summary: string };
+
+/**
+ * Resolve `--entity <name|guid>` against the full current PVS without crowded-town truncation:
+ * numeric GUIDs check `GET /v1/entities/{guid}` directly (distinguishing inventory/equipped items
+ * from out-of-PVS/stale GUIDs), while name queries use server-side `name` filtering.
+ */
+export async function resolveTravelEntityTarget(
+  ctx: TaskContext,
+  entityArg: string,
+): Promise<ResolvedTravelEntity> {
+  const numericGuid = parseUint32Id(entityArg);
+  if (numericGuid !== null) {
+    const detail = await ctx.client
+      .getEntityDetail(numericGuid, undefined, ctx.signal)
+      .catch(() => null);
+    if (detail) {
+      if (detail.container !== null || detail.wielder !== null) {
+        const reason = `Entity ${formatHexId(numericGuid)} ("${detail.name}") is in inventory or equipped, not placed in the world.`;
+        return { ok: false, reason, summary: `Entity "${entityArg}" is not in world` };
+      }
+      return { ok: true, entity: detail };
+    }
+    const fallbackEntities = await ctx.client
+      .getEntities({ maxDistance: 200, limit: 200, worldOnly: true }, ctx.signal)
+      .catch(() => []);
+    const fallbackMatch = fallbackEntities.find((e) => toUint32(e.guid) === numericGuid);
+    if (fallbackMatch) {
+      return { ok: true, entity: fallbackMatch };
+    }
+    const hex = formatHexId(numericGuid);
+    const reason = `Entity ${hex} ("${entityArg}") is not currently in PVS (out of visibility range or stale GUID after portal/cell change).`;
+    return { ok: false, reason, summary: `Entity ${hex} not in PVS` };
+  }
+
+  const entities = await ctx.client.getEntities(
+    { name: entityArg, limit: 50, worldOnly: true },
+    ctx.signal,
+  );
+  const needle = entityArg.toLowerCase();
+  const target = entities
+    .filter((e) => e.name.toLowerCase().includes(needle))
+    .sort(
+      (a, b) =>
+        (a.distanceToSelf ?? Number.POSITIVE_INFINITY) -
+        (b.distanceToSelf ?? Number.POSITIVE_INFINITY),
+    )[0];
+  if (!target) {
+    const reason = `No world entity matching "${entityArg}" is currently in PVS (move closer or route by --coords/--cells first).`;
+    return { ok: false, reason, summary: `Entity "${entityArg}" not in PVS` };
+  }
+  return { ok: true, entity: target };
 }
 
 export default defineTask({
@@ -261,6 +325,9 @@ export default defineTask({
       : [];
     const useFirstArg = typeof args["use-first"] === "string" ? args["use-first"].trim() : "";
     const useFirstGuid = useFirstArg ? parseUint32Id(useFirstArg) : null;
+    const keyArg = typeof args.key === "string" ? args.key.trim() : "";
+    const keyGuid = keyArg ? parseUint32Id(keyArg) : null;
+    const thenArg = typeof args.then === "string" ? args.then.trim().toLowerCase() : "";
 
     const combat = fleeMode ? "flee" : parseCombatPosture(args.combat);
     const doors = parseDoorPolicy(args.doors);
@@ -269,6 +336,7 @@ export default defineTask({
     const policy: TraversalPolicy = {
       combat,
       doors,
+      ...(keyGuid !== null ? { keyGuid } : {}),
       survival,
       ...(watch ? { watch } : {}),
       ...(args["no-hold"] === true ? { holdOnEscalate: false } : {}),
@@ -385,14 +453,23 @@ export default defineTask({
           usedFirst = true;
         }
 
-        // 0. Stream continuously across one or more ordered indoor EnvCell waypoints.
+        // 0. Stream continuously across one or more ordered indoor EnvCell waypoints (supporting
+        //    cross-landblock buildings like 0xB686 outdoor -> 0xB687 indoor seamlessly).
         if (cellIds.length > 0) {
-          const topology = await ctx.client.getWorldCells(undefined, ctx.signal);
+          const topologyByBlock = new Map<number, LiveApiSchemas["WorldCellsView"]>();
           const destinations = [];
           for (const id of cellIds) {
+            const block = landblockBlock(id);
+            let topology = topologyByBlock.get(block);
+            if (!topology) {
+              topology = await ctx.client.getWorldCells({ landblock: block }, ctx.signal);
+              topologyByBlock.set(block, topology);
+            }
             const cell = topology.cells.find((c) => toUint32(c.cellId) === id);
             if (!cell) {
-              ctx.escalate(`Indoor cell ${formatHexId(id)} not found in current landblock.`);
+              ctx.escalate(
+                `Indoor cell ${formatHexId(id)} not found in landblock ${formatHexId(block)}.`,
+              );
               return { summary: `Cell ${formatHexId(id)} not found` };
             }
             destinations.push(resolveCellFloorPosition(cell));
@@ -437,26 +514,12 @@ export default defineTask({
 
         // 2. Navigate to a specific nearby entity by name or GUID.
         if (entityArg) {
-          const entities = await ctx.client.getEntities(
-            { maxDistance: 200, limit: 200, worldOnly: true },
-            ctx.signal,
-          );
-          const numericGuid = parseUint32Id(entityArg);
-          const target =
-            numericGuid !== null
-              ? entities.find((e) => toUint32(e.guid) === numericGuid)
-              : entities
-                  .filter((e) => e.name.toLowerCase().includes(entityArg.toLowerCase()))
-                  .sort(
-                    (a, b) =>
-                      (a.distanceToSelf ?? Number.POSITIVE_INFINITY) -
-                      (b.distanceToSelf ?? Number.POSITIVE_INFINITY),
-                  )[0];
-
-          if (!target) {
-            ctx.escalate(`Could not find nearby entity matching "${entityArg}".`);
-            return { summary: `Entity "${entityArg}" not found` };
+          const resolved = await resolveTravelEntityTarget(ctx, entityArg);
+          if (!resolved.ok) {
+            ctx.escalate(resolved.reason);
+            return { summary: resolved.summary };
           }
+          const target = resolved.entity;
 
           ctx.hud.setProgress([`- [ ] Navigating to **${target.name}**...`]);
           await ctx.hud.markers([
@@ -508,7 +571,20 @@ export default defineTask({
           }
           await ctx.hud.clearMarkers();
           if (res.reached) {
-            ctx.hud.setProgress([`- [x] Reached **${target.name}**`]);
+            if (thenArg === "loot") {
+              await openAndLootWorldContainer(ctx, target.guid, target.name);
+            } else if (thenArg === "open" || thenArg === "use") {
+              await ctx.client
+                .command(
+                  { kind: "use-entity", guid: target.guid, unrestricted: false },
+                  { until: "settled", timeoutMs: 6_000 },
+                  ctx.signal,
+                )
+                .catch(() => null);
+            }
+            ctx.hud.setProgress([
+              `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}`,
+            ]);
           }
           return formatTraverseOutcome(
             res.reached ? formatEntityTag(target.name, target.guid) : target.name,
@@ -516,7 +592,13 @@ export default defineTask({
           );
         }
 
-        const portalOpts: NavigateOptions = { gait, maxSteps, maxDropHeight, doorPolicy: doors };
+        const portalOpts: NavigateOptions = {
+          gait,
+          maxSteps,
+          maxDropHeight,
+          doorPolicy: doors,
+          ...(keyGuid !== null ? { keyGuid } : {}),
+        };
 
         // 3. Enter a specific nearby portal.
         if (portalArg) {
@@ -550,7 +632,8 @@ export default defineTask({
           const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
           if (!hop1.entered) return hop1.failure;
 
-          destPortal = await findNearbyPortal(ctx, toTown);
+          // Newly entered Town Network cells replicate destination portals briefly after in-world.
+          destPortal = await findNearbyPortal(ctx, toTown, 3000);
           if (!destPortal) {
             ctx.escalate(`Entered Town Network, but found no portal matching "${toTown}".`);
             return { summary: `No portal matching "${toTown}" in Town Network` };

@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import { healingKitTierRank } from "../src/sdk/reflex.js";
-import {
+import lootTask, {
   DEFAULT_MIN_VALUE_PER_BURDEN,
   evaluateValuableLootCandidate,
   findNearbyCorpses,
+  isQuestTimerRejectionError,
 } from "../src/tasks/loot.js";
-import { makeEntity, makeInventoryItem, makeTaskContext } from "./helpers.js";
+import { makeEntity, makeInventoryItem, makeSelfView, makeTaskContext } from "./helpers.js";
 
 function makeCorpse(guid: number, name: string): LiveApiSchemas["EntitySummary"] {
   return makeEntity({
@@ -179,5 +180,89 @@ describe("loot evaluateValuableLootCandidate", () => {
     } as unknown as LiveApiSchemas["EntityDetail"];
     const cantripRes = evaluateValuableLootCandidate(cantrip, cantripDetail, opts);
     expect(cantripRes).toMatchObject({ action: "keep", isCantrip: true, weightless: false });
+  });
+
+  it("fast-paths cloaks, Encapsulated Spirits, summoning essences, and declarative keep/skip patterns", () => {
+    const spirit = evaluateValuableLootCandidate(
+      makeInventoryItem({ guid: 301, name: "Encapsulated Spirit", category: "item" }),
+      null,
+      opts,
+    );
+    expect(spirit).toMatchObject({
+      action: "keep",
+      reason: "encapsulated-spirit",
+      weightless: true,
+    });
+
+    const essence = evaluateValuableLootCandidate(
+      makeInventoryItem({ guid: 302, name: "Essence (80)", category: "gem" }),
+      null,
+      opts,
+    );
+    expect(essence).toMatchObject({ action: "keep", reason: "summon-essence", weightless: false });
+
+    const cloak = evaluateValuableLootCandidate(
+      makeInventoryItem({ guid: 303, name: "Silken Cloak", category: "apparel" }),
+      null,
+      opts,
+    );
+    expect(cloak).toMatchObject({ action: "keep", reason: "cloak", weightless: false });
+
+    const keptByRule = evaluateValuableLootCandidate(
+      makeInventoryItem({ guid: 304, name: "Workmanship 6 Salvage", category: "item" }),
+      null,
+      { ...opts, rules: { keepPatterns: ["salvage"] } },
+    );
+    expect(keptByRule).toMatchObject({ action: "keep", reason: "rule-keep" });
+
+    const skippedByRule = evaluateValuableLootCandidate(
+      makeInventoryItem({ guid: 305, name: "Cursed Cloak", category: "apparel" }),
+      null,
+      { ...opts, rules: { skipPatterns: ["cursed"] } },
+    );
+    expect(skippedByRule).toMatchObject({ action: "skip", reason: "rule-skip" });
+  });
+
+  it("identifies quest-timer pickup rejection errors cleanly", () => {
+    expect(isQuestTimerRejectionError("You have solved this quest too recently!")).toBe(true);
+    expect(isQuestTimerRejectionError("You have solved this quest too many times!")).toBe(true);
+    expect(isQuestTimerRejectionError("You are too encumbered to carry that.")).toBe(false);
+  });
+});
+
+describe("loot fast corpse recovery", () => {
+  it("throttles redundant per-item getSelf polls during --own multi-item recovery", async () => {
+    const corpse = { ...makeCorpse(0x80000900, "Corpse of Clank Hill"), distanceToSelf: 1.5 };
+    const items = Array.from({ length: 8 }, (_, i) =>
+      makeInventoryItem({ guid: 5000 + i, name: `Recovered Item ${i}`, category: "item" }),
+    );
+    const getSelf = vi.fn(async () =>
+      makeSelfView({ name: "Clank Hill", combatMode: "peace", health: 240, healthMax: 240 }),
+    );
+    const getEntities = vi.fn(async () => [corpse]);
+    const getInventory = vi.fn(async () => ({
+      openWorldContainer: corpse.guid,
+      containers: [{ guid: corpse.guid, name: corpse.name, items }],
+      mainPack: [],
+    }));
+    const command = vi.fn(async () => ({ accepted: true, outcome: null }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf,
+        getEntities,
+        getInventory,
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        command,
+      },
+    });
+    ctx.sayLocal = vi.fn(async () => {});
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const result = await lootTask.run(ctx, { own: true });
+    expect(result.data).toMatchObject({ corpsesLooted: 1, itemsLooted: 8 });
+    // Only the initial getSelf + pre-open getSelf (zero per-item getSelf spam on healthy fast grabs).
+    expect(getSelf.mock.calls.length).toBeLessThanOrEqual(2);
   });
 });

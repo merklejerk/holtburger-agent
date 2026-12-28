@@ -1,0 +1,537 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
+import type { LiveApiClient } from "./client.js";
+import type { StateStore } from "./state.js";
+
+/** Character-scope state namespace for active high-level progression strategy. */
+export const STRATEGY_NAMESPACE = "strategy";
+/** Character-scope state namespace for declarative attribute/vital/skill XP targets. */
+export const BUILD_NAMESPACE = "build";
+/** Character-scope state namespace for declarative corpse looting policy. */
+export const LOOT_RULES_NAMESPACE = "loot-rules";
+
+/** Durable strategic guidance produced by the Read-Only Strategist and read by Tactical + Spine. */
+export interface StrategyDocument {
+  version: 1;
+  updatedAt: string;
+  /** Wall-clock UTC epoch ms of the latest raw session JSONL event reviewed by the Strategist. */
+  lastReviewedTs: number;
+  /** Short active progression objective (e.g. "Level 40-50 in Tusker Barracks after upgrading bow"). */
+  activeGoal: string;
+  /** Recommended hunting zone or quest arc. */
+  huntingZone?: string;
+  /** Prioritized equipment, consumable, or buff upgrade targets. */
+  upgradeTargets: string[];
+  /** Concise behavioral directives Tactical should honor. */
+  directives: string[];
+  /** Optional freeform notes or rationale from the latest Strategist review. */
+  notes?: string;
+}
+
+/** One ordered attribute, vital, or skill rank target in `character/build.json`. */
+export interface BuildTarget {
+  kind: "attribute" | "vital" | "skill";
+  /** Canonical name (e.g. "coordination", "health", "missile_weapons", "Missile Weapons"). */
+  name: string;
+  /** Desired invested ranks (clamped automatically against `maxRanks` from `/v1/self/sheet`). */
+  targetRanks: number;
+}
+
+/** Durable declarative XP progression roadmap consumed by the Spine XP spender. */
+export interface BuildDocument {
+  version: 1;
+  updatedAt: string;
+  /** Minimum unassigned XP reserved unspent (default `0`). */
+  reserveXp: number;
+  /** Ordered target list; XP spender advances top-down, clamping each target at `maxRanks`. */
+  targets: BuildTarget[];
+  /** Optional future skill-credit training/specialization plan for Strategist continuity. */
+  skillCreditPlan?: string[];
+  notes?: string;
+}
+
+/** Durable declarative corpse looting rules enforced deterministically by Spine (`tasks/loot.ts`). */
+export interface LootRulesDocument {
+  version: 1;
+  updatedAt: string;
+  /** Minimum pyreal value per burden point for appraised items. */
+  minValuePerBurden: number;
+  /** Maximum player burden fraction (`0.2..1.0`) above which non-weightless pickups are skipped. */
+  maxBurden: number;
+  /** Always keep cloaks (zero-appraisal fast path). */
+  keepCloaks: boolean;
+  /** Always keep `Encapsulated Spirit` and summoning essences (zero-appraisal fast path). */
+  keepSummonGear: boolean;
+  /** Always keep cantrip-enchanted items after appraisal. */
+  keepCantrips: boolean;
+  /** Case-insensitive item name substrings to always keep. */
+  keepPatterns: string[];
+  /** Case-insensitive item name substrings to always skip. */
+  skipPatterns: string[];
+}
+
+/** Baseline Spine loot defaults used when no `character/loot-rules.json` override is saved. */
+export const DEFAULT_LOOT_RULES: Readonly<Omit<LootRulesDocument, "updatedAt">> = {
+  version: 1,
+  minValuePerBurden: 10,
+  maxBurden: 0.9,
+  keepCloaks: true,
+  keepSummonGear: true,
+  keepCantrips: true,
+  keepPatterns: [],
+  skipPatterns: [],
+};
+
+function normalizeStatKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
+}
+
+function asStringArray(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+    throw new Error(`Expected "${field}" to be an array of strings.`);
+  }
+  return value.map((v) => v.trim()).filter((v) => v.length > 0);
+}
+
+function expectPlainObject(raw: unknown, label: string): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function optionalTrimmedString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function resolveUpdatedAt(obj: Record<string, unknown>, nowIso?: string): string {
+  return optionalTrimmedString(obj.updatedAt) ?? nowIso ?? new Date().toISOString();
+}
+
+/** Validate and normalize a raw JSON object into a canonical `StrategyDocument`. */
+export function parseStrategyDocument(
+  raw: unknown,
+  options?: { defaultLastReviewedTs?: number; nowIso?: string },
+): StrategyDocument {
+  const obj = expectPlainObject(raw, "Strategy document");
+  const activeGoal = optionalTrimmedString(obj.activeGoal);
+  if (!activeGoal) {
+    throw new Error('Strategy document requires a non-empty string "activeGoal".');
+  }
+  const lastReviewedTs =
+    typeof obj.lastReviewedTs === "number" && Number.isFinite(obj.lastReviewedTs)
+      ? Math.max(0, Math.round(obj.lastReviewedTs))
+      : (options?.defaultLastReviewedTs ?? Date.now());
+  const huntingZone = optionalTrimmedString(obj.huntingZone);
+  const notes = optionalTrimmedString(obj.notes);
+
+  return {
+    version: 1,
+    updatedAt: resolveUpdatedAt(obj, options?.nowIso),
+    lastReviewedTs,
+    activeGoal,
+    ...(huntingZone ? { huntingZone } : {}),
+    upgradeTargets: asStringArray(obj.upgradeTargets, "upgradeTargets"),
+    directives: asStringArray(obj.directives, "directives"),
+    ...(notes ? { notes } : {}),
+  };
+}
+
+/** Validate and normalize a raw JSON object into a canonical `BuildDocument`. */
+export function parseBuildDocument(raw: unknown, nowIso?: string): BuildDocument {
+  const obj = expectPlainObject(raw, "Build document");
+  const reserveXp =
+    typeof obj.reserveXp === "number" && Number.isFinite(obj.reserveXp) && obj.reserveXp >= 0
+      ? Math.round(obj.reserveXp)
+      : 0;
+  if (!Array.isArray(obj.targets)) {
+    throw new Error('Build document requires a "targets" array.');
+  }
+  const targets: BuildTarget[] = obj.targets.map((entry, idx) => {
+    const t = expectPlainObject(entry, `Build target at index ${idx}`);
+    if (t.kind !== "attribute" && t.kind !== "vital" && t.kind !== "skill") {
+      throw new Error(
+        `Build target at index ${idx} has invalid kind "${String(t.kind)}". Expected "attribute", "vital", or "skill".`,
+      );
+    }
+    const name = optionalTrimmedString(t.name);
+    if (!name) {
+      throw new Error(`Build target at index ${idx} requires a non-empty string "name".`);
+    }
+    if (typeof t.targetRanks !== "number" || !Number.isFinite(t.targetRanks) || t.targetRanks < 1) {
+      throw new Error(`Build target at index ${idx} requires a positive integer "targetRanks".`);
+    }
+    return { kind: t.kind, name, targetRanks: Math.round(t.targetRanks) };
+  });
+  const skillCreditPlan = asStringArray(obj.skillCreditPlan, "skillCreditPlan");
+  const notes = optionalTrimmedString(obj.notes);
+
+  return {
+    version: 1,
+    updatedAt: resolveUpdatedAt(obj, nowIso),
+    reserveXp,
+    targets,
+    ...(skillCreditPlan.length > 0 ? { skillCreditPlan } : {}),
+    ...(notes ? { notes } : {}),
+  };
+}
+
+/** Validate and normalize a raw JSON object into a canonical `LootRulesDocument`. */
+export function parseLootRulesDocument(raw: unknown, nowIso?: string): LootRulesDocument {
+  const obj = expectPlainObject(raw, "Loot rules document");
+  const minValuePerBurden =
+    typeof obj.minValuePerBurden === "number" &&
+    Number.isFinite(obj.minValuePerBurden) &&
+    obj.minValuePerBurden >= 1
+      ? obj.minValuePerBurden
+      : DEFAULT_LOOT_RULES.minValuePerBurden;
+  const maxBurden =
+    typeof obj.maxBurden === "number" &&
+    Number.isFinite(obj.maxBurden) &&
+    obj.maxBurden >= 0.2 &&
+    obj.maxBurden <= 1.0
+      ? obj.maxBurden
+      : DEFAULT_LOOT_RULES.maxBurden;
+
+  return {
+    version: 1,
+    updatedAt: resolveUpdatedAt(obj, nowIso),
+    minValuePerBurden,
+    maxBurden,
+    keepCloaks:
+      typeof obj.keepCloaks === "boolean" ? obj.keepCloaks : DEFAULT_LOOT_RULES.keepCloaks,
+    keepSummonGear:
+      typeof obj.keepSummonGear === "boolean"
+        ? obj.keepSummonGear
+        : DEFAULT_LOOT_RULES.keepSummonGear,
+    keepCantrips:
+      typeof obj.keepCantrips === "boolean" ? obj.keepCantrips : DEFAULT_LOOT_RULES.keepCantrips,
+    keepPatterns: asStringArray(obj.keepPatterns, "keepPatterns"),
+    skipPatterns: asStringArray(obj.skipPatterns, "skipPatterns"),
+  };
+}
+
+export function loadStrategyDocument(store: StateStore): StrategyDocument | null {
+  if (!store.hasScope("character")) return null;
+  const raw = store.get("character", STRATEGY_NAMESPACE);
+  return raw ? parseStrategyDocument(raw) : null;
+}
+
+/** Load `character/strategy.json` defensively, returning `null` if absent or malformed. */
+export function tryLoadStrategyDocument(store: StateStore): StrategyDocument | null {
+  try {
+    return loadStrategyDocument(store);
+  } catch {
+    return null;
+  }
+}
+
+export function saveStrategyDocument(store: StateStore, doc: StrategyDocument): void {
+  store.set("character", STRATEGY_NAMESPACE, doc);
+}
+
+export function loadBuildDocument(store: StateStore): BuildDocument | null {
+  if (!store.hasScope("character")) return null;
+  const raw = store.get("character", BUILD_NAMESPACE);
+  return raw ? parseBuildDocument(raw) : null;
+}
+
+/** Load `character/build.json` defensively, returning `null` if absent or malformed. */
+export function tryLoadBuildDocument(store: StateStore): BuildDocument | null {
+  try {
+    return loadBuildDocument(store);
+  } catch {
+    return null;
+  }
+}
+
+export function saveBuildDocument(store: StateStore, doc: BuildDocument): void {
+  store.set("character", BUILD_NAMESPACE, doc);
+}
+
+export function loadLootRules(store: StateStore): LootRulesDocument {
+  if (store.hasScope("character")) {
+    const raw = store.get("character", LOOT_RULES_NAMESPACE);
+    if (raw) {
+      return parseLootRulesDocument(raw);
+    }
+  }
+  return {
+    ...DEFAULT_LOOT_RULES,
+    keepPatterns: [...DEFAULT_LOOT_RULES.keepPatterns],
+    skipPatterns: [...DEFAULT_LOOT_RULES.skipPatterns],
+    updatedAt: new Date(0).toISOString(),
+  };
+}
+
+/** Load `character/loot-rules.json` defensively, returning defaults if malformed. */
+export function tryLoadLootRules(store: StateStore): LootRulesDocument {
+  try {
+    return loadLootRules(store);
+  } catch {
+    return {
+      ...DEFAULT_LOOT_RULES,
+      keepPatterns: [...DEFAULT_LOOT_RULES.keepPatterns],
+      skipPatterns: [...DEFAULT_LOOT_RULES.skipPatterns],
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+}
+
+export function saveLootRules(store: StateStore, doc: LootRulesDocument): void {
+  store.set("character", LOOT_RULES_NAMESPACE, doc);
+}
+
+/** One single-rank XP spend action chosen deterministically from `character/build.json` and `/v1/self/sheet`. */
+export interface PlannedXpSpendStep {
+  kind: "attribute" | "vital" | "skill";
+  /** Canonical display/API name for this stat. */
+  name: string;
+  currentRanks: number;
+  targetRanks: number;
+  maxRanks: number;
+  costXp: number;
+  command: LiveApiSchemas["ApiCommand"];
+}
+
+const ATTRIBUTE_ALIAS_MAP: Readonly<Record<string, LiveApiSchemas["AttributeType"]>> = {
+  strength: "StrengthAttr",
+  strengthattr: "StrengthAttr",
+  endurance: "EnduranceAttr",
+  enduranceattr: "EnduranceAttr",
+  coordination: "CoordinationAttr",
+  coordinationattr: "CoordinationAttr",
+  quickness: "QuicknessAttr",
+  quicknessattr: "QuicknessAttr",
+  focus: "FocusAttr",
+  focusattr: "FocusAttr",
+  self: "SelfAttr",
+  selfattr: "SelfAttr",
+};
+
+const VITAL_ALIAS_MAP: Readonly<Record<string, LiveApiSchemas["VitalType"]>> = {
+  health: "Health",
+  stamina: "Stamina",
+  mana: "Mana",
+};
+
+function resolveAttributeType(name: string): LiveApiSchemas["AttributeType"] | null {
+  return ATTRIBUTE_ALIAS_MAP[normalizeStatKey(name)] ?? null;
+}
+
+function resolveVitalType(name: string): LiveApiSchemas["VitalType"] | null {
+  return VITAL_ALIAS_MAP[normalizeStatKey(name)] ?? null;
+}
+
+function parseUnspentXp(sheet: LiveApiSchemas["CharacterSheetView"]): number {
+  const parsed = Number(sheet.level.unspentXp);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+function computeNextRankDeltaXp(
+  nextRankXp: number | null | undefined,
+  spentXp: number,
+): number | null {
+  if (nextRankXp === null || nextRankXp === undefined) return null;
+  const delta = nextRankXp - spentXp;
+  return delta > 0 ? delta : null;
+}
+
+interface ResolvedBuildStat {
+  kind: BuildTarget["kind"];
+  name: string;
+  ranks: number;
+  maxRanks: number;
+  spentXp: number;
+  nextRankXp: number | null | undefined;
+  target: LiveApiSchemas["StatTargetView"];
+}
+
+function resolveBuildTargetStat(
+  sheet: LiveApiSchemas["CharacterSheetView"],
+  target: BuildTarget,
+): ResolvedBuildStat | null {
+  if (target.kind === "attribute") {
+    const attrType = resolveAttributeType(target.name);
+    const stat = attrType ? sheet.attributes.find((a) => a.attrType === attrType) : undefined;
+    return attrType && stat
+      ? {
+          kind: "attribute",
+          name: attrType,
+          ranks: stat.ranks,
+          maxRanks: stat.maxRanks,
+          spentXp: stat.spentXp,
+          nextRankXp: stat.nextRankXp,
+          target: { kind: "attribute", attribute: attrType },
+        }
+      : null;
+  }
+  if (target.kind === "vital") {
+    const vitalType = resolveVitalType(target.name);
+    const stat = vitalType ? sheet.vitals.find((v) => v.vitalType === vitalType) : undefined;
+    return vitalType && stat
+      ? {
+          kind: "vital",
+          name: vitalType,
+          ranks: stat.ranks,
+          maxRanks: stat.maxRanks,
+          spentXp: stat.spentXp,
+          nextRankXp: stat.nextRankXp,
+          target: { kind: "vital", vital: vitalType },
+        }
+      : null;
+  }
+  const needle = normalizeStatKey(target.name);
+  const stat = sheet.skills.find((s) => normalizeStatKey(s.stat.skillType) === needle)?.stat;
+  if (!stat || (stat.training !== "Trained" && stat.training !== "Specialized")) {
+    return null;
+  }
+  return {
+    kind: "skill",
+    name: stat.skillType,
+    ranks: stat.ranks,
+    maxRanks: stat.maxRanks,
+    spentXp: stat.spentXp,
+    nextRankXp: stat.nextRankXp,
+    target: { kind: "skill", skill: stat.skillType },
+  };
+}
+
+/**
+ * Compute the next affordable single-rank XP spend step from `build` against live `sheet`.
+ * Strictly enforces `maxRanks` from Holtburger `/v1/self/sheet`, computes exact remaining XP
+ * (`nextRankXp - spentXp` since `nextRankXp` is cumulative), skips untrained/unusable skills,
+ * and never dips into `build.reserveXp`.
+ */
+export function planNextXpSpendStep(
+  sheet: LiveApiSchemas["CharacterSheetView"],
+  build: BuildDocument,
+): PlannedXpSpendStep | null {
+  const spendableXp = Math.max(0, parseUnspentXp(sheet) - Math.max(0, build.reserveXp));
+  if (spendableXp <= 0) {
+    return null;
+  }
+
+  for (const target of build.targets) {
+    const stat = resolveBuildTargetStat(sheet, target);
+    if (!stat) continue;
+    const clampedTarget = Math.min(target.targetRanks, stat.maxRanks);
+    if (stat.ranks >= clampedTarget) continue;
+    const costXp = computeNextRankDeltaXp(stat.nextRankXp, stat.spentXp);
+    if (costXp === null) continue;
+    if (costXp > spendableXp) {
+      return null;
+    }
+    return {
+      kind: stat.kind,
+      name: stat.name,
+      currentRanks: stat.ranks,
+      targetRanks: clampedTarget,
+      maxRanks: stat.maxRanks,
+      costXp,
+      command: {
+        kind: "progression",
+        action: { kind: "raise", ranks: 1, target: stat.target },
+      },
+    };
+  }
+
+  return null;
+}
+
+export interface ExecuteXpSpendResult {
+  dryRun: boolean;
+  stepsExecuted: number;
+  spentXp: number;
+  remainingUnassignedXp: number;
+  steps: { kind: string; name: string; fromRanks: number; toRanks: number; costXp: number }[];
+  stoppedReason: "complete" | "max-steps" | "rejected" | "dry-run";
+  error?: string;
+}
+
+/**
+ * Deterministically spend unassigned XP according to `build` by stepping rank-by-rank against
+ * live `/v1/self/sheet` (using exact cumulative `nextRankXp - spentXp` and `maxRanks`).
+ */
+export async function executeBuildXpSpend(
+  client: Pick<LiveApiClient, "getSelfSheet" | "command">,
+  build: BuildDocument,
+  options?: { dryRun?: boolean; maxSteps?: number; signal?: AbortSignal },
+): Promise<ExecuteXpSpendResult> {
+  const dryRun = options?.dryRun === true;
+  const maxSteps = Math.max(1, Math.min(200, options?.maxSteps ?? 40));
+  const steps: ExecuteXpSpendResult["steps"] = [];
+  let spentXp = 0;
+
+  let sheet = await client.getSelfSheet(options?.signal);
+  for (let i = 0; i < maxSteps; i++) {
+    const next = planNextXpSpendStep(sheet, build);
+    if (!next) {
+      return {
+        dryRun,
+        stepsExecuted: steps.length,
+        spentXp,
+        remainingUnassignedXp: parseUnspentXp(sheet),
+        steps,
+        stoppedReason: "complete",
+      };
+    }
+    if (dryRun) {
+      steps.push({
+        kind: next.kind,
+        name: next.name,
+        fromRanks: next.currentRanks,
+        toRanks: next.currentRanks + 1,
+        costXp: next.costXp,
+      });
+      return {
+        dryRun: true,
+        stepsExecuted: 0,
+        spentXp: 0,
+        remainingUnassignedXp: parseUnspentXp(sheet),
+        steps,
+        stoppedReason: "dry-run",
+      };
+    }
+
+    const res = await client.command(
+      next.command,
+      { until: "settled", timeoutMs: 12_000 },
+      options?.signal,
+    );
+    const prog = res.outcome?.kind === "progression" ? res.outcome : null;
+    if (!res.accepted || (prog !== null && !prog.succeeded) || res.timedOut) {
+      return {
+        dryRun: false,
+        stepsExecuted: steps.length,
+        spentXp,
+        remainingUnassignedXp: parseUnspentXp(sheet),
+        steps,
+        stoppedReason: "rejected",
+        error: prog?.error ?? (res.timedOut ? "Progression command timed out" : "Rejected"),
+      };
+    }
+
+    spentXp += next.costXp;
+    steps.push({
+      kind: next.kind,
+      name: next.name,
+      fromRanks: next.currentRanks,
+      toRanks: next.currentRanks + 1,
+      costXp: next.costXp,
+    });
+    sheet = await client.getSelfSheet(options?.signal);
+  }
+
+  return {
+    dryRun,
+    stepsExecuted: steps.length,
+    spentXp,
+    remainingUnassignedXp: parseUnspentXp(sheet),
+    steps,
+    stoppedReason: "max-steps",
+  };
+}

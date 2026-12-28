@@ -263,6 +263,7 @@ describe("session-log", () => {
       null,
     );
     clock += Math.floor(POST_KILL_CANCEL_SUPPRESS_MS / 2);
+    // 1. Clean sequence-ended after a kill (`ok: true`) is NOT logged as a struggle.
     rec.recordLiveApiEvent(
       {
         seq: 2,
@@ -270,13 +271,13 @@ describe("session-log", () => {
         topic: "combat",
         event: {
           kind: "combat-feedback",
-          detail: { kind: "attack-done", ok: false, error: "ActionCancelled" },
+          detail: { kind: "attack-done", ok: true, outcome: "sequence-ended", error: null },
         },
       },
       null,
     );
 
-    // 2. Non-ActionCancelled error right after a kill -> still logged!
+    // 2. Genuine failed attack -> logged with outcome & error!
     rec.recordLiveApiEvent(
       {
         seq: 3,
@@ -284,13 +285,13 @@ describe("session-log", () => {
         topic: "combat",
         event: {
           kind: "combat-feedback",
-          detail: { kind: "attack-done", ok: false, error: "OutOfRange" },
+          detail: { kind: "attack-done", ok: false, outcome: "failed", error: "OutOfRange" },
         },
       },
       null,
     );
 
-    // 3. ActionCancelled well after the suppression window -> still logged!
+    // 3. Genuine interrupted attack -> logged with outcome & error!
     clock += POST_KILL_CANCEL_SUPPRESS_MS + 100;
     rec.recordLiveApiEvent(
       {
@@ -299,7 +300,12 @@ describe("session-log", () => {
         topic: "combat",
         event: {
           kind: "combat-feedback",
-          detail: { kind: "attack-done", ok: false, error: "ActionCancelled" },
+          detail: {
+            kind: "attack-done",
+            ok: false,
+            outcome: "interrupted",
+            error: "ActionCancelled",
+          },
         },
       },
       null,
@@ -310,7 +316,7 @@ describe("session-log", () => {
     const struggles = readJsonl(started.filePath).filter((e) => e.kind === "struggle");
     expect(struggles.map((s) => s.summary)).toEqual([
       "Attack failed: OutOfRange",
-      "Attack failed: ActionCancelled",
+      "Attack interrupted: ActionCancelled",
     ]);
   });
 
@@ -556,5 +562,52 @@ describe("session-log", () => {
     const endIdx = events.findIndex((e) => e.kind === "session-end");
     expect(editIdx).toBeGreaterThan(-1);
     expect(editIdx).toBeLessThan(endIdx);
+  });
+
+  it("records lossless command-result entries for failed, rejected, and CLI commands", () => {
+    const rootDir = createTempDir();
+    let clock = 1_700_000_000_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "+Jorkle",
+      now: () => clock,
+    });
+    const started = rec.startRecording({ label: "Command Results", keyframes: false });
+
+    clock += 500;
+    rec.recordCommandResult({
+      caller: "cli",
+      commandKind: "raise-skill",
+      status: 400,
+      command: { kind: "raise-skill", skill: "missile_weapons", xp: 1000 },
+      error: "Progression request already in flight",
+    });
+    clock += 500;
+    rec.recordCommandResult({
+      caller: "worker",
+      commandKind: "inventory",
+      status: 200,
+      outcome: { kind: "inventory", settledBy: "rejected" },
+      error: "You have solved this quest too recently!",
+    });
+
+    rec.stopRecording();
+    const cmdEvents = readJsonl(started.filePath).filter((e) => e.kind === "command-result");
+    expect(cmdEvents).toHaveLength(2);
+    expect(cmdEvents[0]).toMatchObject({
+      kind: "command-result",
+      caller: "cli",
+      commandKind: "raise-skill",
+      status: 400,
+      error: "Progression request already in flight",
+    });
+    expect(cmdEvents[1]).toMatchObject({
+      kind: "command-result",
+      caller: "worker",
+      commandKind: "inventory",
+      status: 200,
+      outcome: { kind: "inventory", settledBy: "rejected" },
+      error: "You have solved this quest too recently!",
+    });
   });
 });

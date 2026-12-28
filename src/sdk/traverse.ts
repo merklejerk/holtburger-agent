@@ -1,5 +1,12 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { engageCombat, hasSameFloorHostile, inferCombatStyle } from "./combat.js";
+import {
+  engageCombat,
+  hasSameFloorHostile,
+  inferCombatStyle,
+  OPEN_AIR_LOS_MAX_DZ,
+  resolveRampHostileLos,
+  SAME_FLOOR_MAX_DZ,
+} from "./combat.js";
 import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
 import {
   DEFAULT_DOOR_POLICY,
@@ -58,6 +65,8 @@ export type TraverseWatchPolicy =
 export interface TraversalPolicy {
   combat: CombatPosture;
   doors: DoorPolicy;
+  /** Optional carried key item GUID used to unlock locked doors along the route. */
+  keyGuid?: number;
   survival: SurvivalPosture;
   watch?: TraverseWatchPolicy;
   /** Maximum inline combat interruptions before escalating to Brain (defaults: 2 rush, 6 defensive/clear). */
@@ -342,6 +351,7 @@ async function resolveSpottedWatch(
     const entered = await enterPortal(ctx, entity.guid, {
       ...navOpts,
       doorPolicy: policy.doors,
+      ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       survivalConfig,
     });
     return outcome(entered.entered, entered.entered ? "entered-portal" : "escalated", {
@@ -367,6 +377,7 @@ async function resolveSpottedWatch(
     const div = await navigateToEntity(ctx, entity.guid, {
       ...navOpts,
       doorPolicy: policy.doors,
+      ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       survivalConfig,
     });
     return outcome(div.reached, div.reached ? "spotted-target" : "escalated", {
@@ -382,6 +393,7 @@ async function resolveSpottedWatch(
       ...navOpts,
       arrivalDistance: 2.5,
       doorPolicy: policy.doors,
+      ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       survivalConfig,
     });
     if (!div.reached) {
@@ -412,6 +424,7 @@ async function resolveSpottedWatch(
       ...navOpts,
       arrivalDistance: 18,
       doorPolicy: policy.doors,
+      ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       survivalConfig,
     });
     addedSteps += approach.steps;
@@ -634,6 +647,7 @@ export async function traverse(
         ? { nextDestinations: remainingDests.slice(1) }
         : {}),
       doorPolicy: policy.doors,
+      ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       survivalConfig,
       ...(effectiveWatch ? { watch: effectiveWatch } : {}),
     });
@@ -782,6 +796,8 @@ export async function traverse(
         topology,
         survivalConfig,
         goalLabel: options.goalLabel,
+        doorPolicy: policy.doors,
+        ...(policy.keyGuid !== undefined ? { keyGuid: policy.keyGuid } : {}),
       });
       totalSteps += climb.hopsExecuted;
       if (climb.reached) {
@@ -948,18 +964,40 @@ export async function fleeToSafety(
 
     const indoor = isIndoorLandblock(self.position.landblockId);
     const selfZ = self.position.coords.z;
+    const rampLos = indoor
+      ? await resolveRampHostileLos(ctx.client, monsters, self.position, {
+          maxDistance: safeRadiusM,
+          signal: ctx.signal,
+        })
+      : undefined;
     const nearbyThreats = monsters.filter(
       (m) =>
         m.isHostile &&
         !m.isDead &&
         m.position != null &&
         (m.distanceToSelf ?? 999) <= safeRadiusM &&
-        (!indoor || Math.abs(m.position.coords.z - selfZ) <= 3.5),
+        (!indoor ||
+          Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ ||
+          (Math.abs(m.position.coords.z - selfZ) <= OPEN_AIR_LOS_MAX_DZ &&
+            rampLos?.get(m.guid) === true)),
     );
     remainingHostiles = nearbyThreats.length;
-    const attackers = combat?.recentAttackers?.length ?? 0;
+    // Count only recent attackers that are still alive and nearby (not stale ring-buffer entries
+    // whose owner has already been left far behind after breaking leash).
+    const recentAttackerSet = new Set(combat?.recentAttackers ?? []);
+    const activeNearbyAttackers = monsters.filter(
+      (m) =>
+        !m.isDead &&
+        m.isHostile &&
+        (m.isTargetingSelf || recentAttackerSet.has(m.guid)) &&
+        (!indoor ||
+          m.position == null ||
+          Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ ||
+          (Math.abs(m.position.coords.z - selfZ) <= OPEN_AIR_LOS_MAX_DZ &&
+            rampLos?.get(m.guid) === true)),
+    ).length;
 
-    if (remainingHostiles === 0 && attackers === 0) {
+    if (remainingHostiles === 0 && activeNearbyAttackers === 0) {
       escaped = true;
       break;
     }
@@ -1054,7 +1092,14 @@ export async function fleeToSafety(
       const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
       const selfZ = self.position?.coords.z ?? 0;
       const livingHostiles = monsters.filter((m) => m.isHostile && !m.isDead);
-      const threatened = indoor ? hasSameFloorHostile(monsters, selfZ) : livingHostiles.length > 0;
+      const recoveryLos = indoor
+        ? await resolveRampHostileLos(ctx.client, livingHostiles, self.position, {
+            signal: ctx.signal,
+          })
+        : undefined;
+      const threatened = indoor
+        ? hasSameFloorHostile(monsters, selfZ, { ...(recoveryLos ? { losMap: recoveryLos } : {}) })
+        : livingHostiles.length > 0;
       if (threatened) {
         escaped = false;
         remainingHostiles = livingHostiles.length;

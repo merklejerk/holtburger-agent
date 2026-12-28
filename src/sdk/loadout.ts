@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
+import { formatHexId } from "./spatial.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
 import type { StateStore } from "./state.js";
 import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
@@ -1158,7 +1159,7 @@ async function equipItemAndVerify(
 const SUMMON_SKIP_DYING_HP_FRACTION = 0.25;
 
 async function readEssenceRemainingCharges(
-  client: Pick<LiveApiClient, "getEntityDetail">,
+  client: Pick<LiveApiClient, "getEntityDetail" | "appraiseEntityProperties">,
   essenceGuid: number,
   signal?: AbortSignal,
 ): Promise<number | null> {
@@ -1166,7 +1167,16 @@ async function readEssenceRemainingCharges(
     .getEntityDetail(essenceGuid >>> 0, { properties: true }, signal)
     .catch(() => null);
   const structure = detail?.properties?.ints?.Structure;
-  return typeof structure === "number" ? structure : null;
+  if (typeof structure === "number") {
+    return structure;
+  }
+  // If `Structure` has not been hydrated yet, appraise once before activating so a 1-charge
+  // essence can never bypass the final-charge destroy guard.
+  const appraised = await client
+    .appraiseEntityProperties(essenceGuid >>> 0, signal)
+    .catch(() => null);
+  const appraisedStructure = appraised?.properties?.ints?.Structure;
+  return typeof appraisedStructure === "number" ? appraisedStructure : null;
 }
 
 async function rechargeEssenceWithSpirit(
@@ -1296,6 +1306,11 @@ export async function ensureActiveCombatSummon(
     if (charges !== null && charges <= SUMMON_DESTROY_GUARD_CHARGES) {
       session.failedSummonGuids.add(best.guid >>> 0);
       const warnMsg = `Skipping ${best.name} (${charges} charge left, no Encapsulated Spirit) to avoid destroying it!`;
+      ctx.beat?.("combat", warnMsg, {
+        essence: best.name,
+        guid: formatHexId(best.guid),
+        charges,
+      });
       try {
         await ctx.hud.toast(warnMsg, "warn");
         await ctx.sayLocal(warnMsg);

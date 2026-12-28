@@ -125,6 +125,15 @@ export type SessionEvent =
       details?: Record<string, unknown>;
     })
   | (SessionEventBase & {
+      kind: "command-result";
+      caller: "cli" | "worker" | "unknown";
+      commandKind: string;
+      status: number;
+      command?: Record<string, unknown>;
+      outcome?: unknown;
+      error?: string | null;
+    })
+  | (SessionEventBase & {
       kind: "struggle";
       category: StruggleCategory;
       summary: string;
@@ -392,7 +401,6 @@ export class SessionRecorder {
   private inLowHpDip = false;
   private lastErrorKey = "";
   private lastErrorAt = 0;
-  private lastKillAt = 0;
 
   constructor(options: SessionRecorderOptions) {
     this.rootDir = options.rootDir;
@@ -419,7 +427,6 @@ export class SessionRecorder {
     this.startedAt = ts;
     this.eventCount = 0;
     this.struggleCount = 0;
-    this.lastKillAt = 0;
     this.filePath = path.join(this.sessionsDir, `${baseName}.jsonl`);
     this.framesDir = path.join(this.sessionsDir, `${baseName}-frames`);
 
@@ -622,6 +629,26 @@ export class SessionRecorder {
       action,
       summary,
       ...(details !== undefined ? { details } : {}),
+    });
+  }
+
+  recordCommandResult(entry: {
+    caller: "cli" | "worker" | "unknown";
+    commandKind: string;
+    status: number;
+    command?: Record<string, unknown>;
+    outcome?: unknown;
+    error?: string | null;
+  }): SessionEvent {
+    return this.append({
+      ...this.stamp(),
+      kind: "command-result",
+      caller: entry.caller,
+      commandKind: entry.commandKind,
+      status: entry.status,
+      ...(entry.command !== undefined ? { command: entry.command } : {}),
+      ...(entry.outcome !== undefined ? { outcome: entry.outcome } : {}),
+      ...(entry.error !== undefined ? { error: entry.error } : {}),
     });
   }
 
@@ -966,7 +993,6 @@ export class SessionRecorder {
       case "combat-feedback": {
         const d = event.detail;
         if (d.kind === "killer-notification") {
-          this.lastKillAt = this.now();
           this.append({
             ...this.stamp(),
             kind: "combat-beat",
@@ -997,20 +1023,16 @@ export class SessionRecorder {
             beat: "heavy-hit",
             message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% of max HP)`,
           });
-        } else if (d.kind === "attack-done" && !d.ok && d.error) {
-          // AC cancels a queued follow-up melee swing ~0.5-1s after a kill; ignore that benign noise.
-          if (
-            d.error === "ActionCancelled" &&
-            this.lastKillAt > 0 &&
-            this.now() - this.lastKillAt <= POST_KILL_CANCEL_SUPPRESS_MS
-          ) {
-            return;
-          }
+        } else if (d.kind === "attack-done" && !d.ok) {
+          // Holtburger normalizes normal sequence ends (kills, stops) to `ok: true`
+          // (`repeat-ready` / `sequence-ended`); log only genuine interruptions/failures.
+          const errLabel = d.error ?? "unknown";
           this.append({
             ...this.stamp(),
             kind: "struggle",
             category: "combat",
-            summary: `Attack failed: ${d.error}`,
+            summary: `Attack ${d.outcome}: ${errLabel}`,
+            details: { outcome: d.outcome, error: d.error ?? null },
           });
         }
         return;

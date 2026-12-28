@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   buildCurvedOrbitArc,
+  checkTargetsLineOfSight,
   chooseClearStrafeDirection,
   collectIndoorSafeCandidates,
   DEFAULT_FLEE_ATTACKER_THRESHOLD,
   engageCombat,
   findLoSCoverDestination,
+  hasSameFloorHostile,
   inferCombatStyle,
   KITE_ANCHOR_SOFT_LEASH_M,
   rankHostileCandidates,
@@ -546,10 +548,11 @@ describe("dynamic combat positioning", () => {
           }),
         ]),
         preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
-          if (req.kind === "indoor-path") {
+          if (req.kind === "path") {
             return {
-              kind: "indoor-path" as const,
+              kind: "path" as const,
               reachable: true,
+              reachedGoal: true,
               waypoints: [makeWorldPos(0x00a40105, 22, 10, 0)],
               totalDistance: 12,
             };
@@ -801,5 +804,57 @@ describe("dynamic combat positioning", () => {
     expect(
       shouldFleeCombat({ health: 220, healthMax: 240, stamina: 30, staminaMax: 375 }, 1, false),
     ).toBe("exhausted");
+  });
+
+  it("recognizes open-air ramp hostiles via LoS while rejecting sealed-floor hostiles", () => {
+    const rampMob = makeEntity({
+      guid: 777,
+      name: "Ramp Tusker",
+      isHostile: true,
+      isDead: false,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x5a4a0102, 10, 10, 6.0),
+    });
+    // Without LoS confirmation, dz=6.0m > 3.5m is treated as another floor.
+    expect(hasSameFloorHostile([rampMob], 0)).toBe(false);
+    // With blocked LoS (sealed floor), still false.
+    expect(hasSameFloorHostile([rampMob], 0, { losMap: new Map([[777, false]]) })).toBe(false);
+    // With clear open-air LoS within 12m vertical, recognized as reachable threat.
+    expect(hasSameFloorHostile([rampMob], 0, { losMap: new Map([[777, true]]) })).toBe(true);
+  });
+
+  it("retries an angled head-to-upper-torso ray when chest LoS clips a dungeon ramp lip", async () => {
+    const selfPos = makeWorldPos(0x5a4a0101, 10, 10, 4.0);
+    const rampMob = makeEntity({
+      guid: 888,
+      name: "Ramp Drudge",
+      position: makeWorldPos(0x5a4a0102, 18, 10, 0.5),
+    });
+    const flatBlockedMob = makeEntity({
+      guid: 889,
+      name: "Wall Drudge",
+      position: makeWorldPos(0x5a4a0101, 18, 15, 4.0),
+    });
+    const preview = vi
+      .fn()
+      .mockResolvedValueOnce({
+        kind: "raycast",
+        results: [{ hit: true }, { hit: true }],
+      })
+      .mockResolvedValueOnce({
+        kind: "raycast",
+        results: [{ hit: false }],
+      });
+    const ctx = makeTaskContext({ client: { preview } });
+
+    const losMap = await checkTargetsLineOfSight(ctx, [rampMob, flatBlockedMob], selfPos);
+    expect(losMap.get(888)).toBe(true);
+    expect(losMap.get(889)).toBe(false);
+    expect(preview).toHaveBeenCalledTimes(2);
+    const secondCall = preview.mock.calls[1]?.[0];
+    expect(secondCall?.kind).toBe("raycast");
+    expect(secondCall?.rays).toHaveLength(1);
+    expect(secondCall?.rays[0]?.from?.coords.z).toBeCloseTo(5.55, 2);
+    expect(secondCall?.rays[0]?.to?.coords.z).toBeCloseTo(1.95, 2);
   });
 });

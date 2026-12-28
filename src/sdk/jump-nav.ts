@@ -1,5 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { navigateToPosition, resolveCellFloorPosition, runSteer } from "./nav.js";
+import { type DoorPolicy, navigateToPosition, resolveCellFloorPosition, runSteer } from "./nav.js";
 import { IDENTITY_ROTATION } from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
@@ -36,7 +36,7 @@ export type JumpGoal =
       cellFloorZ?: ReadonlyMap<number, number>;
       /**
        * When the player starts trapped in an enclosed pocket inside a goal-component cell (e.g.
-       * behind a tavern bar counter), landing in this cell only satisfies the goal once `indoor-path`
+       * behind a tavern bar counter), landing in this cell only satisfies the goal once `path`
        * confirms a walkable route from the landing surface to `targetPos`.
        */
       escapeFromCellId?: number;
@@ -83,6 +83,10 @@ export interface ExecuteJumpChainOptions extends PlanJumpChainOptions {
   survivalConfig?: SurvivalConfig;
   /** Human-readable label shown in HUD progress lines. */
   goalLabel?: string;
+  /** Door handling policy when walking to an indoor jump gap (default `"open-only"`). */
+  doorPolicy?: DoorPolicy;
+  /** Optional key item GUID used to unlock doors along the jump-gap approach. */
+  keyGuid?: number;
 }
 
 export interface JumpClimbResult {
@@ -97,9 +101,15 @@ const PAD_EDGE_INSET_M = 0.35;
 export const DEFAULT_SURFACE_CLEARANCE_M = 0.35;
 /** Maximum Z offset from a cell's `floorPoint.z` for a surface to qualify as a cell goal (excludes railings/ledges). */
 export const MAX_GOAL_FLOOR_Z_DELTA_M = 1.25;
-const MAX_HOP_RISE_M = 10.5;
+/** Max vertical rise prefilter for ballistic hop checks (maxed Jump clears ~12m+ vertically). */
+const MAX_HOP_RISE_M = 13.5;
 const MAX_HOP_DROP_M = 20.0;
 const MAX_HOP_PLANAR_M = 28.0;
+/** Walk to `approachCell` via normal NavMesh first when farther than this from the jump gap. */
+const JUMP_GAP_APPROACH_WALK_MIN_DIST_M = 10.0;
+const CELL_GRAPH_WALK_COST = 1;
+const CELL_GRAPH_DROP_COST = 2;
+const CELL_GRAPH_GAP_COST = 50;
 /** Goal pads within this planar distance are prioritized ahead of stepping stones; farther goal pads use balanced scoring. */
 const DIRECT_GOAL_PRIORITY_DIST_M = 16.0;
 /** Surface area threshold (m²) favored when choosing between multiple reachable goal surfaces. */
@@ -153,6 +163,121 @@ export function collectWalkableComponentToCell(
     }
   }
   return component;
+}
+
+/** Localized non-walkable indoor gap (vertical shaft or chasm) found along the cell-portal graph. */
+export interface IndoorJumpGap {
+  /** Last walkable floor cell before entering the gap. */
+  approachCell: WorldCell;
+  /** First walkable floor cell on the far side of the gap where walking resumes (or goal). */
+  exitCell: WorldCell;
+}
+
+/**
+ * Localize the first non-walkable gap (`ledge`/`none` portal sequence) between `startCellId` and
+ * `goalCellId` in an indoor cell-portal graph using weighted Dijkstra (`walk` = 1, `drop` = 2,
+ * `ledge`/`none` = 50). Returns `null` when a purely walkable route exists or no cell route exists.
+ */
+export function findIndoorJumpGap(
+  cells: readonly WorldCell[],
+  startCellId: number,
+  goalCellId: number,
+): IndoorJumpGap | null {
+  const start = toUint32(startCellId);
+  const goal = toUint32(goalCellId);
+  if (start === goal || cells.length === 0) return null;
+
+  const byId = new Map<number, WorldCell>();
+  for (const cell of cells) {
+    byId.set(toUint32(cell.cellId), cell);
+  }
+  if (!byId.has(start) || !byId.has(goal)) return null;
+
+  const dist = new Map<number, number>([[start, 0]]);
+  const prev = new Map<number, { cellId: number; traversal: string }>();
+  const settled = new Set<number>();
+  const open: Array<{ cellId: number; cost: number }> = [{ cellId: start, cost: 0 }];
+
+  while (open.length > 0) {
+    let bestIdx = 0;
+    for (let i = 1; i < open.length; i++) {
+      const candidate = open[i];
+      const current = open[bestIdx];
+      if (candidate && current && candidate.cost < current.cost) {
+        bestIdx = i;
+      }
+    }
+    const popped = open.splice(bestIdx, 1)[0];
+    if (!popped || settled.has(popped.cellId)) continue;
+    settled.add(popped.cellId);
+    if (popped.cellId === goal) break;
+
+    const cell = byId.get(popped.cellId);
+    if (!cell) continue;
+    for (const portal of cell.portals) {
+      if (portal.otherCellId == null) continue;
+      const nextId = toUint32(portal.otherCellId);
+      if (settled.has(nextId) || !byId.has(nextId)) continue;
+      const edgeCost =
+        portal.traversal === "walk"
+          ? CELL_GRAPH_WALK_COST
+          : portal.traversal === "drop"
+            ? CELL_GRAPH_DROP_COST
+            : CELL_GRAPH_GAP_COST;
+      const nextCost = popped.cost + edgeCost;
+      if (nextCost < (dist.get(nextId) ?? Number.POSITIVE_INFINITY)) {
+        dist.set(nextId, nextCost);
+        prev.set(nextId, { cellId: popped.cellId, traversal: portal.traversal });
+        open.push({ cellId: nextId, cost: nextCost });
+      }
+    }
+  }
+
+  if (!prev.has(goal)) return null;
+
+  const pathIds: number[] = [];
+  const edgeTraversals: string[] = [];
+  let cursor = goal;
+  while (cursor !== start) {
+    pathIds.push(cursor);
+    const link = prev.get(cursor);
+    if (!link) return null;
+    edgeTraversals.push(link.traversal);
+    cursor = link.cellId;
+  }
+  pathIds.push(start);
+  pathIds.reverse();
+  edgeTraversals.reverse();
+
+  const isGapTraversal = (t: string | undefined): boolean => t !== "walk" && t !== "drop";
+  const firstGapIdx = edgeTraversals.findIndex((t) => isGapTraversal(t));
+  if (firstGapIdx < 0) return null;
+
+  let approachCell: WorldCell | undefined;
+  for (let i = firstGapIdx; i >= 0; i--) {
+    const cellId = pathIds[i];
+    const cell = cellId !== undefined ? byId.get(cellId) : undefined;
+    if (cell?.floorPoint) {
+      approachCell = cell;
+      break;
+    }
+  }
+  if (!approachCell) return null;
+
+  let exitCell: WorldCell | undefined;
+  for (let j = firstGapIdx + 1; j < pathIds.length; j++) {
+    const cellId = pathIds[j];
+    const cell = cellId !== undefined ? byId.get(cellId) : undefined;
+    const outgoing = edgeTraversals[j];
+    const walkingResumes = j === pathIds.length - 1 || !isGapTraversal(outgoing);
+    if (cell?.floorPoint && walkingResumes) {
+      exitCell = cell;
+      break;
+    }
+  }
+  if (!exitCell) return null;
+
+  return { approachCell, exitCell };
 }
 
 /**
@@ -232,7 +357,7 @@ export function isGoalSurface(
   return isPositionAtGoal(pad.position, goal, fallbackFloorZ);
 }
 
-/** Check via `h3d`'s `indoor-path` whether a landing position has escaped an enclosed pocket toward `targetPos`. */
+/** Check via unified `path` whether a landing position has escaped an enclosed pocket toward `targetPos`. */
 async function canWalkToGoalTarget(
   ctx: TaskContext,
   from: LiveApiSchemas["WorldPosition"],
@@ -241,22 +366,22 @@ async function canWalkToGoalTarget(
   const preview = await ctx.client
     .preview(
       {
-        kind: "indoor-path",
+        kind: "path",
         from,
         to: targetPos,
         arrivalRadius: 1.5,
         corridorCellIds: null,
         avoidCellIds: null,
+        avoidPositions: null,
         maxDropHeight: null,
-        spacing: null,
-        clearanceRadius: null,
+        minSlopeNormalZ: null,
         includeDynamicDoors: true,
         avoidPortals: true,
       },
       ctx.signal,
     )
     .catch(() => null);
-  return preview?.kind === "indoor-path" && preview.reachable;
+  return preview?.kind === "path" && preview.reachable;
 }
 
 function goalTargetPosition(goal: JumpGoal): LiveApiSchemas["WorldPosition"] {
@@ -812,7 +937,9 @@ async function executeSingleHop(
         kind: "jump-to",
         target: hop.target,
         normal: hop.normal,
-        power: null,
+        power: liveCheck.power ?? null,
+        horizontalSpeedOverride:
+          liveCheck.power != null ? (liveCheck.horizontalSpeedOverride ?? null) : null,
       },
       { until: "settled", timeoutMs: 8_000 },
       ctx.signal,
@@ -874,8 +1001,60 @@ export async function executeJumpChain(
       return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
     }
 
+    // Localize remote indoor shafts/chasms via the cell-portal graph: walk to the gap approach
+    // cell first when far away, and anchor the jump goal onto the gap's exit rim.
+    let activeGoal: JumpGoal = goal;
+    let activeStartPos = self.position;
+    if (
+      goal.kind === "cells" &&
+      topology &&
+      escapeCellId === null &&
+      isIndoorLandblock(self.position.landblockId)
+    ) {
+      const gap = findIndoorJumpGap(
+        topology.cells,
+        self.position.landblockId,
+        goal.targetPos.landblockId,
+      );
+      if (gap) {
+        const approachPos = resolveCellFloorPosition(gap.approachCell);
+        const distToApproach = worldDistance(self.position, approachPos) ?? 0;
+        if (distToApproach > JUMP_GAP_APPROACH_WALK_MIN_DIST_M) {
+          ctx.hud.setProgress([
+            `- [ ] Walking to jump shaft (${formatHexId(gap.approachCell.cellId)}) for **${goalLabel}**...`,
+          ]);
+          const walk = await navigateToPosition(ctx, approachPos, {
+            arrivalDistance: 3.0,
+            maxSteps: 25,
+            doorPolicy: options.doorPolicy ?? "open-only",
+            ...(options.keyGuid !== undefined ? { keyGuid: options.keyGuid } : {}),
+            gait: "run",
+            survivalConfig,
+          });
+          if (!walk.reached) {
+            return { reached: false, hopsExecuted, attempts: attempt, reason: "no-path" };
+          }
+          const refreshed = await ctx.client.getSelf(ctx.signal);
+          if (!refreshed.position) {
+            return { reached: false, hopsExecuted, attempts: attempt, reason: "failed-execution" };
+          }
+          activeStartPos = refreshed.position;
+        }
+        const exitComponent = collectWalkableComponentToCell(topology.cells, gap.exitCell.cellId);
+        const mergedCells = new Set<number>(goal.cellIds);
+        for (const id of exitComponent) {
+          mergedCells.add(id);
+        }
+        activeGoal = {
+          ...goal,
+          cellIds: mergedCells,
+          targetPos: resolveCellFloorPosition(gap.exitCell),
+        };
+      }
+    }
+
     ctx.hud.setProgress([`- [ ] Planning jump route to **${goalLabel}** (attempt ${attempt})...`]);
-    const plan = await planJumpChain(ctx, self.position, goal, {
+    const plan = await planJumpChain(ctx, activeStartPos, activeGoal, {
       ...options,
       topology,
     });
@@ -895,7 +1074,7 @@ export async function executeJumpChain(
       if (!hop) continue;
 
       let curSelf = await ctx.client.getSelf(ctx.signal);
-      if (curSelf.position && isPositionAtGoal(curSelf.position, goal, floorZByCell)) {
+      if (curSelf.position && isPositionAtGoal(curSelf.position, activeGoal, floorZByCell)) {
         return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
       }
       const reflex = await runSurvivalReflex(ctx, curSelf, survivalResources, survivalConfig);
@@ -922,7 +1101,7 @@ export async function executeJumpChain(
     if (!needReplan) {
       const finalSelf = await ctx.client.getSelf(ctx.signal);
       if (finalSelf.position) {
-        if (isPositionAtGoal(finalSelf.position, goal, floorZByCell)) {
+        if (isPositionAtGoal(finalSelf.position, activeGoal, floorZByCell)) {
           return { reached: true, hopsExecuted, attempts: attempt, reason: "reached" };
         }
         if (

@@ -1,0 +1,315 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LiveApiSchemas } from "../src/protocol/types.js";
+import { createStateStore } from "../src/sdk/state.js";
+import {
+  DEFAULT_LOOT_RULES,
+  executeBuildXpSpend,
+  loadBuildDocument,
+  loadLootRules,
+  loadStrategyDocument,
+  parseBuildDocument,
+  parseLootRulesDocument,
+  parseStrategyDocument,
+  planNextXpSpendStep,
+  saveBuildDocument,
+  saveLootRules,
+  saveStrategyDocument,
+} from "../src/sdk/strategy.js";
+
+const tmpDirs: string[] = [];
+
+function makeTempStore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "holtburger-strategy-test-"));
+  tmpDirs.push(dir);
+  return createStateStore({
+    rootDir: dir,
+    identity: { worldName: "TestWorld", characterName: "Holtfighter", characterGuid: 0x5000_0001 },
+  });
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeSheet(overrides?: {
+  unassignedXp?: number;
+  coordRanks?: number;
+  coordSpentXp?: number;
+  coordNextXp?: number | null;
+  healthRanks?: number;
+  healthSpentXp?: number;
+  healthNextXp?: number | null;
+  missileRanks?: number;
+  missileTraining?: "Untrained" | "Trained" | "Specialized";
+  missileNextXp?: number | null;
+}): LiveApiSchemas["CharacterSheetView"] {
+  const attr = (
+    attrType: LiveApiSchemas["AttributeType"],
+    ranks: number,
+    maxRanks: number,
+    spentXp: number,
+    nextRankXp: number | null,
+  ) => ({
+    attrType,
+    start: 100,
+    base: 100 + ranks,
+    current: 100 + ranks,
+    ranks,
+    maxRanks,
+    spentXp,
+    nextRankXp,
+    breakdown: { finalization: {}, modifiers: {} },
+  });
+  const vital = (
+    vitalType: LiveApiSchemas["VitalType"],
+    ranks: number,
+    maxRanks: number,
+    spentXp: number,
+    nextRankXp: number | null,
+  ) => ({
+    vitalType,
+    start: 100,
+    base: 100 + ranks,
+    current: 100 + ranks,
+    buffedMax: 100 + ranks,
+    ranks,
+    maxRanks,
+    spentXp,
+    nextRankXp,
+    breakdown: {},
+  });
+  return {
+    name: "Holtfighter",
+    character: 0x5000_0001,
+    armor: 100,
+    vitae: 0,
+    guardedTargets: [],
+    resistances: {},
+    info: {
+      deaths: 0,
+      enlightenment: 0,
+      chessRank: 0,
+      fishingSkill: 0,
+      augmentations: [],
+      luminanceAugmentations: [],
+      masteries: {},
+      endurance: {},
+    },
+    level: {
+      level: 40,
+      currentXp: "5000000",
+      unspentXp: String(overrides?.unassignedXp ?? 50_000),
+      unspentSkillPoints: 4,
+      availableLuminance: "0",
+      nextLevelXp: "6000000",
+      xpForNextLevel: "1000000",
+      xpIntoLevel: "0",
+    },
+    attributes: [
+      attr("StrengthAttr", 0, 190, 0, 1_000),
+      attr("EnduranceAttr", 0, 190, 0, 1_000),
+      attr(
+        "CoordinationAttr",
+        overrides?.coordRanks ?? 10,
+        190,
+        overrides?.coordSpentXp ?? 100_000,
+        overrides?.coordNextXp !== undefined ? overrides.coordNextXp : 105_000,
+      ),
+      attr("QuicknessAttr", 0, 190, 0, 1_000),
+      attr("FocusAttr", 0, 190, 0, 1_000),
+      attr("SelfAttr", 0, 190, 0, 1_000),
+    ],
+    vitals: [
+      vital(
+        "Health",
+        overrides?.healthRanks ?? 5,
+        196,
+        overrides?.healthSpentXp ?? 10_000,
+        overrides?.healthNextXp !== undefined ? overrides.healthNextXp : 13_000,
+      ),
+      vital("Stamina", 0, 196, 0, 1_000),
+      vital("Mana", 0, 196, 0, 1_000),
+    ],
+    skills: [
+      {
+        availableInEor: true,
+        stat: {
+          skillType: "MissileWeapons",
+          training: overrides?.missileTraining ?? "Specialized",
+          init: 0,
+          base: 200,
+          current: 200,
+          ranks: overrides?.missileRanks ?? 20,
+          maxRanks: 226,
+          spentXp: 50_000,
+          nextRankXp: overrides?.missileNextXp !== undefined ? overrides.missileNextXp : 60_000,
+          trainedCost: 6,
+          specializedCost: 6,
+          breakdown: {},
+        },
+      },
+      {
+        availableInEor: true,
+        stat: {
+          skillType: "WarMagic",
+          training: "Untrained",
+          init: 0,
+          base: 0,
+          current: 0,
+          ranks: 0,
+          maxRanks: 0,
+          spentXp: 0,
+          nextRankXp: null,
+          trainedCost: 8,
+          specializedCost: 8,
+          breakdown: {},
+        },
+      },
+    ],
+  } as unknown as LiveApiSchemas["CharacterSheetView"];
+}
+
+describe("strategy durable documents", () => {
+  it("validates, persists, and reloads strategy, build, and loot-rules documents", () => {
+    const store = makeTempStore();
+    expect(loadStrategyDocument(store)).toBeNull();
+    expect(loadBuildDocument(store)).toBeNull();
+    expect(loadLootRules(store).keepCloaks).toBe(DEFAULT_LOOT_RULES.keepCloaks);
+
+    const strategy = parseStrategyDocument({
+      activeGoal: "Level 40-50 in Tusker Barracks",
+      huntingZone: "Tusker Barracks",
+      upgradeTargets: ["Higher AL armor", "Encapsulated Spirit"],
+      directives: ["Keep 250 broadhead arrows", "Avoid soloing Guards"],
+      lastReviewedTs: 1_700_000_000_000,
+    });
+    saveStrategyDocument(store, strategy);
+    expect(loadStrategyDocument(store)?.activeGoal).toBe("Level 40-50 in Tusker Barracks");
+
+    const build = parseBuildDocument({
+      reserveXp: 10_000,
+      targets: [
+        { kind: "attribute", name: "coordination", targetRanks: 190 },
+        { kind: "skill", name: "Missile Weapons", targetRanks: 226 },
+      ],
+    });
+    saveBuildDocument(store, build);
+    expect(loadBuildDocument(store)?.targets).toHaveLength(2);
+
+    const rules = parseLootRulesDocument({
+      minValuePerBurden: 25,
+      keepPatterns: ["Mana Stone", "Salvage"],
+      skipPatterns: ["Mukkir"],
+    });
+    saveLootRules(store, rules);
+    const loadedRules = loadLootRules(store);
+    expect(loadedRules.minValuePerBurden).toBe(25);
+    expect(loadedRules.keepCloaks).toBe(true);
+    expect(loadedRules.keepPatterns).toEqual(["Mana Stone", "Salvage"]);
+    expect(loadedRules.skipPatterns).toEqual(["Mukkir"]);
+  });
+
+  it("rejects invalid strategy and build documents loudly", () => {
+    expect(() => parseStrategyDocument({ activeGoal: "" })).toThrow(/activeGoal/i);
+    expect(() =>
+      parseBuildDocument({ targets: [{ kind: "invalid", name: "x", targetRanks: 5 }] }),
+    ).toThrow(/invalid kind/i);
+  });
+});
+
+describe("planNextXpSpendStep & executeBuildXpSpend", () => {
+  it("enforces maxRanks, skips untrained skills, and honors reserveXp", () => {
+    const build = parseBuildDocument({
+      reserveXp: 20_000,
+      targets: [
+        { kind: "attribute", name: "coordination", targetRanks: 250 }, // exceeds 190 cap
+        { kind: "skill", name: "War Magic", targetRanks: 50 }, // untrained
+        { kind: "vital", name: "health", targetRanks: 196 },
+      ],
+    });
+
+    // Coordination already at maxRanks (190) -> skips to Health (skips untrained War Magic).
+    // Cumulative nextRankXp (14_000) - spentXp (10_000) = 4_000 incremental XP cost.
+    const sheetAtCap = makeSheet({
+      unassignedXp: 25_000,
+      coordRanks: 190,
+      healthRanks: 10,
+      healthSpentXp: 10_000,
+      healthNextXp: 14_000,
+    });
+    const step = planNextXpSpendStep(sheetAtCap, build);
+    expect(step?.kind).toBe("vital");
+    expect(step?.name).toBe("Health");
+    expect(step?.costXp).toBe(4_000);
+
+    // Reserve XP prevents spending when unassignedXp - reserveXp < incremental cost
+    const lowXpSheet = makeSheet({
+      unassignedXp: 23_000,
+      coordRanks: 190,
+      healthRanks: 10,
+      healthSpentXp: 10_000,
+      healthNextXp: 14_000,
+    });
+    expect(planNextXpSpendStep(lowXpSheet, build)).toBeNull();
+  });
+
+  it("steps deterministically through live sheet updates until reserve or target reached", async () => {
+    let unassignedXp = 15_000;
+    let coordRanks = 188;
+    let coordSpentXp = 100_000;
+    const client = {
+      getSelfSheet: vi.fn(async () =>
+        makeSheet({
+          unassignedXp,
+          coordRanks,
+          coordSpentXp,
+          coordNextXp: coordSpentXp + 6_000,
+        }),
+      ),
+      command: vi.fn(async () => {
+        unassignedXp -= 6_000;
+        coordSpentXp += 6_000;
+        coordRanks += 1;
+        return {
+          accepted: true,
+          correlationId: "c1",
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 1,
+          outcome: {
+            kind: "progression",
+            succeeded: true,
+            creditsSpent: 0,
+            xpSpent: 6_000,
+            previousRanks: coordRanks - 1,
+            resultingRanks: coordRanks,
+            target: { kind: "attribute", attribute: "CoordinationAttr" },
+          },
+        } as unknown as LiveApiSchemas["CommandResponse"];
+      }),
+    };
+
+    const build = parseBuildDocument({
+      reserveXp: 2_000,
+      targets: [{ kind: "attribute", name: "coordination", targetRanks: 190 }],
+    });
+
+    const dry = await executeBuildXpSpend(client, build, { dryRun: true });
+    expect(dry.stoppedReason).toBe("dry-run");
+    expect(dry.steps).toHaveLength(1);
+    expect(client.command).not.toHaveBeenCalled();
+
+    const live = await executeBuildXpSpend(client, build);
+    expect(live.stoppedReason).toBe("complete");
+    expect(live.stepsExecuted).toBe(2);
+    expect(live.spentXp).toBe(12_000);
+    expect(live.remainingUnassignedXp).toBe(3_000);
+    expect(coordRanks).toBe(190);
+  });
+});

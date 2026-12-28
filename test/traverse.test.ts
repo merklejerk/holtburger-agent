@@ -459,4 +459,31 @@ describe("traverse policy coordinator", () => {
       expect.anything(),
     );
   });
+
+  it("fleeToSafety marks escaped=true when 0 hostiles remain nearby even if recentAttackers has a stale GUID", async () => {
+    const safePos = makeWorldPos(0x31310018, 160, 150, 10);
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi
+          .fn()
+          .mockResolvedValue(makeSelfView({ combatMode: "missile", position: safePos })),
+        getCombat: vi.fn().mockResolvedValue({
+          combatMode: "missile",
+          state: "idle",
+          target: null,
+          profile: null,
+          recentAttackers: [0x8100_9999],
+        }),
+        getEntities: vi.fn().mockResolvedValue([]),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const res = await fleeToSafety(ctx, { recoverVitals: false });
+    expect(res.escaped).toBe(true);
+    expect(res.remainingHostiles).toBe(0);
+  });
 });

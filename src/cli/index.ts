@@ -45,6 +45,16 @@ import {
   type StateIdentity,
   type StateScope,
 } from "../sdk/state.js";
+import {
+  executeBuildXpSpend,
+  loadBuildDocument,
+  parseBuildDocument,
+  parseLootRulesDocument,
+  parseStrategyDocument,
+  saveBuildDocument,
+  saveLootRules,
+  saveStrategyDocument,
+} from "../sdk/strategy.js";
 import { parseNumberArg, TASK_ROOTS } from "../sdk/task-runtime.js";
 import {
   lookupWeaknessByCreatureType,
@@ -124,6 +134,7 @@ const BOOLEAN_FLAGS_BY_CMD: Record<string, ReadonlySet<string>> = {
   weakness: new Set(["guid", "type"]),
   loadout: new Set(["preferred"]),
   record: new Set(["keyframes"]),
+  "spend-xp": new Set(["dry-run"]),
 };
 
 /** Normalized chat/tell/channel line returned by `./bot chat`. */
@@ -370,6 +381,18 @@ function maxMtimeMsForPath(targetPath: string): number {
   return maxMtime;
 }
 
+const ALLOWED_CMD_FLAGS = new Set(["settled", "wait", "timeout", "force", "url", "port"]);
+
+/** Validate that `./bot cmd` only receives supported flags, rejecting typos like `--version`. */
+export function validateCmdFlags(flags: Record<string, string | boolean>): void {
+  const unknownFlags = Object.keys(flags).filter((key) => !ALLOWED_CMD_FLAGS.has(key));
+  if (unknownFlags.length > 0) {
+    throw new Error(
+      `Unknown flag(s) for ./bot cmd: ${unknownFlags.map((f) => `--${f}`).join(", ")}. Allowed: --settled, --wait, --timeout, --force, --url, --port.`,
+    );
+  }
+}
+
 /** Returns true when any daemon source file on disk is newer than `startedAtMs`. */
 export function isDaemonStale(rootDir: string, startedAtMs: number): boolean {
   for (const segs of DAEMON_SOURCE_PATHS) {
@@ -560,6 +583,9 @@ function printHelp(): void {
       "  weakness <wcid|guid|typeId> [--guid | --type]           Query creature weaknesses without loading raw JSON",
       "  loadout <list|add|add-equipped|import-bars|remove|clear> Manage character equipment whitelist for combat swaps",
       "  state <list|get|set|delete|path> [ns] [json] [--scope character|world|global] Read/write durable JSON state",
+      "  escalate-strategist <reason>                            Wake Strategist review loop with a tactical struggle report",
+      "  strategist <context|set> ...                            Read-only context bundle or validated strategy/build/loot-rules write",
+      "  spend-xp [--dry-run] [--max-steps <n>]                  Deterministically spend XP per character/build.json + maxRanks",
       "",
     ].join("\n"),
   );
@@ -1517,6 +1543,7 @@ async function main(): Promise<void> {
     }
 
     case "cmd": {
+      validateCmdFlags(flags);
       const rawJson = positional.join(" ").trim();
       if (!rawJson) {
         throw new Error(
@@ -1554,6 +1581,109 @@ async function main(): Promise<void> {
     case "loadout":
       await cmdLoadout(rootDir, positional, flags);
       return;
+
+    case "escalate-strategist": {
+      const reason = positional.join(" ").trim();
+      if (!reason) {
+        throw new Error('Usage: ./bot escalate-strategist "<reason>"');
+      }
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/escalate-strategist", { reason });
+      return;
+    }
+
+    case "strategist": {
+      const action = (positional[0] ?? "context").toLowerCase();
+      if (action === "context") {
+        const { baseUrl } = await requireLiveDaemon(rootDir);
+        const context = await daemonJson<Record<string, unknown>>(
+          baseUrl,
+          "GET",
+          "/daemon/strategist-context",
+        );
+        const sinceOverride =
+          typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+            ? Number(flags.since)
+            : null;
+        const tailLimit =
+          typeof flags.tail === "string"
+            ? Math.min(500, Math.round(parseNumberArg(flags.tail, 0, 0)))
+            : 0;
+        const sinceTs =
+          sinceOverride ??
+          (typeof context.lastReviewedTs === "number" ? context.lastReviewedTs : 0);
+        const sessionFile = typeof context.sessionFile === "string" ? context.sessionFile : null;
+        if (tailLimit > 0 && sessionFile && fs.existsSync(sessionFile)) {
+          const rawLines = fs.readFileSync(sessionFile, "utf8").split(/\r?\n/).filter(Boolean);
+          const filtered: unknown[] = [];
+          for (const line of rawLines) {
+            try {
+              const ev = JSON.parse(line) as { ts?: number };
+              if (typeof ev.ts !== "number" || ev.ts >= sinceTs) {
+                filtered.push(ev);
+              }
+            } catch {
+              // Skip partial line if writer is mid-flush.
+            }
+          }
+          context.recentSessionEvents =
+            filtered.length > tailLimit ? filtered.slice(filtered.length - tailLimit) : filtered;
+        }
+        printJson(context);
+        return;
+      }
+
+      if (action === "set") {
+        const docKind = positional[1]?.toLowerCase();
+        const rawJson = positional.slice(2).join(" ").trim();
+        if (
+          (docKind !== "strategy" && docKind !== "build" && docKind !== "loot-rules") ||
+          !rawJson
+        ) {
+          throw new Error("Usage: ./bot strategist set <strategy|build|loot-rules> '<JSON>'");
+        }
+        const parsed = JSON.parse(rawJson) as unknown;
+        const { client } = await requireCliClient(rootDir, flags);
+        const identity = await resolveStateIdentity(client);
+        const store = createStateStore({ identity });
+        if (docKind === "strategy") {
+          const doc = parseStrategyDocument(parsed, { defaultLastReviewedTs: Date.now() });
+          saveStrategyDocument(store, doc);
+          printJson({ ok: true, namespace: "strategy", value: doc });
+          return;
+        }
+        if (docKind === "build") {
+          const doc = parseBuildDocument(parsed);
+          saveBuildDocument(store, doc);
+          printJson({ ok: true, namespace: "build", value: doc });
+          return;
+        }
+        const doc = parseLootRulesDocument(parsed);
+        saveLootRules(store, doc);
+        printJson({ ok: true, namespace: "loot-rules", value: doc });
+        return;
+      }
+
+      throw new Error(
+        "Usage: ./bot strategist <context [--since <ts>] [--tail <n>] | set <strategy|build|loot-rules> '<JSON>'>",
+      );
+    }
+
+    case "spend-xp": {
+      const { client } = await requireCliClient(rootDir, flags);
+      const identity = await resolveStateIdentity(client);
+      const store = createStateStore({ identity });
+      const build = loadBuildDocument(store);
+      if (!build) {
+        throw new Error(
+          "No character/build.json saved. Set one via `./bot strategist set build '{\"targets\":[...]}'` first.",
+        );
+      }
+      const dryRun = flags["dry-run"] === true;
+      const maxSteps = Math.round(parseNumberArg(flags["max-steps"], 40, 1));
+      const result = await executeBuildXpSpend(client, build, { dryRun, maxSteps });
+      printJson(result);
+      return;
+    }
 
     default:
       throw new Error(`Unknown command "${subcommand}". Run \`./bot --help\` for usage.`);
