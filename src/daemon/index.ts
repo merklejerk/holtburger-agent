@@ -7,6 +7,7 @@ import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
 import { createStateStore } from "../sdk/state.js";
 import {
   buildStrategistBrief,
+  resolveStrategistCadenceMs,
   type StrategistTriggerReason,
   tryLoadBuildDocument,
   tryLoadStrategyDocument,
@@ -112,6 +113,18 @@ async function main(): Promise<void> {
       await streamEmotes.trigger("thinking");
     },
     onTaskCompleted: async (taskName, data) => {
+      if (taskName === "combat") {
+        if (data?.reason === "stalled") {
+          standbyDefense.consecutiveStalls++;
+          const backoffMs = standbyDefense.consecutiveStalls >= 2 ? 60_000 : 20_000;
+          standbyDefense.suppressUntil = Math.max(
+            standbyDefense.suppressUntil,
+            Date.now() + backoffMs,
+          );
+        } else {
+          standbyDefense.consecutiveStalls = 0;
+        }
+      }
       await streamEmotes.onTaskCompleted(taskName, data);
     },
     onTaskStruggle: async (taskName, kind) => {
@@ -129,6 +142,7 @@ async function main(): Promise<void> {
     lastCheckAt: 0,
     lastTriggeredAt: 0,
     suppressUntil: 0,
+    consecutiveStalls: 0,
     inFlight: false,
   };
   const deathTracker: DeathEscalationState = {
@@ -145,6 +159,9 @@ async function main(): Promise<void> {
     deathTracker.lastDeathAt = 0;
     deathTracker.lastNudgeAt = 0;
     standbyDefense.lastHealth = null;
+    standbyDefense.lastTriggeredAt = 0;
+    standbyDefense.suppressUntil = 0;
+    standbyDefense.consecutiveStalls = 0;
     coldStartNudged = false;
   };
 
@@ -252,12 +269,12 @@ async function main(): Promise<void> {
     },
   });
 
-  // Passive Strategist cadence timer (default 30 min; death/Vitae escalations are handled
+  // Passive Strategist cadence timer (default 10 min; death/Vitae escalations are handled
   // separately on `combat-feedback` death events). Emits a single cold-start nudge after 60s
   // if no strategy/build exists yet and Tactical hasn't already initiated a Strategist review.
-  const cadenceEnv = Number(process.env.HOLTBURGER_STRATEGIST_CADENCE_MS ?? "");
-  const strategistCadenceMs =
-    Number.isFinite(cadenceEnv) && cadenceEnv >= 0 ? cadenceEnv : 30 * 60_000;
+  const strategistCadenceMs = resolveStrategistCadenceMs(
+    process.env.HOLTBURGER_STRATEGIST_CADENCE_MS,
+  );
   const strategistTimer =
     strategistCadenceMs > 0
       ? setInterval(() => {
@@ -344,6 +361,7 @@ interface StandbyDefenseState {
   lastCheckAt: number;
   lastTriggeredAt: number;
   suppressUntil: number;
+  consecutiveStalls: number;
   inFlight: boolean;
 }
 

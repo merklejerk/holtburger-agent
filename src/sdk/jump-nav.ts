@@ -370,6 +370,7 @@ async function canWalkToGoalTarget(
         from,
         to: targetPos,
         arrivalRadius: 1.5,
+        allowWindowReach: false,
         corridorCellIds: null,
         avoidCellIds: null,
         avoidPositions: null,

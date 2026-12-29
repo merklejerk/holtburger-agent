@@ -253,6 +253,66 @@ describe("evaluateSurvivalReflex", () => {
       "use-item-on-self",
     );
   });
+
+  it("honors consumableBackoff across heal, stamina, and mana consumables", () => {
+    const now = 50_000;
+    const resources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: null,
+      healthPotion: makeInventoryItem({ guid: 801, name: "Health Potion", category: "consumable" }),
+      staminaPotion: makeInventoryItem({ guid: 802, name: "Stamina Food", category: "consumable" }),
+      manaPotion: makeInventoryItem({ guid: 803, name: "Mana Potion", category: "consumable" }),
+      hasCasterEquipped: false,
+      consumableBackoff: {
+        heal: { guid: 801, lastVital: 40, streak: 0, untilMs: now + 5_000 },
+        stamina: { guid: 802, lastVital: 30, streak: 0, untilMs: now + 5_000 },
+        mana: { guid: 803, lastVital: 20, streak: 0, untilMs: now + 5_000 },
+      },
+    };
+    const lowAll = {
+      health: 40,
+      healthMax: 200,
+      stamina: 30,
+      staminaMax: 200,
+      mana: 20,
+      manaMax: 200,
+    };
+    expect(evaluateSurvivalReflex(lowAll, resources, DEFAULT_SURVIVAL_CONFIG, now).kind).toBe(
+      "none",
+    );
+    // Once backoff expires, health potion fires first.
+    const expired = evaluateSurvivalReflex(lowAll, resources, DEFAULT_SURVIVAL_CONFIG, now + 6_000);
+    expect(expired.kind).toBe("use-consumable");
+    if (expired.kind === "use-consumable") {
+      expect(expired.reason).toBe("heal");
+      expect(expired.item.guid).toBe(801);
+    }
+    // With HP/stamina healthy and mana backed off, mana potion is suppressed until expiry.
+    const lowManaOnly = {
+      health: 200,
+      healthMax: 200,
+      stamina: 200,
+      staminaMax: 200,
+      mana: 20,
+      manaMax: 200,
+    };
+    expect(evaluateSurvivalReflex(lowManaOnly, resources, DEFAULT_SURVIVAL_CONFIG, now).kind).toBe(
+      "none",
+    );
+    const manaAfter = evaluateSurvivalReflex(
+      lowManaOnly,
+      resources,
+      DEFAULT_SURVIVAL_CONFIG,
+      now + 6_000,
+    );
+    expect(manaAfter.kind).toBe("use-consumable");
+    if (manaAfter.kind === "use-consumable") {
+      expect(manaAfter.reason).toBe("mana");
+      expect(manaAfter.item.guid).toBe(803);
+    }
+  });
 });
 
 describe("VitalVelocityTracker", () => {
@@ -392,5 +452,43 @@ describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
       runSurvivalReflex(ctxPause, lowSelf, resPause, SPRINT_SURVIVAL_CONFIG),
     ).rejects.toBeInstanceOf(BotPausedError);
     expect(resPause.healingKit?.guid).toBe(801);
+  });
+
+  it("ignores dead players, backs off after no-gain stamina food, and skips stamina food at critical HP without a kit", async () => {
+    const command = vi.fn().mockResolvedValue({
+      accepted: true,
+      outcome: { kind: "busy", operation: "use", succeeded: true },
+    });
+    const ctx = makeTaskContext({ client: { command } });
+    const resources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: null,
+      healthPotion: null,
+      manaPotion: null,
+      staminaPotion: makeInventoryItem({
+        guid: 955,
+        name: "Bowl of Black-Eyed Peas",
+        category: "consumable",
+      }),
+      hasCasterEquipped: false,
+    };
+
+    // Dead player -> must never fire reflex consumables.
+    const deadSelf = makeSelfView({ health: 0, healthMax: 140, stamina: 10, staminaMax: 160 });
+    expect((await runSurvivalReflex(ctx, deadSelf, resources)).acted).toBe(false);
+    expect(command).not.toHaveBeenCalled();
+
+    // Critical HP (10%) with no healing kit/potion -> must not preempt combat/flee to eat peas.
+    const critSelf = makeSelfView({ health: 14, healthMax: 140, stamina: 20, staminaMax: 160 });
+    expect(evaluateSurvivalReflex(critSelf, resources).kind).toBe("none");
+
+    // Healthy HP (80%), low stamina, no stamina gain -> backs off after 2 attempts instead of spin-looping.
+    const stamLowSelf = makeSelfView({ health: 112, healthMax: 140, stamina: 20, staminaMax: 160 });
+    expect((await runSurvivalReflex(ctx, stamLowSelf, resources)).acted).toBe(true);
+    expect((await runSurvivalReflex(ctx, stamLowSelf, resources)).acted).toBe(true);
+    expect((await runSurvivalReflex(ctx, stamLowSelf, resources)).acted).toBe(false);
+    expect(command).toHaveBeenCalledTimes(2);
   });
 });

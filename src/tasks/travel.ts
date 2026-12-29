@@ -656,14 +656,14 @@ export default defineTask({
             arrivalDistance: entityArrival,
             fallbackArrivalDistance,
             maxAcceptableArrival,
-            allowOutdoorWindowReach,
+            allowWindowReach,
           } = resolveEntityArrivalPlan(target, explicitDistance);
           const res = await traverse(ctx, [target.position], {
             goalLabel: target.name,
             policy,
             arrivalDistance: Math.max(entityArrival, 2.5),
             ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
-            allowOutdoorWindowReach,
+            allowWindowReach,
             gait,
             maxSteps,
             maxDropHeight,
@@ -693,8 +693,20 @@ export default defineTask({
                 res,
               );
             }
+            let lootNote = "";
             if (thenArg === "loot") {
-              await openAndLootWorldContainer(ctx, target.guid, target.name);
+              const lootRes = await openAndLootWorldContainer(ctx, target.guid, target.name);
+              if (!lootRes.opened) {
+                lootNote = lootRes.locked
+                  ? " (locked)"
+                  : lootRes.error
+                    ? ` (failed to open: ${lootRes.error})`
+                    : " (failed to open)";
+              } else {
+                const pickedSummary =
+                  lootRes.pickedNames.length > 0 ? `: ${lootRes.pickedNames.join(", ")}` : "";
+                lootNote = ` (looted ${lootRes.itemsLooted} item(s)${pickedSummary})`;
+              }
             } else if (thenArg === "open" || thenArg === "use") {
               await ctx.client
                 .command(
@@ -705,8 +717,10 @@ export default defineTask({
                 .catch(() => null);
             }
             ctx.hud.setProgress([
-              `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}`,
+              `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}${lootNote}`,
             ]);
+            const outcome = formatTraverseOutcome(formatEntityTag(target.name, target.guid), res);
+            return lootNote ? { ...outcome, summary: `${outcome.summary}${lootNote}` } : outcome;
           }
           return formatTraverseOutcome(
             res.reached ? formatEntityTag(target.name, target.guid) : target.name,

@@ -236,17 +236,33 @@ export function parseNumberArg(
   return min !== undefined ? Math.max(min, parsed) : parsed;
 }
 
-/** Switch combat stance only when not already in `desiredMode`. */
+/**
+ * Switch combat stance only when not already in `desiredMode`.
+ * Returns `true` when confirmed in `desiredMode`, or `false` (emitting a beat warning) if the
+ * command timed out or settled to a different mode.
+ */
 export async function ensureCombatMode(
   ctx: TaskContext,
   currentMode: string | null | undefined,
   desiredMode: Extract<LiveApiSchemas["ApiCommand"], { kind: "set-combat-mode" }>["mode"],
   timeoutMs = 4_000,
-): Promise<void> {
-  if (currentMode === desiredMode) return;
-  await ctx.client.command(
+): Promise<boolean> {
+  if (currentMode === desiredMode) return true;
+  const res = await ctx.client.command(
     { kind: "set-combat-mode", mode: desiredMode },
     { until: "settled", timeoutMs },
     ctx.signal,
   );
+  const actualMode = res.outcome?.kind === "combat-mode" ? res.outcome.mode : null;
+  const matched =
+    res.outcome?.kind === "combat-mode" ? res.outcome.matched : !res.timedOut && res.accepted;
+  if (res.timedOut || !matched) {
+    ctx.beat?.(
+      "combat",
+      `Combat mode ${desiredMode} not confirmed (got ${actualMode ?? "unconfirmed"}, timedOut=${res.timedOut})`,
+      { desiredMode, actualMode, timedOut: res.timedOut, accepted: res.accepted },
+    );
+    return false;
+  }
+  return true;
 }

@@ -2323,6 +2323,13 @@ export interface components {
             to: components["schemas"]["WorldPosition"];
         } | {
             /**
+             * @description When `true` (default `false`), an outdoor caller targeting an indoor entity may stop at
+             *      an exterior walkable point within `arrivalRadius` when the target cell (or a 1–2 hop
+             *      portal neighbor) exposes an exterior service window with clear chest-height static LOS.
+             * @default false
+             */
+            allowWindowReach: boolean;
+            /**
              * Format: float
              * @description Optional horizontal arrival tolerance in meters around `to` (default `1.0`; finite in
              *      `[0.0, 8.0]`) — useful for behind-counter vendors or solid props/chests.
@@ -6681,11 +6688,13 @@ export interface components {
             valueLimits: components["schemas"]["VendorValueLimitsView"];
             vendorGuid: components["schemas"]["Guid"];
         };
-        /** @description Detailed formula and modifier breakdown for a vital. */
+        /** @description Detailed formula, vitae, and modifier breakdown for a vital. */
         VitalBreakdownView: {
             finalization: components["schemas"]["StatFinalizationView"];
             formula?: components["schemas"]["AttributeFormulaBreakdownView"] | null;
             modifiers: components["schemas"]["ModifierBreakdownView"];
+            /** Format: float */
+            vitae: number;
         };
         /** @enum {string} */
         VitalType: "Health" | "Stamina" | "Mana";

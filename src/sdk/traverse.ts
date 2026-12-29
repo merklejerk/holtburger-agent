@@ -129,7 +129,7 @@ export interface TraverseOptions
     NavigateOptions,
     | "arrivalDistance"
     | "fallbackArrivalDistance"
-    | "allowOutdoorWindowReach"
+    | "allowWindowReach"
     | "gait"
     | "maxSteps"
     | "stuckTimeoutMs"
@@ -520,6 +520,7 @@ const SAFE_INDOOR_HUB_BLOCKS = new Set<number>([TOWN_NETWORK_BLOCK]);
 async function ensureHostileCombatStance(
   ctx: TaskContext,
   knownSelf?: LiveApiSchemas["SelfView"] | null,
+  force = false,
 ): Promise<void> {
   const self = knownSelf ?? (await ctx.client.getSelf(ctx.signal).catch(() => null));
   if (self?.combatMode !== "peace") return;
@@ -530,7 +531,7 @@ async function ensureHostileCombatStance(
     self.position != null &&
     !SAFE_INDOOR_HUB_BLOCKS.has(landblockBlock(self.position.landblockId));
 
-  let threatened = inDungeon;
+  let threatened = force || inDungeon;
   if (!threatened) {
     const monsters = await ctx.client
       .getEntities(
@@ -603,8 +604,8 @@ export async function traverse(
     ...(options.fallbackArrivalDistance !== undefined
       ? { fallbackArrivalDistance: options.fallbackArrivalDistance }
       : {}),
-    ...(options.allowOutdoorWindowReach !== undefined
-      ? { allowOutdoorWindowReach: options.allowOutdoorWindowReach }
+    ...(options.allowWindowReach !== undefined
+      ? { allowWindowReach: options.allowWindowReach }
       : {}),
     ...(options.gait !== undefined ? { gait: options.gait } : {}),
     ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
@@ -642,6 +643,14 @@ export async function traverse(
         if (cleared.kills > 0 && options.onCombatCleared) {
           await options.onCombatCleared(cleared.kills);
         }
+        if (cleared.kills > 0) {
+          await restToRecoverVitals(ctx, {
+            safeRadiusM: 22,
+            targetHpFrac: 0.85,
+            targetStamFrac: 0.75,
+            maxWaitMs: 12_000,
+          });
+        }
       }
     }
 
@@ -651,7 +660,7 @@ export async function traverse(
 
     const clearRoomWatch: NavWatchSpec | undefined =
       !navWatch && policy.combat === "clear" && Date.now() >= clearWatchSuppressUntil
-        ? { query: "*", category: "monster", maxDistance: 18 }
+        ? { query: "*", category: "monster", maxDistance: 18, maxDeltaZ: SAME_FLOOR_MAX_DZ }
         : undefined;
     const effectiveWatch = navWatch ?? clearRoomWatch;
 
@@ -933,6 +942,179 @@ export function chooseFleeDestination(
   return offsetOutdoorPosition(selfPos, ux * hopDistanceM, uy * hopDistanceM, selfPos.coords.z);
 }
 
+/** Options for `restToRecoverVitals`. */
+export interface RestRecoveryOptions {
+  /** Radius (meters) that must be free of living same-floor hostiles before lying down (default `24`). */
+  safeRadiusM?: number;
+  /** Target HP fraction to stop resting at (default `0.85`). */
+  targetHpFrac?: number;
+  /** Target Stamina fraction to stop resting at (default `0.75`). */
+  targetStamFrac?: number;
+  /** Target Mana fraction to stop resting at (default `0.0`, disabled unless requested). */
+  targetManaFrac?: number;
+  /** Maximum time to stay resting in milliseconds (default `15_000`). */
+  maxWaitMs?: number;
+  /** Rest posture sent when safe (`"lying"` gives fastest regen in AC; default `"lying"`). */
+  posture?: LiveApiSchemas["RestPosture"];
+  /** Optional HUD progress line prefix. */
+  hudPrefix?: string;
+}
+
+/** Result returned by `restToRecoverVitals`. */
+export interface RestRecoveryResult {
+  recovered: boolean;
+  threatened: boolean;
+  restedMs: number;
+  remainingHostiles: number;
+}
+
+/**
+ * Out-of-combat vital recovery using AC's rest posture (`lying` by default) to regenerate
+ * stamina/HP/mana for free instead of burning tinctures or healing kits. Immediately stands up
+ * if a same-floor hostile approaches or deals damage, and always cancels rest posture on exit.
+ */
+export async function restToRecoverVitals(
+  ctx: TaskContext,
+  options: RestRecoveryOptions = {},
+): Promise<RestRecoveryResult> {
+  const safeRadiusM = options.safeRadiusM ?? 24;
+  const targetHpFrac = options.targetHpFrac ?? 0.85;
+  const targetStamFrac = options.targetStamFrac ?? 0.75;
+  const targetManaFrac = options.targetManaFrac ?? 0;
+  const maxWaitMs = options.maxWaitMs ?? 15_000;
+  const posture = options.posture ?? "lying";
+  const prefix = options.hudPrefix ?? "Resting out of combat";
+
+  const isRecovered = (s: LiveApiSchemas["SelfView"]): boolean => {
+    const hpOk = s.healthMax <= 0 || s.health / s.healthMax >= targetHpFrac;
+    const stamOk = s.staminaMax <= 0 || s.stamina / s.staminaMax >= targetStamFrac;
+    const manaOk = targetManaFrac <= 0 || s.manaMax <= 0 || s.mana / s.manaMax >= targetManaFrac;
+    return hpOk && stamOk && manaOk;
+  };
+
+  const countThreats = async (s: LiveApiSchemas["SelfView"]): Promise<number> => {
+    const monsters = await ctx.client
+      .getEntities(
+        { category: "monster", maxDistance: safeRadiusM, limit: 16, worldOnly: true },
+        ctx.signal,
+      )
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+    const livingHostiles = monsters.filter((m) => m.isHostile && !m.isDead);
+    if (livingHostiles.length === 0) return 0;
+    const indoor = s.position ? isIndoorLandblock(s.position.landblockId) : false;
+    if (!indoor) return livingHostiles.length;
+    const selfZ = s.position?.coords.z ?? 0;
+    const rampLos = await resolveRampHostileLos(ctx.client, livingHostiles, s.position, {
+      signal: ctx.signal,
+    });
+    return hasSameFloorHostile(monsters, selfZ, { ...(rampLos ? { losMap: rampLos } : {}) })
+      ? livingHostiles.length
+      : 0;
+  };
+
+  const initialSelf = await ctx.client.getSelf(ctx.signal);
+  if (initialSelf.health <= 0) {
+    return { recovered: false, threatened: false, restedMs: 0, remainingHostiles: 0 };
+  }
+  if (isRecovered(initialSelf)) {
+    return { recovered: true, threatened: false, restedMs: 0, remainingHostiles: 0 };
+  }
+  const initialThreats = await countThreats(initialSelf);
+  if (initialThreats > 0) {
+    return {
+      recovered: false,
+      threatened: true,
+      restedMs: 0,
+      remainingHostiles: initialThreats,
+    };
+  }
+
+  const startedAt = Date.now();
+  let lastHealth = initialSelf.health;
+  let switchedToPeace = false;
+  let resting = false;
+  let threatened = false;
+  let recovered = false;
+  let remainingHostiles = 0;
+
+  try {
+    if (initialSelf.combatMode !== "peace") {
+      const peaceOk = await ensureCombatMode(ctx, initialSelf.combatMode, "peace", 2_500);
+      if (!peaceOk) {
+        return {
+          recovered: false,
+          threatened: false,
+          restedMs: Date.now() - startedAt,
+          remainingHostiles: 0,
+        };
+      }
+      switchedToPeace = true;
+    }
+    const postureRes = await ctx.client
+      .command({ kind: "set-rest-posture", posture }, { until: "accepted" }, ctx.signal)
+      .catch(() => null);
+    if (!postureRes?.accepted) {
+      return {
+        recovered: false,
+        threatened: false,
+        restedMs: Date.now() - startedAt,
+        remainingHostiles: 0,
+      };
+    }
+    resting = true;
+    ctx.beat?.("reflex", `Resting (${posture}) for free vital recovery`, {
+      posture,
+      hp: initialSelf.health,
+      hpMax: initialSelf.healthMax,
+      stamina: initialSelf.stamina,
+      staminaMax: initialSelf.staminaMax,
+    });
+
+    const deadline = startedAt + maxWaitMs;
+    while (Date.now() < deadline && !ctx.signal.aborted) {
+      await ctx.checkpoint();
+      await ctx.sleep(1_200);
+      const self = await ctx.client.getSelf(ctx.signal);
+      if (self.health <= 0) {
+        threatened = true;
+        break;
+      }
+      const tookDamage = self.health < lastHealth - 1;
+      lastHealth = self.health;
+      remainingHostiles = await countThreats(self);
+      if (tookDamage || remainingHostiles > 0) {
+        threatened = true;
+        break;
+      }
+      if (isRecovered(self)) {
+        recovered = true;
+        break;
+      }
+      ctx.hud.setProgress([
+        `- [x] ${prefix} (${posture}: HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})...`,
+      ]);
+    }
+  } finally {
+    if (resting) {
+      await ctx.client
+        .command({ kind: "cancel-rest-posture" }, { until: "accepted" })
+        .catch(() => {});
+    }
+    if (resting || switchedToPeace) {
+      // Restore active combat stance whenever threatened OR still inside a dungeon
+      // (a no-op in safe towns/hubs with no nearby hostiles).
+      await ensureHostileCombatStance(ctx, undefined, threatened).catch(() => {});
+    }
+  }
+
+  return {
+    recovered,
+    threatened,
+    restedMs: Date.now() - startedAt,
+    remainingHostiles,
+  };
+}
+
 /**
  * Disengage from combat and sprint clear of aggro while preserving active combat defense stance,
  * repeating hops until attackers drop leash and no same-floor hostiles remain within `safeRadiusM`.
@@ -965,6 +1147,20 @@ export async function fleeToSafety(
   let escaped = false;
   let remainingHostiles = 0;
 
+  const didTeleportFromStart = (
+    pos: LiveApiSchemas["WorldPosition"] | null | undefined,
+  ): boolean => {
+    if (!startPos || !pos) return false;
+    if (
+      isIndoorLandblock(startPos.landblockId) &&
+      landblockBlock(pos.landblockId) !== landblockBlock(startPos.landblockId)
+    ) {
+      return true;
+    }
+    const moved = worldDistance(startPos, pos) ?? 0;
+    return moved > Math.max(hopDistanceM * Math.max(hops, 1) * 3, 250);
+  };
+
   for (let hop = 0; hop <= maxHops && !ctx.signal.aborted; hop++) {
     await ctx.checkpoint();
     const [self, combat, monsters] = await Promise.all([
@@ -982,7 +1178,10 @@ export async function fleeToSafety(
         )
         .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
     ]);
-    if (!self.position) break;
+    if (!self.position || self.health <= 0 || didTeleportFromStart(self.position)) {
+      escaped = false;
+      break;
+    }
     await runSurvivalReflex(ctx, self, survivalResources, survivalConfig);
 
     const indoor = isIndoorLandblock(self.position.landblockId);
@@ -1100,54 +1299,39 @@ export async function fleeToSafety(
 
   // Brief recovery pause once safe so standby-defense or follow-up fights don't catch us limping.
   if (escaped && recoverVitals) {
-    const restDeadline = Date.now() + 12_000;
-    while (Date.now() < restDeadline && !ctx.signal.aborted) {
-      await ctx.checkpoint();
-      const [self, monsters] = await Promise.all([
-        ctx.client.getSelf(ctx.signal),
-        ctx.client
-          .getEntities(
-            { category: "monster", maxDistance: safeRadiusM, limit: 16, worldOnly: true },
-            ctx.signal,
-          )
-          .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
-      ]);
-      const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
-      const selfZ = self.position?.coords.z ?? 0;
-      const livingHostiles = monsters.filter((m) => m.isHostile && !m.isDead);
-      const recoveryLos = indoor
-        ? await resolveRampHostileLos(ctx.client, livingHostiles, self.position, {
-            signal: ctx.signal,
-          })
-        : undefined;
-      const threatened = indoor
-        ? hasSameFloorHostile(monsters, selfZ, { ...(recoveryLos ? { losMap: recoveryLos } : {}) })
-        : livingHostiles.length > 0;
-      if (threatened) {
-        escaped = false;
-        remainingHostiles = livingHostiles.length;
-        break;
+    const restRes = await restToRecoverVitals(ctx, {
+      safeRadiusM,
+      targetHpFrac: 0.8,
+      targetStamFrac: 0.65,
+      maxWaitMs: 12_000,
+      hudPrefix: "Escaped aggro — recovering vitals",
+    });
+    if (restRes.threatened) {
+      escaped = false;
+      remainingHostiles = restRes.remainingHostiles;
+    } else if (!restRes.recovered) {
+      const postRestSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      if (postRestSelf) {
+        await runSurvivalReflex(ctx, postRestSelf, survivalResources, DEFAULT_SURVIVAL_CONFIG);
       }
-      await runSurvivalReflex(ctx, self, survivalResources, DEFAULT_SURVIVAL_CONFIG);
-      const hpOk = self.healthMax <= 0 || self.health / self.healthMax >= 0.8;
-      const stamOk = self.staminaMax <= 0 || self.stamina / self.staminaMax >= 0.5;
-      if (hpOk && stamOk) break;
-      ctx.hud.setProgress([
-        `- [x] Escaped aggro — recovering vitals (HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})...`,
-      ]);
-      await ctx.sleep(1_500);
     }
   }
 
   const endSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
   const distanceMoved =
     startPos && endSelf?.position ? (worldDistance(startPos, endSelf.position) ?? 0) : 0;
+  const teleported = didTeleportFromStart(endSelf?.position);
+  if (teleported || (endSelf !== null && endSelf.health <= 0)) {
+    escaped = false;
+  }
   ctx.beat?.(
     "nav",
-    escaped
-      ? `Fled to safety in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
-      : `Flee incomplete after ${hops} hop(s) (${remainingHostiles} hostiles still nearby)`,
-    { escaped, hops, distanceMoved: Math.round(distanceMoved), remainingHostiles },
+    teleported
+      ? `Flee interrupted by teleport/death (${Math.round(distanceMoved)}m)`
+      : escaped
+        ? `Fled to safety in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
+        : `Flee incomplete after ${hops} hop(s) (${remainingHostiles} hostiles still nearby)`,
+    { escaped, hops, distanceMoved: Math.round(distanceMoved), remainingHostiles, teleported },
   );
   return {
     escaped,

@@ -14,7 +14,7 @@ import {
   runSurvivalReflex,
 } from "../sdk/index.js";
 
-const PLAYER_BUFF_SCHOOLS = new Set(["creatureenchantment", "lifemagic"]);
+const PLAYER_BUFF_SCHOOLS = new Set(["creatureenchantment", "itemenchantment", "lifemagic"]);
 
 const BASIC_BUFF_PATTERNS = [
   /\bstrength\b/i,
@@ -24,6 +24,7 @@ const BASIC_BUFF_PATTERNS = [
   /\bfocus\b/i,
   /\bwillpower\b/i,
   /\barmor\s+(self|other)\b/i,
+  /\baura of (defender|blood drinker|heartseeker|swift killer|hermetic link) self\b/i,
   /\bregeneration\b/i,
   /\brejuvenation\b/i,
   /\bmana renewal\b/i,
@@ -63,7 +64,16 @@ export function selectCandidateBuffs(
       const lower = spell.name.toLowerCase();
       return options.explicitTerms.some((term) => lower.includes(term));
     }
-    if (!PLAYER_BUFF_SCHOOLS.has(normalizeSchoolKey(spell.school))) {
+    const schoolKey = normalizeSchoolKey(spell.school);
+    if (!PLAYER_BUFF_SCHOOLS.has(schoolKey)) {
+      return false;
+    }
+    // Item Enchantment `selected-target` spells target equipment items, never player GUIDs.
+    // Only `self-target` Item Enchantment auras apply directly to the caster.
+    if (
+      schoolKey === "itemenchantment" &&
+      (options.isOtherTarget || spell.castingRoute !== "self-target")
+    ) {
       return false;
     }
     const patterns = options.profile === "full" ? FULL_BUFF_PATTERNS : BASIC_BUFF_PATTERNS;

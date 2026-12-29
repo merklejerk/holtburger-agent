@@ -36,6 +36,7 @@ Evaluate weapons by these factors in priority order for PvE:
   - `Item_Sets` (2/4/5-piece bonuses like `Dexterous`, `Wise`, `Defender`, `Soldier`), `Aetheria`, `Cloaks`, and `Rating` layer on top of buffs and cantrips.
 - **Burden & Strength:** Heavy armor (`Yoroi`, `Celdon`, `Amuli`, `Plate`) destroys low-Strength characters (`Burden > 100%` cripples movement). Prefer lighter bases (`Olthoi`, `Covenant`, `Leather`, `Cloth`, or `Mahogany`-tinkered) on low-Str builds.
 - **Quest vs. Loot-Gen:** Through levels `1–80`, Facility Hub / Explorer / quest weapons & armor paired with looted `Minor`/`Major` cantrip jewelry/underclothes and a `Cloak` outperform random vendor trash.
+- **Bootstrap / Bridge-Gear Rule:** When **unarmed, untrained, unbuffed, or under-summoned**, **any** cheap or looted bridge item matching your trained skill (even a white lv 10 monster/chest drop, Lv I buff scroll + `7p` herbs, or a low-tier vendor Golem essence) is a massive immediate multiplier over fighting mismatched or waiting on an end-state quest/corpse item. Grab the 5-minute bridge first, then pursue named quests.
 
 ## Enchanted Gear Maintenance & Crafting
 

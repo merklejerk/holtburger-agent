@@ -6,6 +6,7 @@ import lootTask, {
   evaluateValuableLootCandidate,
   findNearbyCorpses,
   isQuestTimerRejectionError,
+  openAndLootWorldContainer,
 } from "../src/tasks/loot.js";
 import { makeEntity, makeInventoryItem, makeSelfView, makeTaskContext } from "./helpers.js";
 
@@ -264,5 +265,37 @@ describe("loot fast corpse recovery", () => {
     expect(result.data).toMatchObject({ corpsesLooted: 1, itemsLooted: 8 });
     // Only the initial getSelf + pre-open getSelf (zero per-item getSelf spam on healthy fast grabs).
     expect(getSelf.mock.calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it("aborts openAndLootWorldContainer immediately when dead instead of issuing doomed pickups", async () => {
+    const command = vi.fn(async () => ({ accepted: true, outcome: null }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ name: "+Chonk", combatMode: "peace", health: 0, healthMax: 176 }),
+        ),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: 0x80000900,
+          containers: [
+            {
+              guid: 0x80000900,
+              name: "Corpse of +Chonk",
+              items: [
+                makeInventoryItem({ guid: 9001, name: "Flaming Nodachi", category: "weapon" }),
+              ],
+            },
+          ],
+          mainPack: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        command,
+      },
+    });
+
+    const res = await openAndLootWorldContainer(ctx, 0x80000900, "Corpse of +Chonk");
+    expect(res).toEqual({ opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] });
+    expect(command).not.toHaveBeenCalled();
   });
 });

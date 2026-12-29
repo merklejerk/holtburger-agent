@@ -15,37 +15,42 @@ You own **meta-progression**: build roadmaps, XP/skill-credit allocation, gear &
 1. Run `./bot strategist context` to capture:
    - `identity`, `sessionFile`, `recentSessionFiles` (up to 3 newest `.bot/sessions/*.jsonl` files so you never miss the tail of a prior session), `traceFile`, `lastReviewedTs`
    - Current `strategy` (including `longTermGoal`, `milestones`, `landmarks`), `build`, `lootRules`, active `quests` (`character/quest-*.json`), and `worldNotes` (`world/notes.json`, server-specific buff bots / hub facts)
-   - Live read-only `self`, `sheet` (including `maxRanks`, `nextRankXp`, `unspentXp`, `unspentSkillPoints`), `equipment`, `equipmentDetails`, `unappraisedEquipmentGuids`, `backpackGearDetails`, `unappraisedBackpackGearGuids`, `enchantments`, and `inventory`.
+   - Live read-only `self`, `sheet` (including `maxRanks`, `nextRankXp`, `unspentXp`, `unspentSkillPoints`), `equipment`, `equipmentDetails`, `unappraisedEquipmentGuids`, `backpackGearDetails`, `unappraisedBackpackGearGuids`, `enchantments`, `knownSpells`, `warnings`, and `inventory`.
 2. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` lists equipped gear or backpack upgrade candidates you need to evaluate, run `./bot strategist appraise <guid1> [guid2 ...]` (up to 12 per call, non-intrusive) so you compare real weapon/armor/cantrip/mana stats—never guess upgrades from item names alone.
 3. Inspect raw events in `sessionFile` (and any prior file in `recentSessionFiles` whose events overlap `ts >= lastReviewedTs`) directly (e.g., via `jq` / Node / grep)—do not rely on pre-aggregated summaries. Record the newest reviewed event's epoch `ts` as `lastReviewedTs` in your updated `strategy`.
 
-## Meta Audit Checklist
+## Anti-Anchoring & Full-Spectrum Mandate
 
-Run through every item before writing updated directives:
+You are the **independent meta-reviewer**, not Tactical's cheerleader or narrow Q&A helper.
 
-1. **Struggle, Damage Rate & Pace Analysis (Raw JSONL since `lastReviewedTs`):**
-   - Look for deaths, `overwhelmed` vital-velocity aborts (rapid HP burst or Stamina collapse under fire), repeated `ActionCancelled` / combat stalls, fleeing loops, nav escalations (`blocked-by-door`, `edge-drop`, `node-budget-exceeded`), repeated quest-timer or `You're too busy!` errors, and low XP/kill cadence.
-   - Distinguish **tactical/harness bugs** (call out in `notes` for Tactical/owner) from **meta/survivability problems** (outmatched dungeon, missing buffs, under-leveled gear, untrained weapon, Vitae penalty, unspent XP).
-2. **Buff Coverage & Effective-Power Reality Check (`enchantments`, `sheet`, `worldNotes`):**
-   - **Buffs are make-or-break in Asheron's Call** (~30–50+ effective levels of mitigation and DPS). Never judge dungeon readiness by nominal character level alone—evaluate **effective buffed power** (`worldNotes` buff-bot availability + live `enchantments` + trained Creature/Item/Life schools + Vitae %).
-   - If buff bots exist, direct Tactical to keep buffs active and rebuff after death/dispel.
-   - If **pure solo & unbuffed** (no buff bots and no trained buff schools), treat unlocking self-buffs (`Creature` + `Item` + `Life`, permanent buff gems, high-AL cantrip gear) as P0 progression, and **deliberately step down 15–25+ levels of combat/dungeon difficulty** until real buffs are online. If raw logs show `overwhelmed` bursts or repeat deaths, drop to safer content immediately rather than pushing nominal-level quests.
-3. **Vitae-First & Anti-Sunk-Cost Corpse Policy:**
-   - When Vitae is significant (`>= 10%`), prioritize **burning off Vitae on safe outdoor/lower-tier targets or safe quest XP BEFORE re-entering a lethal dungeon**.
-   - Never direct Tactical to rush a mob train into a lethal corpse room. Weigh what is actually on the corpse (replaceable vendor armor/pyreals vs. irreplaceable gear) against the risk of stacking `-25%/-30%` Vitae: either clear slowly by peeling 1–2 mobs at a time once at `0%` Vitae and properly geared/buffed, or explicitly **postpone/abandon** low-value corpse recovery until stronger.
-4. **XP, Skill Credits & `maxRanks` (`sheet`):**
-   - Check `level.unspentXp` and `level.unspentSkillPoints`.
-   - Prioritize parent attributes before raw vitals or expensive high-rank skills (`knowledge/progression-and-builds.md`), clamping every `targetRanks` cleanly against `maxRanks`.
-   - Maintain a short/medium/long-term `skillCreditPlan` respecting the 70-credit specialization cap.
-5. **Equipped Gear vs. Level & Backpack Upgrades (`equipment` + `inventory`):**
-   - Flag untrained weapon/shield mismatches, outdated gear (e.g., starter/Pathwarden armor or low-tier weapons well below current level), missing armor slots, missing cloak, or un-upgraded healing kit tier.
-   - **Remember the buffed equipped-item trap:** `equipment` appraisals include active item spells and wielder buffs (`knowledge/gear-and-economy.md`). Normalize out castable item buffs before comparing equipped items against unbuffed backpack loot (`cantrips`, `cloaks`, `weapons`, `sets`).
-   - Check item mana / Mana Stone availability, ammo + fletching bundles, spell components/foci, and burden headroom (`< 0.90`).
-6. **Level-Band Objective & Milestones:**
-   - Verify the current hunting zone or quest arc fits the character's **effective buffed power** and level band (e.g., don't linger in Facility Hub quests past their cap; flag `Summoning_Mastery` at lv 50, `Aetheria_Quest` at 75/150/225, `Augmentations` at 125+, `Societies` at 180+, `Luminance` at 200+).
-   - Confirm active `/lifestone` tie is near the hunting hub and Vitae is not threatening wield/cast thresholds.
-7. **Loot Policy Alignment (`loot-rules`):**
-   - Adjust `minValuePerBurden`, `maxBurden`, `keepPatterns`, and `skipPatterns` to match current economy, crafting ingredients (fletching/alchemy/salvage), and quest items.
+- **Do not echo or anchor on Tactical's current obsession:** Treat the current `strategy.activeGoal`, `Trigger`, and any `Raw factual observations` as **hypotheses to falsify**, never as a frame to optimize inside. If Tactical is sunk-costed into a mediocre quest, a brittle recovery loop, or a missing-prerequisite detour, say so explicitly and pivot.
+- **Audit all 6 meta pillars on every wakeup**, regardless of trigger (`cold-start`, `cadence`, `death`, `escalated`)—never skip a pillar just because the latest event happened in a different one.
+
+## Meta Audit Checklist (All 6 Pillars Every Turn)
+
+Score every pillar before writing updated directives (mark a pillar `OK` explicitly if nothing is wrong so blind spots cannot hide):
+
+1. **Combat Performance & Survivability (Raw JSONL since `lastReviewedTs`):**
+   - Check deaths, `overwhelmed` vital-velocity aborts (HP burst or Stamina collapse under fire), kill cadence, damage taken vs. max HP, `ActionCancelled` / combat stalls, fleeing loops, stance mistakes (e.g., `peace` mode while taking hits), weapon-skill & damage-type mismatches, and Vitaes.
+   - Distinguish **tactical/harness bugs** (flag in `notes` for Tactical/owner) from **meta/survivability gaps** (outmatched zone, missing buffs, under-leveled gear, untrained weapon, Vitae penalty).
+2. **Build & Progression (`sheet`, `build`):**
+   - Check `level.unspentXp`, `level.unspentSkillPoints`, `maxRanks`, parent attributes vs. vitals/skills (`knowledge/progression-and-builds.md`), magic-school ROI, and the 70-credit specialization cap (`skillCreditPlan`).
+   - Clamp every `targetRanks` cleanly against `maxRanks`.
+3. **Equipment, Spells & Consumables (`equipment`, `enchantments`, `knownSpells`, `warnings`, `inventory`):**
+   - **Buffs are make-or-break in Asheron's Call** (~30–50+ effective levels of mitigation and DPS). Never judge readiness by nominal level alone—check `worldNotes`, live `enchantments`, **`knownSpells`**, and Vitae %.
+   - **Skill ranks ≠ scribed spells:** trained `CreatureEnchantment` / `ItemEnchantment` / `LifeMagic` with zero scribed spells (`warnings` flags this) is a P0 pre-entry blocker, never a post-dungeon follow-up.
+   - Audit empty/outdated/untrained weapon, shield, armor, and cloak slots; **normalize out active item buffs** when comparing equipped items against unbuffed backpack loot (`knowledge/gear-and-economy.md`).
+   - Check healing-kit tier, stamina food/pots, item mana / Mana Stones, spell components **and Foci** (`Prismatic Tapers` do nothing without Foci!), ammo/fletching, burden headroom (`< 0.90`), and any server warnings about **houses/bank/storage**.
+4. **Resource & Time Efficiency:**
+   - Check XP/hr, pyreals/hr, sunk-cost traps, repeated errors/retries (`You're too busy!`, quest-timer skips, nav stalls, `node-budget-exceeded`), travel hops vs. Town Network/recalls/gems, and `loot-rules` alignment (`minValuePerBurden`, `maxBurden`, `keepPatterns`, `skipPatterns`).
+   - **Vitae-first, peace-mode looting & anti-sunk-cost corpse policy:** when Vitae `>= 10%`, clear Vitae safely before re-entering lethal zones. Remember **corpse looting forces `peace` mode** (dropping Melee Defense) and holds the character stationary ~1–2s per corpse: never greenlight a "sprint-loot" into a room where mobs hit `>= 25%` max HP without verified active buffs/banes + full HP. Compare corpse contents (replaceable vendor gear vs. irreplaceable items) and active-landblock decay time (`level × 5` min) against the risk of stacking Vitae.
+5. **Preflight & Operational Discipline:**
+   - Audit what Tactical actually verified **before** entering the last zone/task vs. what it skipped: wiki danger/level caps, `knownSpells`, active buffs, Vitae %, open armor/weapon slots, portal/recall shortcuts, `self.lifecycle`/HP after escalation, and recurring harness/nav friction.
+   - Call out any specific preflight gate Tactical should check before running the next task.
+6. **Strategic Alternatives (Red-Team Tactical's Current Plan):**
+   - **Biggest immediate bottleneck first:** Before planning quest chains, corpse recoveries, or end-state items, name the cheapest ~5-minute **bridge step** that removes the worst handicap right now (e.g., farm any white/magic loot-gen 2H drop off low-level mobs/chests, scribe Lv I scrolls with classic `7p` herbs, buy a low-tier vendor Golem essence).
+   - Independently compare **2–3 genuinely distinct candidate paths** (e.g., low-level loot/chest farm vs. zero-combat quests vs. safe dungeon quest vs. crafting/vendor bootstrap vs. corpse recovery) across rough **XP/hr, cash/hr, death risk, prerequisites, and time cost**.
+   - Explicitly state whether Tactical's current `activeGoal` **wins or gets rejected** and why. Confirm the active `/lifestone` tie and level-band milestones (`Summoning_Mastery` at 50, `Aetheria_Quest` at 75/150/225, `Augmentations` at 125+, `Societies` at 180+, `Luminance` at 200+).
 
 ## Exact Output Schemas (`./bot strategist set ...`)
 
@@ -123,6 +128,14 @@ All three commands validate strictly against `src/sdk/strategy.ts`:
 
 - Optional (all fall back to defaults): `minValuePerBurden` (`>= 1`, default `10`), `maxBurden` (`0.2..1.0`, default `0.9`), `keepCloaks`, `keepSummonGear`, `keepCantrips`, `keepPatterns` (`string[]`), `skipPatterns` (`string[]`).
 
-## Concise Return Report
+## Full-Spectrum Return Scorecard
 
-After persisting updates with `./bot strategist set ...`, return a crisp 5–8 bullet summary to the Tactical parent covering: (1) top anomalies spotted in raw logs, (2) immediate gear/supply actions Tactical should execute now, (3) updated hunting/quest goal, and (4) whether `build` or `loot-rules` changed (so Tactical knows to run `./bot spend-xp`).
+After persisting updates with `./bot strategist set ...`, return a compact 6-pillar scorecard plus directive change summary:
+
+- **Combat & Survivability:** `[OK|WARN|CRITICAL]` — 1–2 line finding + action
+- **Build & Progression:** `[OK|WARN|CRITICAL]` — `unspentXp`/credits/`maxRanks` + whether `./bot spend-xp` is needed
+- **Equipment, Spells & Consumables:** `[OK|WARN|CRITICAL]` — slots, `knownSpells`, buffs, Foci/components, kits/pots, house/bank alerts
+- **Resource & Time Efficiency:** `[OK|WARN|CRITICAL]` — XP/hr, cash/hr, sunk costs, corpse EV, retries/nav drag, `loot-rules`
+- **Preflight & Ops Discipline:** `[OK|WARN|CRITICAL]` — checks Tactical ran vs. skipped + specific gate for the next task
+- **Alternatives & Red-Team:** 2–3 distinct options compared (XP/cash/risk/time) + explicit verdict on Tactical's previous `activeGoal`
+- **Updated Directives:** summarize what changed in `strategy`, `build`, and `loot-rules` (and list any harness bugs/owner alerts).

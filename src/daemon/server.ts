@@ -178,25 +178,36 @@ function resolveDaemonIdentity(
 }
 
 async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
-  const [info, self, combat, selection, social, entities, enchantments, equipment, sheet] =
-    await Promise.all([
-      deps.client.getInfo(),
-      deps.client.getSelf().catch(() => null),
-      deps.client.getCombat().catch(() => null),
-      deps.client.getSelection().catch(() => null),
-      deps.client.getSocial().catch(() => null),
-      deps.client
-        .getEntities({
-          maxDistance: full ? 100 : 40,
-          limit: full ? 60 : 25,
-          includeFacts: true,
-          worldOnly: true,
-        })
-        .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
-      deps.client.getEnchantments().catch(() => null),
-      deps.client.getEquipment().catch(() => null),
-      deps.client.getSelfSheet().catch(() => null),
-    ]);
+  const [
+    info,
+    self,
+    combat,
+    selection,
+    social,
+    entities,
+    enchantments,
+    equipment,
+    sheet,
+    knownSpells,
+  ] = await Promise.all([
+    deps.client.getInfo(),
+    deps.client.getSelf().catch(() => null),
+    deps.client.getCombat().catch(() => null),
+    deps.client.getSelection().catch(() => null),
+    deps.client.getSocial().catch(() => null),
+    deps.client
+      .getEntities({
+        maxDistance: full ? 100 : 40,
+        limit: full ? 60 : 25,
+        includeFacts: true,
+        worldOnly: true,
+      })
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+    deps.client.getEnchantments().catch(() => null),
+    deps.client.getEquipment().catch(() => null),
+    deps.client.getSelfSheet().catch(() => null),
+    deps.client.getSpells({ known: true }).catch(() => null),
+  ]);
 
   // Check cached details for equipped weapons (usually 1 item; shields never carry weaponProfile
   // and map directly to "Shield" via slots) to flag untrained-skill mismatches without appraisals.
@@ -210,7 +221,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
       if (detail) weaponDetails.set(item.guid >>> 0, detail);
     }),
   );
-  const warnings = detectEquipmentSkillWarnings(sheet, equipment, weaponDetails);
+  const warnings = detectEquipmentSkillWarnings(sheet, equipment, weaponDetails, knownSpells);
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
@@ -824,14 +835,16 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       }
 
       if (pathname === "/daemon/strategist-context" && method === "GET") {
-        const [info, self, sheet, equipment, enchantments, inventory] = await Promise.all([
-          deps.client.getInfo().catch(() => null),
-          deps.client.getSelf().catch(() => null),
-          deps.client.getSelfSheet().catch(() => null),
-          deps.client.getEquipment().catch(() => null),
-          deps.client.getEnchantments().catch(() => null),
-          deps.client.getInventory().catch(() => null),
-        ]);
+        const [info, self, sheet, equipment, enchantments, inventory, knownSpells] =
+          await Promise.all([
+            deps.client.getInfo().catch(() => null),
+            deps.client.getSelf().catch(() => null),
+            deps.client.getSelfSheet().catch(() => null),
+            deps.client.getEquipment().catch(() => null),
+            deps.client.getEnchantments().catch(() => null),
+            deps.client.getInventory().catch(() => null),
+            deps.client.getSpells({ known: true }).catch(() => null),
+          ]);
         const identity = resolveDaemonIdentity(info, deps.bridge.info, self);
         const store = createStateStore({ identity });
         const strategy = tryLoadStrategyDocument(store);
@@ -873,10 +886,12 @@ export function createDaemonServer(deps: DaemonServerDeps): {
 
         const equipmentDetails: StrategistGearDetail[] = [];
         const unappraisedEquipmentGuids: number[] = [];
+        const eqDetailMap = new Map<number, LiveApiSchemas["EntityDetail"]>();
         for (let i = 0; i < equippedItems.length; i++) {
           const item = equippedItems[i];
           const detail = rawEqDetails[i];
           if (!item || !detail) continue;
+          eqDetailMap.set(item.guid >>> 0, detail);
           const projected = projectStrategistGearDetail(detail, {
             location: "equipped",
             slots: item.slots,
@@ -922,6 +937,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           }
         }
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+        const warnings = detectEquipmentSkillWarnings(sheet, equipment, eqDetailMap, knownSpells);
 
         sendJson(res, 200, {
           identity,
@@ -942,6 +958,16 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           backpackGearDetails,
           unappraisedBackpackGearGuids,
           enchantments,
+          knownSpells: knownSpells
+            ? knownSpells.map((sp) => ({
+                id: sp.id,
+                name: sp.name,
+                school: sp.school,
+                power: sp.power,
+                isBeneficial: sp.isBeneficial,
+              }))
+            : null,
+          warnings,
           inventory,
         });
         return;

@@ -194,7 +194,7 @@ describe("spell-helpers", () => {
     expect(filterSpellsBySkill([castable, tooHigh], levels).map((s) => s.id)).toEqual([1]);
   });
 
-  it("filters buff profiles cleanly without queuing ItemEnchantment or obscure augmentation spells", () => {
+  it("filters buff profiles cleanly: keeps self-target ItemEnchantment auras on self, excludes item-targeted spells and ally item buffs", () => {
     const spells = [
       makeSpellDef({
         id: 1,
@@ -246,6 +246,36 @@ describe("spell-helpers", () => {
         duration: 5400,
         castingRoute: "self-target",
       }),
+      makeSpellDef({
+        id: 6,
+        name: "Impenetrability VI",
+        school: "ItemEnchantment",
+        category: 11,
+        power: 300,
+        isBeneficial: true,
+        duration: 2700,
+        castingRoute: "selected-target",
+      }),
+      makeSpellDef({
+        id: 7,
+        name: "Blade Bane VI",
+        school: "ItemEnchantment",
+        category: 12,
+        power: 300,
+        isBeneficial: true,
+        duration: 2700,
+        castingRoute: "selected-target",
+      }),
+      makeSpellDef({
+        id: 8,
+        name: "Aura of Blood Drinker Self VI",
+        school: "ItemEnchantment",
+        category: 13,
+        power: 300,
+        isBeneficial: true,
+        duration: 2700,
+        castingRoute: "self-target",
+      }),
     ];
 
     const basic = selectCandidateBuffs(spells, {
@@ -253,13 +283,20 @@ describe("spell-helpers", () => {
       profile: "basic",
       explicitTerms: [],
     });
-    expect(basic.map((s) => s.id)).toEqual([1]);
+    expect(basic.map((s) => s.id)).toEqual([8, 1]);
 
     const full = selectCandidateBuffs(spells, {
       isOtherTarget: false,
       profile: "full",
       explicitTerms: [],
     });
-    expect(full.map((s) => s.id)).toEqual([2, 1]);
+    expect(full.map((s) => s.id)).toEqual([8, 2, 1]);
+
+    const other = selectCandidateBuffs(spells, {
+      isOtherTarget: true,
+      profile: "basic",
+      explicitTerms: [],
+    });
+    expect(other.map((s) => s.id)).toEqual([]);
   });
 });

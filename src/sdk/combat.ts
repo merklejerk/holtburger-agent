@@ -1075,6 +1075,7 @@ async function issueCombatSteer(
         from: null,
         to: destination,
         arrivalRadius: indoor ? 1.5 : 2.0,
+        allowWindowReach: false,
         corridorCellIds: null,
         avoidCellIds: null,
         avoidPositions: null,
@@ -1879,14 +1880,19 @@ export async function engageCombat(
     ]);
 
   const skillLevels = sheet ? extractSkillLevels(sheet) : undefined;
-  const style = inferCombatStyle(initialSelf, equipment, options.explicitMode);
-  const hasOffensiveSpell =
-    style === "magic"
-      ? selectOffensiveSpell(knownSpells, skillLevels, options.explicitSpell) !== null
-      : true;
-
-  if (style === "magic" && !hasOffensiveSpell) {
-    return { kills: 0, style, reason: "no-spell", lastTargetGuid: null };
+  let style = inferCombatStyle(initialSelf, equipment, options.explicitMode);
+  if (style === "magic") {
+    const hasOffensiveSpell =
+      selectOffensiveSpell(knownSpells, skillLevels, options.explicitSpell) !== null;
+    if (!hasOffensiveSpell) {
+      // Fall back to equipped physical stance when an unenchanted wand or magic stance was active
+      // implicitly; only abort with `no-spell` when the caller explicitly requested magic combat.
+      if (options.explicitMode === "magic") {
+        return { kills: 0, style, reason: "no-spell", lastTargetGuid: null };
+      }
+      const equipStyle = inferEquipmentCombatMode(equipment);
+      style = equipStyle === "missile" ? "missile" : "melee";
+    }
   }
 
   const indoorStart = initialSelf.position

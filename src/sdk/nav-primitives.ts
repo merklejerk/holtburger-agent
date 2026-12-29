@@ -62,6 +62,8 @@ export interface NavWatchSpec {
   category?: string;
   /** Maximum detection range in meters (default `90`). */
   maxDistance?: number;
+  /** Optional vertical separation cap (meters) to ignore targets on other dungeon floors. */
+  maxDeltaZ?: number;
 }
 
 /** Directive returned by `runSteer` `onTick` to coordinate in-stride actions, hot-swaps, or early stops. */
@@ -223,15 +225,29 @@ export function trimLeadingWaypoints(
   selfPos: LiveApiSchemas["WorldPosition"],
   dropLips?: ReadonlySet<number>,
 ): { waypoints: LiveApiSchemas["WorldPosition"][]; dropLips: Set<number> } {
+  const crossesBoundary = (
+    a: LiveApiSchemas["WorldPosition"],
+    b: LiveApiSchemas["WorldPosition"],
+  ): boolean => {
+    const aIndoor = isIndoorLandblock(a.landblockId);
+    const bIndoor = isIndoorLandblock(b.landblockId);
+    return aIndoor !== bIndoor || (aIndoor && toUint32(a.landblockId) !== toUint32(b.landblockId));
+  };
   let start = 0;
   const selfBlock = landblockBlock(selfPos.landblockId);
   while (start < waypoints.length - 1) {
     if (dropLips?.has(start)) break;
     const cur = waypoints[start] as LiveApiSchemas["WorldPosition"];
     const next = waypoints[start + 1] as LiveApiSchemas["WorldPosition"];
+    // Never skip across a doorway or cell-portal boundary into a different space (`A->A->B`,
+    // `A->B->B`, `A->B->C`), or the runner wedges into the doorframe jamb. When `selfPos` and
+    // `next` are already in the same space (`B->A->B`, e.g. right after stepping through a
+    // doorway during a hot-swap), allow trimming `cur` once `selfPos` has clearly passed it.
+    if (crossesBoundary(selfPos, next)) break;
+    const crossedCur = crossesBoundary(selfPos, cur);
     const dCur = worldDistance(selfPos, cur);
     const dNext = worldDistance(selfPos, next);
-    if (dCur !== null && dCur <= 2.2) {
+    if (!crossedCur && dCur !== null && dCur <= 2.2) {
       start++;
       continue;
     }
@@ -280,15 +296,23 @@ export function matchWatchedEntity(
   entities: readonly LiveApiSchemas["EntitySummary"][],
   watch: NavWatchSpec,
   selfGuid: number,
+  selfZ?: number,
 ): LiveApiSchemas["EntitySummary"] | null {
   const maxDist = watch.maxDistance ?? 90;
+  const maxDeltaZ = watch.maxDeltaZ;
   const inRange = entities.filter(
     (e) =>
       e.guid !== selfGuid &&
       !e.isDead &&
       e.container === null &&
       e.wielder === null &&
-      (e.distanceToSelf === null || e.distanceToSelf === undefined || e.distanceToSelf <= maxDist),
+      (e.distanceToSelf === null ||
+        e.distanceToSelf === undefined ||
+        e.distanceToSelf <= maxDist) &&
+      (maxDeltaZ === undefined ||
+        selfZ === undefined ||
+        e.position == null ||
+        Math.abs(e.position.coords.z - selfZ) <= maxDeltaZ),
   );
   if (watch.category === "portal") {
     return matchPortalEntity(inRange, watch.query);
@@ -316,6 +340,7 @@ export async function checkWatchInPvs(
   ctx: TaskContext,
   selfGuid: number,
   watch: NavWatchSpec,
+  selfZ?: number,
 ): Promise<LiveApiSchemas["EntitySummary"] | null> {
   const entities = await ctx.client
     .getEntities(
@@ -328,7 +353,7 @@ export async function checkWatchInPvs(
       ctx.signal,
     )
     .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
-  return matchWatchedEntity(entities, watch, selfGuid);
+  return matchWatchedEntity(entities, watch, selfGuid, selfZ);
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1264,7 @@ export async function unpinchOutdoorStart(
           from: cand.pos,
           to: destination,
           arrivalRadius: null,
+          allowWindowReach: false,
           corridorCellIds: null,
           avoidCellIds: null,
           avoidPortals: true,

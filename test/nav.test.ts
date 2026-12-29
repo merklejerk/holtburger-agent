@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import { navigateToPosition, OUTDOOR_SLOPE_TIERS } from "../src/sdk/nav.js";
-import { openOrPickDoor } from "../src/sdk/nav-primitives.js";
+import { openOrPickDoor, trimLeadingWaypoints } from "../src/sdk/nav-primitives.js";
 import { makeTaskContext, makeWorldPos } from "./helpers.js";
 
 function makeSelf(position: LiveApiSchemas["WorldPosition"]): LiveApiSchemas["SelfView"] {
@@ -211,5 +211,36 @@ describe("unified path navigation", () => {
       expect.anything(),
       expect.anything(),
     );
+  });
+});
+
+describe("trimLeadingWaypoints", () => {
+  it("preserves doorway threshold waypoints on entry while trimming already-passed doorways after crossing", () => {
+    const outDoor = makeWorldPos(0xa9b4001e, 84.0, 130.0, 66.0);
+    const inRoom = makeWorldPos(0xa9b40100, 84.0, 136.0, 66.0);
+
+    // Still outdoors approaching the doorway (`A -> A -> B`): keep the doorway approach waypoint.
+    const approaching = trimLeadingWaypoints(
+      [outDoor, inRoom],
+      makeWorldPos(0xa9b4001e, 84.0, 129.0, 66.0),
+    );
+    expect(approaching.waypoints).toHaveLength(2);
+
+    // Already stepped inside room B past the outdoor doorway waypoint (`B -> A -> B`): trim `outDoor`
+    // so hot-swap never whips the runner 180 degrees back outside.
+    const crossed = trimLeadingWaypoints(
+      [outDoor, inRoom],
+      makeWorldPos(0xa9b40100, 84.0, 131.5, 66.0),
+    );
+    expect(crossed.waypoints).toEqual([inRoom]);
+
+    // Outdoors BEFORE a short indoor tunnel (`out -> in -> out`) with runner not yet past `cur`:
+    // do not skip the indoor waypoint even within 2.2m.
+    const outFar = makeWorldPos(0xa9b4001e, 84.0, 140.0, 66.0);
+    const beforeTunnel = trimLeadingWaypoints(
+      [inRoom, outFar],
+      makeWorldPos(0xa9b4001e, 84.0, 134.5, 66.0),
+    );
+    expect(beforeTunnel.waypoints).toHaveLength(2);
   });
 });

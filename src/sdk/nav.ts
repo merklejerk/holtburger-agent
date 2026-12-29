@@ -115,7 +115,7 @@ export interface NavigateOptions {
    * service window/counter within arrival range if torso-height line of sight is unobstructed
    * and walking to the window is no longer than entering through a walkable doorway.
    */
-  allowOutdoorWindowReach?: boolean;
+  allowWindowReach?: boolean;
   /**
    * When true (`--combat flee`), never bail out with `blocked-by-hostiles`; treat crowding
    * hostiles as temporary avoid zones outdoors and keep replanning past them.
@@ -241,6 +241,7 @@ interface NavRunConfig {
   readonly maxDropHeight: number;
   readonly excludePortalGuid: number | undefined;
   readonly arrivalDistance: number;
+  readonly allowWindowReach: boolean;
   readonly gait: LiveApiSchemas["Gait"];
   readonly maxSteps: number;
   readonly stuckTimeoutMs: number;
@@ -306,7 +307,7 @@ interface ActiveLegCursor {
  * Single source of truth for entity arrival tolerances across `navigateToEntity` and `travel --entity`:
  * indoor vendors try `DEFAULT_VENDOR_ARRIVAL_DISTANCE_M` first and fall back to
  * `MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M` behind deep shop counters when no explicit override is set,
- * and indoor vendors/NPCs behind exterior service windows opt into `allowOutdoorWindowReach`.
+ * and indoor vendors/NPCs behind exterior service windows opt into `allowWindowReach`.
  */
 export function resolveEntityArrivalPlan(
   target: Pick<LiveApiSchemas["EntitySummary"], "isVendor" | "position"> &
@@ -316,7 +317,7 @@ export function resolveEntityArrivalPlan(
   arrivalDistance: number;
   fallbackArrivalDistance?: number;
   maxAcceptableArrival: number;
-  allowOutdoorWindowReach: boolean;
+  allowWindowReach: boolean;
 } {
   const hasExplicit = explicitDistance !== undefined && explicitDistance !== null;
   const arrivalDistance = hasExplicit
@@ -332,12 +333,12 @@ export function resolveEntityArrivalPlan(
     MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M > arrivalDistance
       ? MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M
       : undefined;
-  const allowOutdoorWindowReach = targetIndoor && (target.isVendor || target.category === "npc");
+  const allowWindowReach = targetIndoor && (target.isVendor || target.category === "npc");
   return {
     arrivalDistance,
     ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
     maxAcceptableArrival: fallbackArrivalDistance ?? arrivalDistance,
-    allowOutdoorWindowReach,
+    allowWindowReach,
   };
 }
 
@@ -399,6 +400,7 @@ async function planLeg(
     avoidCells: ReadonlySet<number>;
     avoidOutdoorPositions?: readonly LiveApiSchemas["PathAvoidZoneSpec"][];
     arrivalRadius?: number;
+    allowWindowReach?: boolean;
     maxDropHeight: number;
   },
 ): Promise<PlannedLeg> {
@@ -422,6 +424,7 @@ async function planLeg(
         from: null,
         to: destination,
         arrivalRadius,
+        allowWindowReach: params.allowWindowReach === true,
         corridorCellIds: null,
         avoidCellIds,
         avoidPositions: avoidPositions.length > 0 ? [...avoidPositions] : null,
@@ -525,6 +528,7 @@ async function planLegTracked(
     avoidCells: state.route.avoidCells,
     avoidOutdoorPositions: state.route.avoidOutdoorPositions,
     arrivalRadius: state.cfg.arrivalDistance,
+    allowWindowReach: state.cfg.allowWindowReach,
     maxDropHeight: state.cfg.maxDropHeight,
   });
   const durationMs = Date.now() - planStart;
@@ -1306,7 +1310,12 @@ async function executePathLeg(
             (sawEntityEvent || now - state.runtime.lastWatchCheckAt >= WATCH_SCAN_INTERVAL_MS)
           ) {
             state.runtime.lastWatchCheckAt = now;
-            const match = await checkWatchInPvs(ctx, midSelf.guid, state.cfg.watch);
+            const match = await checkWatchInPvs(
+              ctx,
+              midSelf.guid,
+              state.cfg.watch,
+              midSelf.position?.coords.z,
+            );
             if (match) {
               spottedEntity = match;
               return { kind: "stop" };
@@ -1463,7 +1472,12 @@ export async function navigateToPosition(
   }
 
   if (options.watch) {
-    const spotted = await checkWatchInPvs(ctx, initialSelf.guid, options.watch);
+    const spotted = await checkWatchInPvs(
+      ctx,
+      initialSelf.guid,
+      options.watch,
+      initialSelf.position?.coords.z,
+    );
     if (spotted) {
       return {
         reached: true,
@@ -1490,6 +1504,7 @@ export async function navigateToPosition(
       maxDropHeight,
       excludePortalGuid: options.excludePortalGuid,
       arrivalDistance,
+      allowWindowReach: options.allowWindowReach === true,
       gait,
       maxSteps,
       stuckTimeoutMs,
@@ -1544,7 +1559,12 @@ export async function navigateToPosition(
     }
 
     if (state.cfg.watch) {
-      const spotted = await checkWatchInPvs(ctx, self.guid, state.cfg.watch);
+      const spotted = await checkWatchInPvs(
+        ctx,
+        self.guid,
+        state.cfg.watch,
+        self.position?.coords.z,
+      );
       if (spotted) {
         return spottedResult(state, spotted);
       }
@@ -1803,12 +1823,8 @@ export async function navigateToEntity(
     };
   }
 
-  const {
-    arrivalDistance,
-    fallbackArrivalDistance,
-    maxAcceptableArrival,
-    allowOutdoorWindowReach,
-  } = resolveEntityArrivalPlan(target, options.arrivalDistance);
+  const { arrivalDistance, fallbackArrivalDistance, maxAcceptableArrival, allowWindowReach } =
+    resolveEntityArrivalPlan(target, options.arrivalDistance);
   const gait = options.gait ?? "run";
   const stuckTimeoutMs = options.stuckTimeoutMs ?? 2_500;
 
@@ -1859,7 +1875,7 @@ export async function navigateToEntity(
     ...options,
     arrivalDistance: Math.max(arrivalDistance, 2.5),
     ...(fallbackArrivalDistance !== undefined ? { fallbackArrivalDistance } : {}),
-    allowOutdoorWindowReach: options.allowOutdoorWindowReach ?? allowOutdoorWindowReach,
+    allowWindowReach: options.allowWindowReach ?? allowWindowReach,
   });
   if (navResult.reason === "teleported" || !navResult.reached) {
     return navResult;

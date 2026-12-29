@@ -206,6 +206,15 @@ export interface SurvivalResources {
   preferredCombatMode?: "melee" | "missile" | "magic";
   /** Per-vital circuit breaker tracking consecutive casts that produced no vital gain. */
   noProgressTracker?: Partial<Record<"heal" | "stamina" | "mana", ReflexNoProgressEntry>>;
+  /** Per-vital consumable backoff so failed/drained food or drinks never spin-loop out combat/flee. */
+  consumableBackoff?: Partial<
+    Record<
+      "heal" | "stamina" | "mana",
+      { guid: number; lastVital: number; streak: number; untilMs: number }
+    >
+  >;
+  /** Learned effective full-HP cap if server rejects a heal with `IsAtFullHealth`. */
+  fullHealthAt?: { value: number; untilMs: number };
 }
 
 /**
@@ -254,6 +263,25 @@ function pickAffordableSpell(
   return null;
 }
 
+function vitalForReason(
+  self: Pick<LiveApiSchemas["SelfView"], "health" | "stamina" | "mana">,
+  reason: "heal" | "stamina" | "mana",
+): number {
+  return reason === "heal" ? self.health : reason === "mana" ? self.mana : self.stamina;
+}
+
+function isConsumableBackedOff(
+  resources: SurvivalResources,
+  reason: "heal" | "stamina" | "mana",
+  item: LiveApiSchemas["InventoryItemView"] | null,
+  nowMs: number,
+): boolean {
+  const backoff = resources.consumableBackoff?.[reason];
+  return (
+    backoff !== undefined && item !== null && backoff.guid === item.guid && nowMs < backoff.untilMs
+  );
+}
+
 /**
  * Pure survival preemption decision evaluated at the top of real-time task ticks.
  * Priority order: emergency health -> stamina -> mana.
@@ -265,31 +293,43 @@ export function evaluateSurvivalReflex(
   >,
   resources: SurvivalResources,
   config: SurvivalConfig = DEFAULT_SURVIVAL_CONFIG,
+  nowMs: number = Date.now(),
 ): SurvivalDecision {
   const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
   const stamFrac = self.staminaMax > 0 ? self.stamina / self.staminaMax : 1;
   const manaFrac = self.manaMax > 0 ? self.mana / self.manaMax : 1;
 
-  if (hpFrac < config.healThreshold) {
+  const fullHealthSuppressed =
+    resources.fullHealthAt !== undefined &&
+    nowMs < resources.fullHealthAt.untilMs &&
+    self.health >= resources.fullHealthAt.value;
+
+  if (hpFrac < config.healThreshold && !fullHealthSuppressed) {
     const healSpell = resources.hasCasterEquipped
       ? pickAffordableSpell(resources.healSelfSpell, resources.healSelfFallbacks, self.mana)
       : null;
     if (healSpell) {
       return { kind: "cast-self-spell", spell: healSpell, reason: "heal" };
     }
-    if (resources.healthPotion) {
-      return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
-    }
-    // Healing kits cost stamina and deterministically fail ("You're Exhausted!") at 0 stamina;
-    // when stamina is critically low, fall through to stamina food/Revitalize first so we don't
+    // Prefer carried healing kits when stamina allows (higher HP yield than vendor 25-HP potions
+    // for trained Healing characters). Healing kits cost stamina and deterministically fail
+    // ("You're Exhausted!") at 0 stamina, so fall back to health potions when exhausted so we don't
     // deadlock in an exhaustion loop. When stamina is sufficient, kits retry RNG fails immediately.
     const hasKitStamina = self.staminaMax <= 0 || self.stamina >= MIN_STAMINA_FOR_HEALING_KIT;
     if (resources.healingKit && hasKitStamina) {
       return { kind: "use-item-on-self", item: resources.healingKit, reason: "heal" };
     }
+    if (
+      resources.healthPotion &&
+      !isConsumableBackedOff(resources, "heal", resources.healthPotion, nowMs)
+    ) {
+      return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
+    }
   }
 
   if (stamFrac < config.staminaThreshold) {
+    const stamUnblocksKit =
+      resources.healingKit !== null && self.stamina < MIN_STAMINA_FOR_HEALING_KIT;
     const stamSpell = resources.hasCasterEquipped
       ? pickAffordableSpell(
           resources.revitalizeSelfSpell,
@@ -300,7 +340,15 @@ export function evaluateSurvivalReflex(
     if (stamSpell) {
       return { kind: "cast-self-spell", spell: stamSpell, reason: "stamina" };
     }
-    if (resources.staminaPotion) {
+    const staminaSuppressed = isConsumableBackedOff(
+      resources,
+      "stamina",
+      resources.staminaPotion,
+      nowMs,
+    );
+    // At critical HP with no heal available, don't preempt fighting/fleeing to eat stamina food.
+    const criticalWithoutHeal = hpFrac < 0.35 && !stamUnblocksKit;
+    if (resources.staminaPotion && !staminaSuppressed && !criticalWithoutHeal) {
       return { kind: "use-consumable", item: resources.staminaPotion, reason: "stamina" };
     }
   }
@@ -317,7 +365,10 @@ export function evaluateSurvivalReflex(
     if (manaSpell) {
       return { kind: "cast-self-spell", spell: manaSpell, reason: "mana" };
     }
-    if (resources.manaPotion) {
+    if (
+      resources.manaPotion &&
+      !isConsumableBackedOff(resources, "mana", resources.manaPotion, nowMs)
+    ) {
       return { kind: "use-consumable", item: resources.manaPotion, reason: "mana" };
     }
   }
@@ -436,7 +487,7 @@ export async function runSurvivalReflex(
   config: SurvivalConfig = DEFAULT_SURVIVAL_CONFIG,
   options?: { nonBlocking?: boolean },
 ): Promise<{ acted: boolean; action?: string }> {
-  if (self.busy) {
+  if (self.busy || self.health <= 0) {
     return { acted: false };
   }
   const decision = evaluateSurvivalReflex(self, resources, config);
@@ -458,12 +509,7 @@ export async function runSurvivalReflex(
     case "cast-self-spell": {
       // Circuit breaker: if the same recovery spell was cast twice without raising its target vital
       // (e.g. drain aura, debuff, or misclassified spell), demote it instead of looping forever.
-      const currentVital =
-        decision.reason === "heal"
-          ? self.health
-          : decision.reason === "mana"
-            ? self.mana
-            : self.stamina;
+      const currentVital = vitalForReason(self, decision.reason);
       if (!resources.noProgressTracker) {
         resources.noProgressTracker = {};
       }
@@ -516,6 +562,14 @@ export async function runSurvivalReflex(
           ctx.signal,
         );
         if (!res.accepted) return { acted: false };
+        if (
+          res.outcome?.kind === "item-use" &&
+          res.outcome.completion.kind === "completed" &&
+          res.outcome.completion.weenieError === "IsAtFullHealth"
+        ) {
+          resources.fullHealthAt = { value: self.health, untilMs: Date.now() + 30_000 };
+          return { acted: false };
+        }
         const action = `used ${decision.item.name}`;
         emitReflexBeat(action);
         return { acted: true, action };
@@ -538,6 +592,30 @@ export async function runSurvivalReflex(
     }
 
     case "use-consumable": {
+      const currentVital = vitalForReason(self, decision.reason);
+      if (!resources.consumableBackoff) {
+        resources.consumableBackoff = {};
+      }
+      const prev = resources.consumableBackoff[decision.reason];
+      const streak =
+        prev && prev.guid === decision.item.guid && currentVital <= prev.lastVital
+          ? prev.streak + 1
+          : 0;
+      if (streak >= 2) {
+        resources.consumableBackoff[decision.reason] = {
+          guid: decision.item.guid,
+          lastVital: currentVital,
+          streak: 0,
+          untilMs: Date.now() + 8_000,
+        };
+        return { acted: false };
+      }
+      resources.consumableBackoff[decision.reason] = {
+        guid: decision.item.guid,
+        lastVital: currentVital,
+        streak,
+        untilMs: 0,
+      };
       try {
         const res = await ctx.client.command(
           { kind: "use-entity", guid: decision.item.guid, unrestricted: false },
@@ -545,6 +623,15 @@ export async function runSurvivalReflex(
           ctx.signal,
         );
         if (!res.accepted) return { acted: false };
+        if (res.outcome?.kind === "busy" && !res.outcome.succeeded) {
+          resources.consumableBackoff[decision.reason] = {
+            guid: decision.item.guid,
+            lastVital: currentVital,
+            streak: 0,
+            untilMs: Date.now() + 8_000,
+          };
+          return { acted: false };
+        }
         const action = `consumed ${decision.item.name}`;
         emitReflexBeat(action);
         return { acted: true, action };

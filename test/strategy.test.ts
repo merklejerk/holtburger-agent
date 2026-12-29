@@ -7,6 +7,7 @@ import { createStateStore } from "../src/sdk/state.js";
 import {
   buildStrategistBrief,
   DEFAULT_LOOT_RULES,
+  DEFAULT_STRATEGIST_CADENCE_MS,
   detectEquipmentSkillWarnings,
   executeBuildXpSpend,
   loadBuildDocument,
@@ -17,6 +18,7 @@ import {
   parseStrategyDocument,
   planNextXpSpendStep,
   projectStrategistGearDetail,
+  resolveStrategistCadenceMs,
   saveBuildDocument,
   saveLootRules,
   saveStrategyDocument,
@@ -330,7 +332,12 @@ describe("planNextXpSpendStep & executeBuildXpSpend", () => {
     expect(prompt).toContain("STRICT BOUNDARY: Read-only toward the live game");
     expect(prompt).toContain("Trigger: escalated — dying to Tusker Guards");
     expect(prompt).toContain("User goal: Level 40 to 60 cleanly");
-    expect(prompt).toContain("Tactical observations: Pathwarden armor getting chunked");
+    expect(prompt).toContain(
+      "Raw factual observations (do NOT treat as a proposed plan): Pathwarden armor getting chunked",
+    );
+    expect(prompt).toContain("Independence mandate:");
+    expect(prompt).toContain("`knownSpells`, `warnings`");
+    expect(prompt).toContain("6-pillar scorecard");
     expect(prompt).toContain("/tmp/session.jsonl");
     expect(prompt).toContain("ts >= 1735350000000");
     expect(prompt).toContain("./bot strategist appraise");
@@ -457,5 +464,41 @@ describe("detectEquipmentSkillWarnings", () => {
       ],
     ]);
     expect(detectEquipmentSkillWarnings(cleanSheet, cleanEquip, cleanDetails)).toEqual([]);
+  });
+
+  it("flags trained buff magic schools that have zero known spells", () => {
+    const sheet = {
+      vitae: 1.0,
+      skills: [
+        { stat: { skillType: "CreatureEnchantment", training: "Trained", current: 165 } },
+        { stat: { skillType: "ItemEnchantment", training: "Trained", current: 165 } },
+        { stat: { skillType: "LifeMagic", training: "Untrained", current: 40 } },
+      ],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const equip = { items: [] } as unknown as LiveApiSchemas["EquipmentView"];
+
+    const warnings = detectEquipmentSkillWarnings(sheet, equip, new Map(), []);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("CreatureEnchantment (165) has 0 known spells");
+    expect(warnings[1]).toContain("ItemEnchantment (165) has 0 known spells");
+
+    const oneSpell = [
+      { id: 1, name: "Strength Self I", school: "Creature Enchantment" },
+    ] as unknown as LiveApiSchemas["SpellDefinitionView"][];
+    const partial = detectEquipmentSkillWarnings(sheet, equip, new Map(), oneSpell);
+    expect(partial).toHaveLength(1);
+    expect(partial[0]).toContain("ItemEnchantment (165) has 0 known spells");
+  });
+});
+
+describe("resolveStrategistCadenceMs", () => {
+  it("falls back to default cadence when unset or blank instead of disabling via Number('') === 0", () => {
+    expect(resolveStrategistCadenceMs(undefined)).toBe(DEFAULT_STRATEGIST_CADENCE_MS);
+    expect(resolveStrategistCadenceMs("")).toBe(DEFAULT_STRATEGIST_CADENCE_MS);
+    expect(resolveStrategistCadenceMs("   ")).toBe(DEFAULT_STRATEGIST_CADENCE_MS);
+    expect(resolveStrategistCadenceMs("invalid")).toBe(DEFAULT_STRATEGIST_CADENCE_MS);
+    expect(resolveStrategistCadenceMs("-1")).toBe(DEFAULT_STRATEGIST_CADENCE_MS);
+    expect(resolveStrategistCadenceMs("0")).toBe(0);
+    expect(resolveStrategistCadenceMs("300000")).toBe(300_000);
   });
 });

@@ -231,14 +231,21 @@ export async function openAndLootWorldContainer(
   itemsLooted: number;
   pickedNames: string[];
   skippedNames: string[];
+  locked?: boolean;
+  error?: string;
 }> {
   await ctx.checkpoint();
   const [curSelf, survivalResources] = await Promise.all([
     ctx.client.getSelf(ctx.signal),
     loadSurvivalResources(ctx),
   ]);
+  if (curSelf.health <= 0) {
+    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+  }
   await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
   let inv = await ctx.client.getInventory(ctx.signal);
+  let openOutcome: LiveApiSchemas["BusyOperationOutcome"] | null = null;
+  let openAccepted = true;
   if (inv.openWorldContainer !== containerGuid) {
     const openRes = await ctx.client
       .command(
@@ -247,13 +254,23 @@ export async function openAndLootWorldContainer(
         ctx.signal,
       )
       .catch(() => null);
-    if (!openRes?.accepted) {
-      return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+    if (openRes?.outcome?.kind === "busy") {
+      openOutcome = openRes.outcome;
     }
-    inv = await ctx.client.getInventory(ctx.signal);
+    openAccepted = Boolean(openRes?.accepted);
+    if (openAccepted) {
+      inv = await ctx.client.getInventory(ctx.signal);
+    }
   }
-  if (inv.openWorldContainer !== containerGuid) {
-    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+  if (!openAccepted || inv.openWorldContainer !== containerGuid) {
+    return {
+      opened: false,
+      itemsLooted: 0,
+      pickedNames: [],
+      skippedNames: [],
+      ...(openOutcome?.locked ? { locked: true } : {}),
+      ...(openOutcome?.error ? { error: openOutcome.error } : {}),
+    };
   }
 
   const openedAt = Date.now();
@@ -262,7 +279,15 @@ export async function openAndLootWorldContainer(
   const skippedNames: string[] = [];
   const questTimerSkipNames = new Set<string>();
   let lastSelfCheckAt = Date.now();
-  await healAndReopenCorpseIfNeeded(ctx, survivalResources, containerGuid, curSelf);
+  const initialCheck = await healAndReopenCorpseIfNeeded(
+    ctx,
+    survivalResources,
+    containerGuid,
+    curSelf,
+  );
+  if (!initialCheck.reopened || initialCheck.self.health <= 0) {
+    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+  }
 
   for (const item of openWorld?.items ?? []) {
     await ctx.checkpoint();
@@ -273,16 +298,33 @@ export async function openAndLootWorldContainer(
     }
     const now = Date.now();
     if (now - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
-      await healAndReopenCorpseIfNeeded(ctx, survivalResources, containerGuid);
+      const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, containerGuid);
       lastSelfCheckAt = Date.now();
+      if (!check.reopened || check.self.health <= 0) {
+        break;
+      }
     }
-    const pickRes = await ctx.client
-      .command(
+    let pickRes: Awaited<ReturnType<typeof ctx.client.command>> | null = null;
+    try {
+      pickRes = await ctx.client.command(
         { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
         { until: "settled", timeoutMs: 4_000 },
         ctx.signal,
-      )
-      .catch(() => null);
+      );
+    } catch (err) {
+      if (
+        err instanceof PausedInterruptedError ||
+        err instanceof BotPausedError ||
+        ctx.signal.aborted
+      ) {
+        throw err;
+      }
+      // Abort corpse pickup immediately if player died/zoned or item vanished with the container.
+      if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
+        break;
+      }
+      continue;
+    }
     const invOutcome = pickRes?.outcome?.kind === "inventory" ? pickRes.outcome : null;
     if (invOutcome?.settledBy === "rejected") {
       const errText = invOutcome.error ?? "";
@@ -348,11 +390,13 @@ export async function lootOwnCorpsesNearby(
     const corpse = corpses[i] as LiveApiSchemas["EntitySummary"];
     await ctx.checkpoint();
     let dist = corpse.distanceToSelf ?? Number.POSITIVE_INFINITY;
-    if (i > 0 && corpse.position) {
+    if (i > 0) {
       const curSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
-      dist = curSelf?.position
-        ? (worldDistance(curSelf.position, corpse.position) ?? Number.POSITIVE_INFINITY)
-        : Number.POSITIVE_INFINITY;
+      if (!curSelf || curSelf.health <= 0) break;
+      dist =
+        corpse.position && curSelf.position
+          ? (worldDistance(curSelf.position, corpse.position) ?? Number.POSITIVE_INFINITY)
+          : Number.POSITIVE_INFINITY;
     }
     if (dist > 3.5) {
       const nav = await navigateToEntity(ctx, corpse.guid, {
@@ -377,6 +421,9 @@ export async function lootOwnCorpsesNearby(
       ) {
         throw err;
       }
+      if (err instanceof LiveApiError && err.status === 409) {
+        break;
+      }
       if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
         continue;
       }
@@ -397,11 +444,14 @@ async function healAndReopenCorpseIfNeeded(
   resources: SurvivalResources,
   corpseGuid: number,
   knownSelf?: LiveApiSchemas["SelfView"] | null,
-): Promise<LiveApiSchemas["SelfView"]> {
+): Promise<{ self: LiveApiSchemas["SelfView"]; reopened: boolean }> {
   const curSelf = knownSelf ?? (await ctx.client.getSelf(ctx.signal));
+  if (curSelf.health <= 0) {
+    return { self: curSelf, reopened: false };
+  }
   const decision = evaluateSurvivalReflex(curSelf, resources, DEFAULT_SURVIVAL_CONFIG);
   if (decision.kind === "none") {
-    return curSelf;
+    return { self: curSelf, reopened: true };
   }
   await ctx.client
     .command(
@@ -412,13 +462,24 @@ async function healAndReopenCorpseIfNeeded(
     .catch(() => {});
   await runSurvivalReflex(ctx, curSelf, resources, DEFAULT_SURVIVAL_CONFIG);
   const postSelf = await ctx.client.getSelf(ctx.signal);
+  if (postSelf.health <= 0) {
+    return { self: postSelf, reopened: false };
+  }
   await ensureCombatMode(ctx, postSelf.combatMode, "peace", 3_000);
-  await ctx.client.command(
-    { kind: "use-entity", guid: corpseGuid, unrestricted: false },
-    { until: "settled", timeoutMs: 5_000 },
-    ctx.signal,
+  const reopenRes = await ctx.client
+    .command(
+      { kind: "use-entity", guid: corpseGuid, unrestricted: false },
+      { until: "settled", timeoutMs: 5_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  const reopened = Boolean(
+    reopenRes?.accepted &&
+      !reopenRes.timedOut &&
+      (reopenRes.outcome?.kind !== "busy" ||
+        (reopenRes.outcome.succeeded && reopenRes.outcome.openedContainer !== false)),
   );
-  return postSelf;
+  return { self: postSelf, reopened };
 }
 
 export default defineTask({
@@ -489,6 +550,9 @@ export default defineTask({
         }
 
         const curSelf = await ctx.client.getSelf(ctx.signal);
+        if (curSelf.health <= 0) {
+          break;
+        }
         await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
         let inv = await ctx.client.getInventory(ctx.signal);
         if (inv.openWorldContainer !== corpse.guid) {
@@ -612,12 +676,16 @@ export default defineTask({
         let lastSelfSnapshot: LiveApiSchemas["SelfView"] = curSelf;
         let lastSelfCheckAt = Date.now();
         // Check survival once up front with the already-fetched `curSelf` (zero extra RTT when healthy).
-        lastSelfSnapshot = await healAndReopenCorpseIfNeeded(
+        const initialCheck = await healAndReopenCorpseIfNeeded(
           ctx,
           survivalResources,
           corpse.guid,
           lastSelfSnapshot,
         );
+        lastSelfSnapshot = initialCheck.self;
+        if (!initialCheck.reopened || lastSelfSnapshot.health <= 0) {
+          continue;
+        }
         for (const entry of toLoot) {
           const { item } = entry;
           const lowerName = item.name.toLowerCase();
@@ -629,23 +697,38 @@ export default defineTask({
           const needsBurdenCheck = valuableOnly && !entry.weightless;
           const now = Date.now();
           if (needsBurdenCheck || now - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
-            lastSelfSnapshot = await healAndReopenCorpseIfNeeded(
-              ctx,
-              survivalResources,
-              corpse.guid,
-            );
+            const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, corpse.guid);
+            lastSelfSnapshot = check.self;
             lastSelfCheckAt = Date.now();
+            if (!check.reopened || lastSelfSnapshot.health <= 0) {
+              break;
+            }
           }
           if (needsBurdenCheck && (lastSelfSnapshot.burden ?? 0) >= maxBurden) {
             skippedNames.push(`${item.name} (burden)`);
             continue;
           }
-          const pickRes = await ctx.client.command(
-            { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
-            { until: "settled", timeoutMs: 4_000 },
-            ctx.signal,
-          );
-          const invOutcome = pickRes.outcome?.kind === "inventory" ? pickRes.outcome : null;
+          let pickRes: Awaited<ReturnType<typeof ctx.client.command>> | null = null;
+          try {
+            pickRes = await ctx.client.command(
+              { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
+              { until: "settled", timeoutMs: 4_000 },
+              ctx.signal,
+            );
+          } catch (err) {
+            if (
+              err instanceof PausedInterruptedError ||
+              err instanceof BotPausedError ||
+              ctx.signal.aborted
+            ) {
+              throw err;
+            }
+            if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
+              break;
+            }
+            continue;
+          }
+          const invOutcome = pickRes?.outcome?.kind === "inventory" ? pickRes.outcome : null;
           if (invOutcome?.settledBy === "rejected") {
             const errText = invOutcome.error ?? "";
             if (isQuestTimerRejectionError(errText)) {

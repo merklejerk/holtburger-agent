@@ -507,14 +507,18 @@ const WEAPON_COMBAT_SKILLS = new Set<string>([
   "missileweapons",
 ]);
 
+const BUFF_MAGIC_SCHOOLS = new Set<string>(["creatureenchantment", "itemenchantment", "lifemagic"]);
+
 /**
- * Inspect equipped weapons/shields and active Vitae against `/v1/self/sheet` to emit concise,
- * high-signal survival warnings on `./bot snapshot` (empty array when nothing is misconfigured).
+ * Inspect equipped weapons/shields, active Vitae, and trained magic buff schools against
+ * `/v1/self/sheet` (and optional `knownSpells`) to emit concise, high-signal survival warnings
+ * on `./bot snapshot` (empty array when nothing is misconfigured).
  */
 export function detectEquipmentSkillWarnings(
   sheet: LiveApiSchemas["CharacterSheetView"] | null,
   equipment: LiveApiSchemas["EquipmentView"] | null,
   detailsByGuid: ReadonlyMap<number, LiveApiSchemas["EntityDetail"]>,
+  knownSpells?: readonly LiveApiSchemas["SpellDefinitionView"][] | null,
 ): string[] {
   if (!sheet) return [];
   const warnings: string[] = [];
@@ -556,7 +560,39 @@ export function detectEquipmentSkillWarnings(
     );
   }
 
+  if (knownSpells) {
+    const knownSchoolKeys = new Set(knownSpells.map((sp) => normalizeStatKey(sp.school)));
+    for (const s of sheet.skills) {
+      const st = s.stat;
+      if (st.training !== "Trained" && st.training !== "Specialized") continue;
+      const key = normalizeStatKey(st.skillType);
+      if (!BUFF_MAGIC_SCHOOLS.has(key)) continue;
+      if (!knownSchoolKeys.has(key)) {
+        warnings.push(
+          `Trained ${st.skillType} (${st.current}) has 0 known spells — buy & scribe scrolls before dangerous dungeons.`,
+        );
+      }
+    }
+  }
+
   return warnings;
+}
+
+/** Default passive Strategist cadence when `HOLTBURGER_STRATEGIST_CADENCE_MS` is unset (10 min). */
+export const DEFAULT_STRATEGIST_CADENCE_MS = 10 * 60_000;
+
+/**
+ * Parse `HOLTBURGER_STRATEGIST_CADENCE_MS`, treating unset/blank strings as the default cadence
+ * (avoiding JS `Number("") === 0` accidentally disabling the timer) while preserving explicit `0`
+ * as opt-out.
+ */
+export function resolveStrategistCadenceMs(raw: string | undefined): number {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") {
+    return DEFAULT_STRATEGIST_CADENCE_MS;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_STRATEGIST_CADENCE_MS;
 }
 
 /**
@@ -575,20 +611,25 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
     lines.push(`User goal: ${input.userGoal.trim()}`);
   }
   if (input.tacticalNotes?.trim()) {
-    lines.push(`Tactical observations: ${input.tacticalNotes.trim()}`);
+    lines.push(
+      `Raw factual observations (do NOT treat as a proposed plan): ${input.tacticalNotes.trim()}`,
+    );
   }
   lines.push(
     `Session JSONL: ${input.sessionFile ?? "(none open yet)"} (review events with ts >= ${input.lastReviewedTs})`,
     `Existing durable state: strategy=${input.hasStrategy ? "present" : "missing"}, build=${input.hasBuild ? "present" : "missing"}`,
     "",
+    "Independence mandate: Stay meta across ALL 6 pillars on EVERY run (do not fixate only on the trigger or corroborate Tactical's current obsession). Treat the existing `activeGoal` and Tactical observations as hypotheses to falsify.",
+    "",
     "Required steps:",
     "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
-    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, `inventory`, active `quests` (`quest-*` journals), `worldNotes`, and `recentSessionFiles`.",
+    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, active `quests` (`quest-*` journals), `worldNotes`, and `recentSessionFiles`.",
     "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only, non-intrusive) so you compare real stats—never judge upgrades from item names alone. Remember equipped-item appraisals include active item buffs; normalize them out before comparing against unbuffed backpack loot.",
-    "4. Inspect raw JSONL events in `sessionFile` (and prior files in `recentSessionFiles` if `lastReviewedTs` predates today's session) since `lastReviewedTs` directly to spot deaths, combat/nav stalls, supply drag, or XP bottlenecks.",
-    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, XP level caps, and gear milestones—never guess from memory.",
-    "6. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
-    "7. Return a concise 5–8 bullet report to Tactical with immediate gear/supply/XP actions and the updated progression goal.",
+    "4. Inspect raw JSONL events in `sessionFile` (and prior files in `recentSessionFiles` if `lastReviewedTs` predates today's session) since `lastReviewedTs` directly to audit combat performance, survivability, preflight gaps, nav/command friction, supply drag, and XP/cash pace.",
+    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, XP level caps, and gear/economy facts—never guess from memory.",
+    "6. Audit all 6 pillars (Combat & Survivability; Build & Progression; Equipment, Spells & Consumables; Resource & Time Efficiency; Preflight & Ops Discipline; Strategic Alternatives comparing 2–3 distinct options and red-teaming Tactical's current `activeGoal`).",
+    "7. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
+    "8. Return the compact 6-pillar scorecard (`[OK|WARN|CRITICAL]` per pillar) plus directive changes, harness bugs, and owner alerts.",
   );
   return lines.join("\n");
 }

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { LiveApiSchemas } from "../src/protocol/types.js";
 import { makeEntity, makeSelfView, makeTaskContext, makeWorldPos } from "./helpers.js";
 
 const mockNavigateToPosition = vi.fn();
@@ -28,6 +29,7 @@ import {
   chooseFleeDestination,
   escalateWithPayload,
   fleeToSafety,
+  restToRecoverVitals,
   survivalConfigForPosture,
   traverse,
 } from "../src/sdk/traverse.js";
@@ -485,5 +487,203 @@ describe("traverse policy coordinator", () => {
     const res = await fleeToSafety(ctx, { recoverVitals: false });
     expect(res.escaped).toBe(true);
     expect(res.remainingHostiles).toBe(0);
+  });
+
+  it("fleeToSafety marks escaped=false when death/teleport shifts across landblocks", async () => {
+    const dungeonPos = makeWorldPos(0x003e01a0, 10, 10, 0);
+    const townLifestonePos = makeWorldPos(0xa9b40019, 100, 100, 10);
+    const getSelf = vi
+      .fn()
+      .mockResolvedValueOnce(makeSelfView({ combatMode: "melee", position: dungeonPos }))
+      .mockResolvedValue(makeSelfView({ combatMode: "peace", position: townLifestonePos }));
+    const beat = vi.fn();
+    const ctx = makeTaskContext({
+      client: {
+        getSelf,
+        getCombat: vi.fn().mockResolvedValue({
+          combatMode: "peace",
+          state: "idle",
+          target: null,
+          profile: null,
+          recentAttackers: [],
+        }),
+        getEntities: vi.fn().mockResolvedValue([]),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+    ctx.beat = beat;
+
+    const res = await fleeToSafety(ctx, { recoverVitals: false });
+    expect(res.escaped).toBe(false);
+    expect(beat).toHaveBeenCalledWith(
+      "nav",
+      expect.stringContaining("teleport/death"),
+      expect.objectContaining({ teleported: true, escaped: false }),
+    );
+  });
+
+  it("restToRecoverVitals lies down out of combat and always cancels rest posture", async () => {
+    const command = vi.fn().mockResolvedValue({
+      accepted: true,
+      settled: true,
+      outcome: { kind: "combat-mode", mode: "peace", matched: true },
+    });
+    const getSelf = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeSelfView({
+          combatMode: "melee",
+          health: 90,
+          healthMax: 140,
+          stamina: 40,
+          staminaMax: 160,
+        }),
+      )
+      .mockResolvedValue(
+        makeSelfView({
+          combatMode: "peace",
+          health: 135,
+          healthMax: 140,
+          stamina: 145,
+          staminaMax: 160,
+        }),
+      );
+    const ctx = makeTaskContext({
+      client: {
+        command,
+        getSelf,
+        getEntities: vi.fn().mockResolvedValue([]),
+      },
+    });
+    const res = await restToRecoverVitals(ctx, { maxWaitMs: 5_000 });
+    expect(res.recovered).toBe(true);
+    expect(res.threatened).toBe(false);
+    expect(command).toHaveBeenCalledWith(
+      { kind: "set-rest-posture", posture: "lying" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(command).toHaveBeenCalledWith({ kind: "cancel-rest-posture" }, expect.anything());
+  });
+
+  it("restToRecoverVitals refuses to lie down when a hostile is nearby", async () => {
+    const command = vi.fn();
+    const ctx = makeTaskContext({
+      client: {
+        command,
+        getSelf: vi.fn().mockResolvedValue(
+          makeSelfView({
+            combatMode: "melee",
+            health: 80,
+            healthMax: 140,
+            stamina: 30,
+            staminaMax: 160,
+          }),
+        ),
+        getEntities: vi.fn().mockResolvedValue([
+          makeEntity({
+            guid: 999,
+            name: "Olthoi",
+            isHostile: true,
+            isDead: false,
+            distanceToSelf: 10,
+          }),
+        ]),
+      },
+    });
+    const res = await restToRecoverVitals(ctx, { safeRadiusM: 20 });
+    expect(res.recovered).toBe(false);
+    expect(res.threatened).toBe(true);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("restToRecoverVitals exits immediately when dead or rest posture is rejected, and restores dungeon combat stance", async () => {
+    // 1. Dead character -> returns immediately without commands.
+    const deadCmd = vi.fn();
+    const deadCtx = makeTaskContext({
+      client: {
+        command: deadCmd,
+        getSelf: vi
+          .fn()
+          .mockResolvedValue(
+            makeSelfView({ health: 0, healthMax: 140, stamina: 0, staminaMax: 160 }),
+          ),
+        getEntities: vi.fn().mockResolvedValue([]),
+      },
+    });
+    const deadRes = await restToRecoverVitals(deadCtx);
+    expect(deadRes).toEqual({
+      recovered: false,
+      threatened: false,
+      restedMs: 0,
+      remainingHostiles: 0,
+    });
+    expect(deadCmd).not.toHaveBeenCalled();
+
+    // 2. Rejected set-rest-posture -> does not sleep for maxWaitMs and restores dungeon combat stance.
+    const dungeonPos = makeWorldPos(0x003e01a0, 10, 10, 0);
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const rejectCmd = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "set-rest-posture") {
+        return {
+          accepted: false,
+          settled: false,
+          timedOut: false,
+          correlationId: null,
+          outcome: null,
+        };
+      }
+      if (cmd.kind === "set-combat-mode") {
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          correlationId: 1,
+          outcome: { kind: "combat-mode" as const, mode: cmd.mode, matched: true },
+        };
+      }
+      return { accepted: true, settled: true, timedOut: false, correlationId: 2, outcome: null };
+    });
+    const rejectCtx = makeTaskContext({
+      client: {
+        command: rejectCmd,
+        getSelf: vi
+          .fn()
+          .mockResolvedValueOnce(
+            makeSelfView({
+              combatMode: "melee",
+              position: dungeonPos,
+              health: 70,
+              healthMax: 140,
+              stamina: 40,
+              staminaMax: 160,
+            }),
+          )
+          .mockResolvedValue(
+            makeSelfView({
+              combatMode: "peace",
+              position: dungeonPos,
+              health: 70,
+              healthMax: 140,
+              stamina: 40,
+              staminaMax: 160,
+            }),
+          ),
+        getEntities: vi.fn().mockResolvedValue([]),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+      },
+    });
+    rejectCtx.sleep = sleep;
+    const rejRes = await restToRecoverVitals(rejectCtx, { maxWaitMs: 12_000 });
+    expect(rejRes.recovered).toBe(false);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(rejectCmd).toHaveBeenCalledWith(
+      { kind: "set-combat-mode", mode: "melee" },
+      expect.anything(),
+      expect.anything(),
+    );
   });
 });
