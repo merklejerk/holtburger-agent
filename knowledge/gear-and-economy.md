@@ -40,7 +40,7 @@ Evaluate weapons by these factors in priority order for PvE:
 
 ## Enchanted Gear Maintenance & Crafting
 
-- **Arcane Lore & Zero-Mana Cutoff (`Mana_Stones`):** Enchanted gear requires meeting its `Arcane Lore` (or school) check to activate and **silently turns off at `0` mana** (losing hundreds of AL and stat bonuses). Check item mana periodically and recharge worn gear with a `Mana Stone` (`use-item` stone → item) before entering dungeons.
+- **Arcane Lore & Zero-Mana Cutoff (`Mana_Stones`):** Enchanted gear requires meeting its `Arcane Lore` (or school) check to activate and **silently turns off at `0` mana** (losing hundreds of AL and stat bonuses). Check item mana periodically and recharge worn gear with a reusable `Mana Stone` (common in loot; refill by draining trash magical loot rather than buying expensive single-use `Mana Charges` from vendors) — `use-item` stone → item, or stone → **self** to distribute stored mana across all equipped items at once.
 - **Salvaging & Tinkering (`Salvaging`, `Tinkering`):** Dominate mid/late-game gear—elemental rends, crit imbues, `Iron`/`Granite` (damage/AL), `Mahogany` (burden reduction), `Green Garnet`/`Velvet`/`Brass`, and **`Ivory`** (makes items non-droppable on death).
 - **Spell Scrolls:** Level `1–6` scrolls are bought from town `Archmage` / `Scrivener` vendors; `7–8` come from loot, quests, or scribing.
 

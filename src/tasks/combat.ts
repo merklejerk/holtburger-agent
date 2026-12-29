@@ -4,15 +4,52 @@ import {
   engageCombat,
   fleeToSafety,
   formatEntityTag,
+  isIndoorLandblock,
   parseNumberArg,
   parseUint32Id,
+  SAME_FLOOR_MAX_DZ,
+  type TaskContext,
 } from "../sdk/index.js";
+
+const POST_EXIT_SWARM_ATTACKERS = 8;
+const POST_EXIT_LOW_HP_FRAC = 0.75;
 
 function parseTacticArg(value: string | boolean | undefined): CombatTactic {
   if (value === "kite" || value === "pull" || value === "stand" || value === "auto") {
     return value;
   }
   return "auto";
+}
+
+async function fleeAndReport(
+  ctx: TaskContext,
+  opts: {
+    kills: number;
+    style: string;
+    reason: string;
+    fleeReason?: string;
+    formatEscaped: (distanceMoved: number) => string;
+    formatIncomplete: (remainingHostiles: number) => string;
+  },
+) {
+  const fleeRes = await fleeToSafety(ctx);
+  const summary = fleeRes.escaped
+    ? opts.formatEscaped(fleeRes.distanceMoved)
+    : opts.formatIncomplete(fleeRes.remainingHostiles);
+  await ctx.sayLocal(summary);
+  if (!fleeRes.escaped) {
+    ctx.escalate(summary);
+  }
+  return {
+    summary,
+    data: {
+      kills: opts.kills,
+      style: opts.style,
+      reason: opts.reason,
+      ...(opts.fleeReason !== undefined ? { fleeReason: opts.fleeReason } : {}),
+      flee: fleeRes,
+    },
+  };
 }
 
 export default defineTask({
@@ -51,24 +88,17 @@ export default defineTask({
       return { summary: "Aborted: no offensive spell available" };
     }
     if (result.reason === "flee-needed") {
-      const fleeRes = await fleeToSafety(ctx);
-      const summary = fleeRes.escaped
-        ? `Disengaged (${result.fleeReason ?? "overwhelmed"}) after ${result.kills} kill(s) and fled ${fleeRes.distanceMoved}m to safety.`
-        : `Disengaged (${result.fleeReason ?? "overwhelmed"}) after ${result.kills} kill(s); flee incomplete (${fleeRes.remainingHostiles} hostiles nearby).`;
-      await ctx.sayLocal(summary);
-      if (!fleeRes.escaped) {
-        ctx.escalate(summary);
-      }
-      return {
-        summary,
-        data: {
-          kills: result.kills,
-          style: result.style,
-          reason: result.reason,
-          fleeReason: result.fleeReason,
-          flee: fleeRes,
-        },
-      };
+      const label = result.fleeReason ?? "overwhelmed";
+      return fleeAndReport(ctx, {
+        kills: result.kills,
+        style: result.style,
+        reason: result.reason,
+        ...(result.fleeReason !== undefined ? { fleeReason: result.fleeReason } : {}),
+        formatEscaped: (dist) =>
+          `Disengaged (${label}) after ${result.kills} kill(s) and fled ${dist}m to safety.`,
+        formatIncomplete: (rem) =>
+          `Disengaged (${label}) after ${result.kills} kill(s); flee incomplete (${rem} hostiles nearby).`,
+      });
     }
     if (result.reason === "stalled") {
       ctx.escalate(
@@ -80,6 +110,54 @@ export default defineTask({
         summary: `Escalated: combat stalled (${result.kills} kills before stall)`,
         data: { kills: result.kills, style: result.style, reason: result.reason },
       };
+    }
+
+    if (
+      (result.reason === "single-done" || result.reason === "max-kills") &&
+      allowFlee &&
+      result.kills > 0
+    ) {
+      // Never exit silently into unguarded `standby` when multiple same-floor active attackers
+      // remain or HP is already depleted after `--count 1` / `--single` inside a dense room.
+      const [postSelf, postCombat, postMonsters] = await Promise.all([
+        ctx.client.getSelf(ctx.signal).catch(() => null),
+        ctx.client.getCombat(ctx.signal).catch(() => null),
+        ctx.client
+          .getEntities(
+            { category: "monster", maxDistance: 18, limit: 40, worldOnly: true },
+            ctx.signal,
+          )
+          .catch(() => []),
+      ]);
+      const indoor = postSelf?.position ? isIndoorLandblock(postSelf.position.landblockId) : false;
+      const selfZ = postSelf?.position?.coords.z ?? 0;
+      const recentSet = new Set(postCombat?.recentAttackers ?? []);
+      const activeAttackers = postMonsters.filter(
+        (m) =>
+          m.isHostile &&
+          !m.isDead &&
+          (m.isTargetingSelf || recentSet.has(m.guid)) &&
+          (!indoor ||
+            m.position == null ||
+            Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ),
+      ).length;
+      const hpFrac = postSelf && postSelf.healthMax > 0 ? postSelf.health / postSelf.healthMax : 1;
+      if (
+        postSelf &&
+        postSelf.health > 0 &&
+        (activeAttackers >= POST_EXIT_SWARM_ATTACKERS ||
+          (activeAttackers > 0 && hpFrac < POST_EXIT_LOW_HP_FRAC))
+      ) {
+        return fleeAndReport(ctx, {
+          kills: result.kills,
+          style: result.style,
+          reason: "post-exit-flee",
+          formatEscaped: (dist) =>
+            `Cleared ${result.kills} hostile(s), then fled ${dist}m from ${activeAttackers} remaining attacker(s).`,
+          formatIncomplete: (rem) =>
+            `Cleared ${result.kills} hostile(s), but ${rem} hostile(s) remain nearby after incomplete flee.`,
+        });
+      }
     }
 
     const summary =

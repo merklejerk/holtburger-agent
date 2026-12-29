@@ -2,19 +2,24 @@ import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   computeComponentShortfalls,
   countOwnedByWcid,
+  DEFAULT_SURVIVAL_CONFIG,
   defineTask,
   ensureCombatMode,
   extractSkillLevels,
   filterSpellsNeedingRefresh,
+  getOwnedInventoryItems,
   highestPowerPerCategory,
   loadSurvivalResources,
   normalizeSchoolKey,
   PausedInterruptedError,
   parseNumberArg,
+  restToRecoverVitals,
   runSurvivalReflex,
 } from "../sdk/index.js";
 
 const PLAYER_BUFF_SCHOOLS = new Set(["creatureenchantment", "itemenchantment", "lifemagic"]);
+const CASTING_STEIN_RE = /casting stein/i;
+const RESTORABLE_HAND_SLOT_RE = /melee-weapon|two-handed|missile-weapon|shield/i;
 
 const BASIC_BUFF_PATTERNS = [
   /\bstrength\b/i,
@@ -37,6 +42,7 @@ const FULL_BUFF_PATTERNS = [
   /\bimpregnability\b/i,
   /\bmagic resistance\b/i,
   /\b(war magic|void magic|life magic|creature enchantment|item enchantment|mana conversion) mastery\b/i,
+  /\b(two handed (?:combat|weapon)|dirty fighting|(?:heavy|light|finesse) weapons?|missile weapons?|unarmed combat|melee defense|missile defense|magic defense) mastery\b/i,
   /\barcane enlightenment\b/i,
   /\bsummoning mastery\b/i,
 ];
@@ -105,12 +111,13 @@ export default defineTask({
     const minRemaining = parseNumberArg(args["min-remaining"], 120, 0);
     const dryRun = args["dry-run"] === true;
 
-    const [self, knownSpells, enchantments, inventory, survivalResources, sheet] =
+    const [self, knownSpells, enchantments, inventory, equipment, survivalResources, sheet] =
       await Promise.all([
         ctx.client.getSelf(ctx.signal),
         ctx.client.getSpells({ known: true, include: "effectiveComponents" }, ctx.signal),
         ctx.client.getEnchantments(ctx.signal),
         ctx.client.getInventory(ctx.signal),
+        ctx.client.getEquipment(ctx.signal).catch(() => null),
         loadSurvivalResources(ctx),
         ctx.client.getSelfSheet(ctx.signal).catch(() => null),
       ]);
@@ -176,6 +183,49 @@ export default defineTask({
 
     let castCount = 0;
     let failedCount = 0;
+    let previousHandItemGuids: number[] = [];
+    // Detect an equipped Casting Stein (built-in Stamina to Mana Self IV) so buffing can refill
+    // mana instantaneously from stamina instead of lying down for 60s+/cast.
+    let stamToManaCasterGuid: number | null =
+      equipment?.items.find((it) => CASTING_STEIN_RE.test(it.name ?? ""))?.guid ?? null;
+
+    // Ensure a caster is equipped BEFORE the loop so a backpack Casting Stein is available for
+    // spell #1's mana refill instead of lying down for 90s before swapping.
+    let inMagicReady = await ensureCombatMode(ctx, self.combatMode, "magic");
+    if (!inMagicReady) {
+      const ownedItems = getOwnedInventoryItems(inventory);
+      const wand =
+        ownedItems.find((it) => it.category === "wand" && CASTING_STEIN_RE.test(it.name)) ??
+        ownedItems.find((it) => it.category === "wand");
+      if (wand) {
+        previousHandItemGuids = (equipment?.items ?? [])
+          .filter((it) => it.slots.some((s) => RESTORABLE_HAND_SLOT_RE.test(s)))
+          .map((it) => it.guid);
+        await ctx.client.command(
+          {
+            kind: "inventory",
+            item: wand.guid,
+            target: { kind: "equip-preferred", alternate: false },
+          },
+          { until: "settled", timeoutMs: 4_000 },
+          ctx.signal,
+        );
+        if (CASTING_STEIN_RE.test(wand.name)) {
+          stamToManaCasterGuid = wand.guid;
+        }
+        const afterEquipSelf = await ctx.client.getSelf(ctx.signal);
+        inMagicReady = await ensureCombatMode(ctx, afterEquipSelf.combatMode, "magic");
+      }
+    }
+    if (!inMagicReady) {
+      ctx.escalate(
+        "Cannot enter magic combat mode to cast buffs (equip a wand, orb, or staff and retry).",
+      );
+      return {
+        summary: `Aborted buffing ${displayTarget}: could not enter magic mode.`,
+        data: { target: displayTarget, castCount, failedCount },
+      };
+    }
 
     const updateChecklist = (idx: number) => {
       const lines = [
@@ -189,54 +239,137 @@ export default defineTask({
       ctx.hud.setProgress(lines);
     };
 
-    for (let i = 0; i < queue.length; i++) {
-      await ctx.checkpoint();
-      const spell = queue[i];
-      if (!spell) continue;
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        await ctx.checkpoint();
+        const spell = queue[i];
+        if (!spell) continue;
 
-      updateChecklist(i);
+        updateChecklist(i);
 
-      try {
-        const curSelf = await ctx.client.getSelf(ctx.signal);
-        const reflex = await runSurvivalReflex(ctx, curSelf, survivalResources);
-        if (reflex.acted) {
-          i--;
-          continue;
-        }
+        try {
+          let curSelf = await ctx.client.getSelf(ctx.signal);
+          const reflex = await runSurvivalReflex(ctx, curSelf, survivalResources, {
+            ...DEFAULT_SURVIVAL_CONFIG,
+            manaThreshold: 0,
+          });
+          if (reflex.acted) {
+            i--;
+            continue;
+          }
 
-        await ensureCombatMode(ctx, curSelf.combatMode, "magic");
+          // When below the next spell's mana cost, refill via Casting Stein if held or lie down
+          // once via `restToRecoverVitals` targeting enough mana for the rest of the queue (capped
+          // at 95%) instead of firing guaranteed-fail OOM casts.
+          const requiredMana = Math.max(0, spell.baseMana ?? 0);
+          if (requiredMana > 0 && curSelf.mana < requiredMana && curSelf.manaMax > 0) {
+            if (stamToManaCasterGuid !== null) {
+              if (curSelf.staminaMax > 0 && curSelf.stamina / curSelf.staminaMax < 0.45) {
+                await ensureCombatMode(ctx, curSelf.combatMode, "peace");
+                await restToRecoverVitals(ctx, {
+                  targetHpFrac: 0,
+                  targetStamFrac: 0.9,
+                  targetManaFrac: 0,
+                  maxWaitMs: 30_000,
+                  posture: "lying",
+                  hudPrefix: `Buffing (${castCount}/${queue.length}): resting for stamina`,
+                });
+                curSelf = await ctx.client.getSelf(ctx.signal);
+              }
+              if (await ensureCombatMode(ctx, curSelf.combatMode, "magic")) {
+                await ctx.client
+                  .command(
+                    {
+                      kind: "use-item",
+                      source: stamToManaCasterGuid,
+                      target: self.guid,
+                    },
+                    { until: "settled", timeoutMs: 4_000 },
+                    ctx.signal,
+                  )
+                  .catch(() => null);
+                curSelf = await ctx.client.getSelf(ctx.signal);
+              }
+            }
+            if (curSelf.mana < requiredMana) {
+              await ensureCombatMode(ctx, curSelf.combatMode, "peace");
+              const remainingMana = queue
+                .slice(i)
+                .reduce((sum, s) => sum + Math.max(0, s.baseMana ?? 0), 0);
+              const targetManaFrac = Math.min(
+                0.95,
+                Math.max(requiredMana, remainingMana) / curSelf.manaMax,
+              );
+              await restToRecoverVitals(ctx, {
+                targetHpFrac: 0,
+                targetStamFrac: 0,
+                targetManaFrac,
+                maxWaitMs: 90_000,
+                posture: "lying",
+                hudPrefix: `Buffing (${castCount}/${queue.length}): resting for mana`,
+              });
+              curSelf = await ctx.client.getSelf(ctx.signal);
+            }
+          }
 
-        const aim: LiveApiSchemas["SpellCastAim"] =
-          spell.castingRoute === "self-target"
-            ? { kind: "untargeted" }
-            : { kind: "normal", selection: targetGuid };
+          if (!(await ensureCombatMode(ctx, curSelf.combatMode, "magic"))) {
+            ctx.escalate(
+              "Cannot enter magic combat mode to cast buffs (equip a wand, orb, or staff and retry).",
+            );
+            return {
+              summary: `Aborted buffing ${displayTarget}: could not enter magic mode.`,
+              data: { target: displayTarget, castCount, failedCount },
+            };
+          }
 
-        if (aim.kind === "normal") {
-          await ctx.client.command(
-            { kind: "set-selection", guid: targetGuid },
-            { until: "accepted" },
+          const aim: LiveApiSchemas["SpellCastAim"] =
+            spell.castingRoute === "self-target"
+              ? { kind: "untargeted" }
+              : { kind: "normal", selection: targetGuid };
+
+          if (aim.kind === "normal") {
+            await ctx.client.command(
+              { kind: "set-selection", guid: targetGuid },
+              { until: "accepted" },
+              ctx.signal,
+            );
+          }
+
+          const res = await ctx.client.command(
+            { kind: "cast-spell", spellId: spell.id, aim },
+            { until: "settled", timeoutMs: 7_000 },
             ctx.signal,
           );
+          const castFailed = res.outcome?.kind === "busy" && !res.outcome.succeeded;
+          if (res.accepted && !res.timedOut && !castFailed) {
+            castCount++;
+          } else {
+            failedCount++;
+          }
+          await ctx.sleep(200);
+        } catch (err) {
+          if (err instanceof PausedInterruptedError) {
+            i--;
+            continue;
+          }
+          throw err;
         }
-
-        const res = await ctx.client.command(
-          { kind: "cast-spell", spellId: spell.id, aim },
-          { until: "settled", timeoutMs: 7_000 },
-          ctx.signal,
-        );
-        const castFailed = res.outcome?.kind === "busy" && !res.outcome.succeeded;
-        if (res.accepted && !res.timedOut && !castFailed) {
-          castCount++;
-        } else {
-          failedCount++;
+      }
+    } finally {
+      if (previousHandItemGuids.length > 0 && !ctx.signal.aborted) {
+        for (const itemGuid of previousHandItemGuids) {
+          await ctx.client
+            .command(
+              {
+                kind: "inventory",
+                item: itemGuid,
+                target: { kind: "equip-preferred", alternate: false },
+              },
+              { until: "settled", timeoutMs: 4_000 },
+              ctx.signal,
+            )
+            .catch(() => {});
         }
-        await ctx.sleep(200);
-      } catch (err) {
-        if (err instanceof PausedInterruptedError) {
-          i--;
-          continue;
-        }
-        throw err;
       }
     }
 

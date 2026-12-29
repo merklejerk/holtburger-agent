@@ -13,6 +13,7 @@ import {
   loadBuildDocument,
   loadLootRules,
   loadStrategyDocument,
+  MIN_BUFF_REMAINING_SECONDS,
   parseBuildDocument,
   parseLootRulesDocument,
   parseStrategyDocument,
@@ -488,6 +489,76 @@ describe("detectEquipmentSkillWarnings", () => {
     const partial = detectEquipmentSkillWarnings(sheet, equip, new Map(), oneSpell);
     expect(partial).toHaveLength(1);
     expect(partial[0]).toContain("ItemEnchantment (165) has 0 known spells");
+  });
+
+  it("warns on missing or expiring cast buffs while ignoring permanent buff gems and instant-only spells", () => {
+    const sheet = {
+      vitae: 1.0,
+      skills: [{ stat: { skillType: "CreatureEnchantment", training: "Trained", current: 220 } }],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const equip = { items: [] } as unknown as LiveApiSchemas["EquipmentView"];
+    const timedBuffSpells = [
+      {
+        id: 1,
+        name: "Strength Self IV",
+        school: "Creature Enchantment",
+        isBeneficial: true,
+        duration: 1800,
+      },
+    ] as unknown as LiveApiSchemas["SpellDefinitionView"][];
+
+    // Only a 20h permanent buff gem (Blackmoor's Favor) active -> still warns about missing cast buffs.
+    const gemOnly = {
+      instances: [{ kind: "beneficial", remainingSeconds: 20 * 3600 }],
+    } as unknown as LiveApiSchemas["ResolvedEnchantments"];
+    const noCast = detectEquipmentSkillWarnings(sheet, equip, new Map(), timedBuffSpells, gemOnly);
+    expect(noCast).toHaveLength(1);
+    expect(noCast[0]).toContain("No active cast buffs");
+
+    // Expiring cast buff below MIN_BUFF_REMAINING_SECONDS triggers refresh warning.
+    const expiring = {
+      instances: [
+        { kind: "beneficial", remainingSeconds: 20 * 3600 },
+        { kind: "beneficial", remainingSeconds: MIN_BUFF_REMAINING_SECONDS - 120 },
+      ],
+    } as unknown as LiveApiSchemas["ResolvedEnchantments"];
+    const expiringWarn = detectEquipmentSkillWarnings(
+      sheet,
+      equip,
+      new Map(),
+      timedBuffSpells,
+      expiring,
+    );
+    expect(expiringWarn).toHaveLength(1);
+    expect(expiringWarn[0]).toContain("Active buff expiring in");
+
+    // Fresh cast buff >= MIN_BUFF_REMAINING_SECONDS emits zero warnings.
+    const fresh = {
+      instances: [{ kind: "beneficial", remainingSeconds: MIN_BUFF_REMAINING_SECONDS + 600 }],
+    } as unknown as LiveApiSchemas["ResolvedEnchantments"];
+    expect(detectEquipmentSkillWarnings(sheet, equip, new Map(), timedBuffSpells, fresh)).toEqual(
+      [],
+    );
+
+    // Character who only knows instant beneficial Life spells (Heal Self, duration 0) gets no false warning.
+    const lifeSheet = {
+      vitae: 1.0,
+      skills: [{ stat: { skillType: "LifeMagic", training: "Trained", current: 220 } }],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const healOnlySpells = [
+      {
+        id: 2,
+        name: "Heal Self IV",
+        school: "Life Magic",
+        isBeneficial: true,
+        duration: 0,
+      },
+    ] as unknown as LiveApiSchemas["SpellDefinitionView"][];
+    expect(
+      detectEquipmentSkillWarnings(lifeSheet, equip, new Map(), healOnlySpells, {
+        instances: [],
+      } as unknown as LiveApiSchemas["ResolvedEnchantments"]),
+    ).toEqual([]);
   });
 });
 

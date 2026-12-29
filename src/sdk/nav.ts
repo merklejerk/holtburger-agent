@@ -667,7 +667,7 @@ async function handleDoorLeg(
       ctx,
       makePathGoal(leg.approach, state.route.indoor ? 0.75 : 1.5, 1.0, state.cfg.gait),
       state.cfg.stuckTimeoutMs,
-      25_000,
+      computePathTimeoutMs(leg.approach, selfPos),
     );
     state.runtime.timing.steerMs += Date.now() - approachStart;
     if (approach.outcome === "teleported") {
@@ -718,6 +718,20 @@ async function handleDoorLeg(
   });
 }
 
+/** Compute a distance-scaled steering timeout (`20s..180s`) for a waypoint sequence. */
+function computePathTimeoutMs(
+  points: readonly LiveApiSchemas["WorldPosition"][],
+  startPos?: LiveApiSchemas["WorldPosition"],
+): number {
+  let dist = 0;
+  let prev = startPos;
+  for (const pt of points) {
+    if (prev) dist += worldDistance(prev, pt) ?? 0;
+    prev = pt;
+  }
+  return Math.max(20_000, Math.min(180_000, Math.ceil((dist / 2.5) * 1000) + 15_000));
+}
+
 function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState): SegmentWindow {
   let segEnd = startIdx;
   const maxEnd = Math.min(leg.waypoints.length - 1, startIdx + MAX_FOLLOW_PATH_WAYPOINTS - 1);
@@ -744,16 +758,7 @@ function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState
         ? 0.8
         : 2.5;
 
-  let segDist = 0;
-  for (let i = 1; i < seg.length; i++) {
-    const a = seg[i - 1];
-    const b = seg[i];
-    if (a && b) segDist += worldDistance(a, b) ?? 0;
-  }
-  const burstTimeoutMs = Math.max(
-    20_000,
-    Math.min(180_000, Math.ceil((segDist / 2.5) * 1000) + 15_000),
-  );
+  const burstTimeoutMs = computePathTimeoutMs(seg);
   return { seg, segEnd, endsAtDrop, segArrival, burstTimeoutMs };
 }
 
@@ -972,19 +977,30 @@ async function handleSteerFailure(
     : null;
   const moved = afterPos ? (worldDistance(cursor.segStartPos, afterPos) ?? 0) : 0;
 
-  state.runtime.incidents.push({
-    cellId: toUint32(afterPos?.landblockId ?? selfPos.landblockId),
-    targetCellId: toUint32(
-      cursor.leg.waypoints[cursor.window.segEnd]?.landblockId ??
-        state.route.destination.landblockId,
-    ),
-    kind: steer.outcome === "timed-out" ? "timed-out" : "stuck",
-    detail:
+  const pushIncident = (kind: NavIncident["kind"], detail: string, elapsedMs: number) => {
+    state.runtime.incidents.push({
+      cellId: toUint32(afterPos?.landblockId ?? selfPos.landblockId),
+      targetCellId: toUint32(
+        cursor.leg.waypoints[cursor.window.segEnd]?.landblockId ??
+          state.route.destination.landblockId,
+      ),
+      kind,
+      detail,
+      elapsedMs,
+    });
+  };
+
+  const isClosedDoor =
+    steer.stuckDetail?.reason === "closed-door" && Boolean(steer.stuckDetail.blockingEntity);
+  if (!isClosedDoor) {
+    pushIncident(
+      steer.outcome === "timed-out" ? "timed-out" : "stuck",
       steer.outcome === "timed-out"
         ? `burst(${cursor.window.seg.length})`
         : (steer.stuckDetail?.reason ?? "unknown"),
-    elapsedMs: Date.now() - legStartMs,
-  });
+      Date.now() - legStartMs,
+    );
+  }
 
   if (steer.outcome === "timed-out") {
     const crowd = await findCrowdBlockers(ctx);
@@ -1012,6 +1028,7 @@ async function handleSteerFailure(
       ctx,
       steer.stuckDetail.blockingEntity,
       state.cfg.doorPolicy,
+      state.cfg.keyGuid,
     );
     const doorMs = Date.now() - doorStart;
     state.runtime.timing.doorMs += doorMs;
@@ -1025,6 +1042,7 @@ async function handleSteerFailure(
       return "replan";
     }
     const doorReason = await classifyBlockedDoor(ctx, steer.stuckDetail.blockingEntity);
+    pushIncident("stuck", doorReason, doorMs);
     return finalizeResult(state, {
       reached: false,
       reason: doorReason,

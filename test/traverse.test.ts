@@ -686,4 +686,97 @@ describe("traverse policy coordinator", () => {
       expect.anything(),
     );
   });
+
+  it("fleeToSafety tries distinct indoor candidate cells when the first escape cell fails to move", async () => {
+    const startPos = makeWorldPos(0x019e0100, 0, 0, 0);
+    const farCell1 = {
+      cellId: 0x019e0110,
+      floorPoint: { x: 40, y: 0, z: 0 },
+      origin: { x: 40, y: 0, z: 0 },
+      seenOutside: false,
+      visibleCells: [],
+      portals: [],
+    };
+    const farCell2 = {
+      cellId: 0x019e0120,
+      floorPoint: { x: 25, y: 20, z: 0 },
+      origin: { x: 25, y: 20, z: 0 },
+      seenOutside: false,
+      visibleCells: [],
+      portals: [],
+    };
+    let escapedYet = false;
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: false,
+        reason: "stuck",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 40,
+      })
+      .mockImplementationOnce(async () => {
+        escapedYet = true;
+        return {
+          reached: true,
+          reason: "arrived",
+          steps: 1,
+          completedDestinations: 1,
+          finalDistance: 1.5,
+        };
+      });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn().mockImplementation(async () =>
+          makeSelfView({
+            combatMode: "melee",
+            position: escapedYet ? makeWorldPos(0x019e0120, 25, 20, 0) : startPos,
+          }),
+        ),
+        getCombat: vi.fn().mockImplementation(async () => ({
+          combatMode: "melee",
+          state: "idle",
+          target: null,
+          profile: null,
+          recentAttackers: escapedYet ? [] : [99],
+        })),
+        getEntities: vi.fn().mockImplementation(async () =>
+          escapedYet
+            ? []
+            : [
+                makeEntity({
+                  guid: 99,
+                  position: makeWorldPos(0x019e0100, 2, 0, 0),
+                  isHostile: true,
+                  distanceToSelf: 2,
+                }),
+              ],
+        ),
+        getWorldCells: vi.fn().mockResolvedValue({
+          cells: [
+            {
+              cellId: 0x019e0100,
+              floorPoint: { x: 0, y: 0, z: 0 },
+              origin: { x: 0, y: 0, z: 0 },
+              seenOutside: false,
+              visibleCells: [],
+              portals: [],
+            },
+            farCell1,
+            farCell2,
+          ],
+        }),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const res = await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false });
+    expect(res.escaped).toBe(true);
+    expect(mockNavigateToPosition).toHaveBeenCalledTimes(2);
+    expect(mockNavigateToPosition.mock.calls[0]?.[1]?.landblockId).toBe(0x019e0110);
+    expect(mockNavigateToPosition.mock.calls[1]?.[1]?.landblockId).toBe(0x019e0120);
+  });
 });

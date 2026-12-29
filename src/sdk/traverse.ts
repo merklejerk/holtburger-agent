@@ -173,7 +173,7 @@ export interface TraverseResult {
 
 const SAFE_SURVIVAL_CONFIG: SurvivalConfig = {
   healThreshold: 0.85,
-  manaThreshold: 0.35,
+  manaThreshold: 0,
   staminaThreshold: 0.35,
   safeHealthForManaConversion: 0.8,
 };
@@ -1146,6 +1146,7 @@ export async function fleeToSafety(
   let hops = 0;
   let escaped = false;
   let remainingHostiles = 0;
+  const triedIndoorCellIds = new Set<number>();
 
   const didTeleportFromStart = (
     pos: LiveApiSchemas["WorldPosition"] | null | undefined,
@@ -1230,48 +1231,19 @@ export async function fleeToSafety(
       `- [ ] Fleeing aggro (hop **${hops}/${maxHops}**, ${remainingHostiles} nearby hostiles)...`,
     ]);
 
-    if (indoor) {
-      let escapeDest: LiveApiSchemas["WorldPosition"] | null = null;
-      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
-      if (topology) {
-        let bestScore = Number.NEGATIVE_INFINITY;
-        for (const cell of topology.cells) {
-          if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > 3.5) continue;
-          const pos = resolveCellFloorPosition(cell);
-          const minThreat = nearbyThreats.reduce(
-            (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
-            99,
-          );
-          if (minThreat > bestScore) {
-            bestScore = minThreat;
-            escapeDest = pos;
-          }
-        }
-      }
-      if (!escapeDest) break;
-      await navigateToPosition(ctx, escapeDest, {
-        arrivalDistance: 2.0,
-        ignoreHostileBlockers: true,
-        survivalConfig,
-        maxSteps: 12,
-        doorPolicy: "open-only",
-      }).catch((err) => {
-        if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
-      });
-    } else {
-      const repellers = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
-      let hopMoved = false;
-      for (const angleOffset of FLEE_HEADING_OFFSETS_RAD) {
+    const hopStartPos = self.position;
+    const tryFleeTargets = async (
+      targets: readonly { pos: LiveApiSchemas["WorldPosition"]; cellId?: number }[],
+      arrivalDistance: number,
+    ): Promise<boolean> => {
+      for (const target of targets) {
         await ctx.checkpoint();
         if (ctx.signal.aborted) break;
-        const escapeDest = chooseFleeDestination(
-          self.position,
-          repellers,
-          hopDistanceM,
-          angleOffset,
-        );
-        const nav = await navigateToPosition(ctx, escapeDest, {
-          arrivalDistance: 12.0,
+        if (target.cellId !== undefined) {
+          triedIndoorCellIds.add(target.cellId);
+        }
+        const nav = await navigateToPosition(ctx, target.pos, {
+          arrivalDistance,
           ignoreHostileBlockers: true,
           survivalConfig,
           maxSteps: 12,
@@ -1280,20 +1252,57 @@ export async function fleeToSafety(
           if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
           return null;
         });
-        if (nav?.reached) {
-          hopMoved = true;
-          break;
-        }
+        if (nav?.reached) return true;
         const afterHop = await ctx.client.getSelf(ctx.signal).catch(() => null);
-        const moved = afterHop?.position
-          ? (worldDistance(self.position, afterHop.position) ?? 0)
-          : 0;
-        if (moved >= MIN_FLEE_HOP_PROGRESS_M) {
-          hopMoved = true;
-          break;
+        if (
+          !afterHop?.position ||
+          afterHop.health <= 0 ||
+          didTeleportFromStart(afterHop.position)
+        ) {
+          return false;
+        }
+        if ((worldDistance(hopStartPos, afterHop.position) ?? 0) >= MIN_FLEE_HOP_PROGRESS_M) {
+          return true;
         }
       }
-      if (!hopMoved) break;
+      return false;
+    };
+
+    if (indoor) {
+      const candidates: Array<{
+        cellId: number;
+        pos: LiveApiSchemas["WorldPosition"];
+        score: number;
+      }> = [];
+      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+      if (topology) {
+        const selfCell = toUint32(hopStartPos.landblockId);
+        for (const cell of topology.cells) {
+          const cid = toUint32(cell.cellId);
+          if (cid === selfCell || triedIndoorCellIds.has(cid)) continue;
+          if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > 3.5) continue;
+          const pos = resolveCellFloorPosition(cell);
+          if ((worldDistance(hopStartPos, pos) ?? 0) < 6.0) continue;
+          const minThreat = nearbyThreats.reduce(
+            (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
+            99,
+          );
+          candidates.push({ cellId: cid, pos, score: minThreat });
+        }
+        candidates.sort((a, b) => b.score - a.score);
+      }
+      const selected = candidates.slice(0, 3);
+      if (selected.length === 0 || !(await tryFleeTargets(selected, 2.0))) {
+        break;
+      }
+    } else {
+      const repellers = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
+      const escapeTargets = FLEE_HEADING_OFFSETS_RAD.map((angleOffset) => ({
+        pos: chooseFleeDestination(hopStartPos, repellers, hopDistanceM, angleOffset),
+      }));
+      if (!(await tryFleeTargets(escapeTargets, 12.0))) {
+        break;
+      }
     }
   }
 

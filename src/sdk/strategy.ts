@@ -509,16 +509,23 @@ const WEAPON_COMBAT_SKILLS = new Set<string>([
 
 const BUFF_MAGIC_SCHOOLS = new Set<string>(["creatureenchantment", "itemenchantment", "lifemagic"]);
 
+/** Warn when cast self-buffs drop below this remaining duration (seconds). */
+export const MIN_BUFF_REMAINING_SECONDS = 600;
+/** Upper bound (seconds) separating normal cast buffs from multi-hour/permanent buff gems (e.g. Blackmoor's Favor). */
+const MAX_CAST_BUFF_DURATION_SECONDS = 6 * 3_600;
+
 /**
- * Inspect equipped weapons/shields, active Vitae, and trained magic buff schools against
- * `/v1/self/sheet` (and optional `knownSpells`) to emit concise, high-signal survival warnings
- * on `./bot snapshot` (empty array when nothing is misconfigured).
+ * Inspect equipped weapons/shields, active Vitae, trained magic buff schools, and active buff
+ * timers against `/v1/self/sheet` (plus optional `knownSpells` and `enchantments`) to emit
+ * concise, high-signal survival warnings on `./bot snapshot` (empty array when nothing is
+ * misconfigured).
  */
 export function detectEquipmentSkillWarnings(
   sheet: LiveApiSchemas["CharacterSheetView"] | null,
   equipment: LiveApiSchemas["EquipmentView"] | null,
   detailsByGuid: ReadonlyMap<number, LiveApiSchemas["EntityDetail"]>,
   knownSpells?: readonly LiveApiSchemas["SpellDefinitionView"][] | null,
+  enchantments?: LiveApiSchemas["ResolvedEnchantments"] | null,
 ): string[] {
   if (!sheet) return [];
   const warnings: string[] = [];
@@ -571,6 +578,38 @@ export function detectEquipmentSkillWarnings(
         warnings.push(
           `Trained ${st.skillType} (${st.current}) has 0 known spells — buy & scribe scrolls before dangerous dungeons.`,
         );
+      }
+    }
+    const knowsBuffSpell = knownSpells.some(
+      (sp) =>
+        sp.isBeneficial &&
+        typeof sp.duration === "number" &&
+        sp.duration >= 60 &&
+        BUFF_MAGIC_SCHOOLS.has(normalizeStatKey(sp.school)),
+    );
+    if (enchantments && knowsBuffSpell) {
+      // Exclude permanent/long-duration buff gems (>= 6h remaining, e.g. Blackmoor's Favor) and
+      // 0s item-bound passive enchantments so we accurately track cast buff timers.
+      const castBuffDurations = enchantments.instances.flatMap((inst) => {
+        const rem = inst.remainingSeconds;
+        return inst.kind === "beneficial" &&
+          typeof rem === "number" &&
+          rem > 0 &&
+          rem < MAX_CAST_BUFF_DURATION_SECONDS
+          ? [rem]
+          : [];
+      });
+      if (castBuffDurations.length === 0) {
+        warnings.push(
+          "No active cast buffs despite known buff spells — run ./bot run buff before entering dangerous zones or hostile villages.",
+        );
+      } else {
+        const soonestSec = Math.min(...castBuffDurations);
+        if (soonestSec < MIN_BUFF_REMAINING_SECONDS) {
+          warnings.push(
+            `Active buff expiring in ${Math.max(1, Math.round(soonestSec / 60))}m — refresh buffs before entering dangerous zones or hostile villages.`,
+          );
+        }
       }
     }
   }

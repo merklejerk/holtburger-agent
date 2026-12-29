@@ -221,7 +221,13 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
       if (detail) weaponDetails.set(item.guid >>> 0, detail);
     }),
   );
-  const warnings = detectEquipmentSkillWarnings(sheet, equipment, weaponDetails, knownSpells);
+  const warnings = detectEquipmentSkillWarnings(
+    sheet,
+    equipment,
+    weaponDetails,
+    knownSpells,
+    enchantments,
+  );
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
@@ -937,7 +943,13 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           }
         }
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
-        const warnings = detectEquipmentSkillWarnings(sheet, equipment, eqDetailMap, knownSpells);
+        const warnings = detectEquipmentSkillWarnings(
+          sheet,
+          equipment,
+          eqDetailMap,
+          knownSpells,
+          enchantments,
+        );
 
         sendJson(res, 200, {
           identity,

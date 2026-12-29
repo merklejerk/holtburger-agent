@@ -289,7 +289,7 @@ describe("evaluateSurvivalReflex", () => {
       expect(expired.reason).toBe("heal");
       expect(expired.item.guid).toBe(801);
     }
-    // With HP/stamina healthy and mana backed off, mana potion is suppressed until expiry.
+    // With HP/stamina healthy and no caster equipped, melee characters do not burn mana potions.
     const lowManaOnly = {
       health: 200,
       healthMax: 200,
@@ -298,12 +298,17 @@ describe("evaluateSurvivalReflex", () => {
       mana: 20,
       manaMax: 200,
     };
-    expect(evaluateSurvivalReflex(lowManaOnly, resources, DEFAULT_SURVIVAL_CONFIG, now).kind).toBe(
-      "none",
-    );
+    expect(
+      evaluateSurvivalReflex(lowManaOnly, resources, DEFAULT_SURVIVAL_CONFIG, now + 6_000).kind,
+    ).toBe("none");
+    // With a caster equipped, mana potion is suppressed until backoff expires, then fires.
+    const casterResources: SurvivalResources = { ...resources, hasCasterEquipped: true };
+    expect(
+      evaluateSurvivalReflex(lowManaOnly, casterResources, DEFAULT_SURVIVAL_CONFIG, now).kind,
+    ).toBe("none");
     const manaAfter = evaluateSurvivalReflex(
       lowManaOnly,
-      resources,
+      casterResources,
       DEFAULT_SURVIVAL_CONFIG,
       now + 6_000,
     );
@@ -490,5 +495,90 @@ describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
     expect((await runSurvivalReflex(ctx, stamLowSelf, resources)).acted).toBe(true);
     expect((await runSurvivalReflex(ctx, stamLowSelf, resources)).acted).toBe(false);
     expect(command).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers stamina before burning another kit at <=25% stamina, and prefers zero-stamina health potion at critical HP", () => {
+    const resources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: makeInventoryItem({
+        guid: 801,
+        name: "Adept Healing Kit",
+        category: "healing_kit",
+      }),
+      healthPotion: makeInventoryItem({
+        guid: 802,
+        name: "Potion of Healing",
+        category: "consumable",
+      }),
+      manaPotion: null,
+      staminaPotion: makeInventoryItem({
+        guid: 803,
+        name: "Stamina Tincture",
+        category: "consumable",
+      }),
+      hasCasterEquipped: false,
+    };
+
+    // Moderate low HP (54%) + collapsing stamina (20%) -> drink Stamina Tincture before next kit.
+    const midHpLowStam = evaluateSurvivalReflex(
+      { health: 108, healthMax: 200, stamina: 40, staminaMax: 200, mana: 100, manaMax: 100 },
+      resources,
+    );
+    expect(midHpLowStam.kind).toBe("use-consumable");
+    if (midHpLowStam.kind === "use-consumable") {
+      expect(midHpLowStam.reason).toBe("stamina");
+      expect(midHpLowStam.item.guid).toBe(803);
+    }
+
+    // Critical HP (24%) + collapsing stamina (16%) -> drink zero-stamina Potion of Healing first.
+    const critHpLowStam = evaluateSurvivalReflex(
+      { health: 48, healthMax: 200, stamina: 32, staminaMax: 200, mana: 100, manaMax: 100 },
+      resources,
+    );
+    expect(critHpLowStam.kind).toBe("use-consumable");
+    if (critHpLowStam.kind === "use-consumable") {
+      expect(critHpLowStam.reason).toBe("heal");
+      expect(critHpLowStam.item.guid).toBe(802);
+    }
+  });
+
+  it("ignores rejected/aborted healing-kit outcomes instead of logging false uses during portal transitions", async () => {
+    const command = vi.fn().mockResolvedValue({
+      accepted: true,
+      outcome: {
+        kind: "item-use",
+        completion: {
+          kind: "rejected",
+          reason: "The originating character is no longer in the world.",
+        },
+      },
+    });
+    const beat = vi.fn();
+    const ctx = makeTaskContext({ client: { command } });
+    ctx.beat = beat;
+    const resources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: makeInventoryItem({
+        guid: 810,
+        name: "Adept Healing Kit",
+        category: "healing_kit",
+      }),
+      healthPotion: null,
+      manaPotion: null,
+      staminaPotion: null,
+      hasCasterEquipped: false,
+    };
+
+    const res = await runSurvivalReflex(
+      ctx,
+      makeSelfView({ health: 80, healthMax: 200, stamina: 200, staminaMax: 200 }),
+      resources,
+    );
+    expect(res.acted).toBe(false);
+    expect(beat).not.toHaveBeenCalled();
   });
 });

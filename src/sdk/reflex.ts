@@ -31,7 +31,7 @@ export const DEFAULT_SURVIVAL_CONFIG: SurvivalConfig = {
  */
 export const SPRINT_SURVIVAL_CONFIG: SurvivalConfig = {
   healThreshold: 0.65,
-  manaThreshold: 0.15,
+  manaThreshold: 0,
   staminaThreshold: 0.3,
   safeHealthForManaConversion: 0.85,
 };
@@ -282,9 +282,13 @@ function isConsumableBackedOff(
   );
 }
 
+/** Fraction of max stamina at or below which we drink stamina / cast Revitalize before burning another healing kit (prevents draining straight to 0 stamina where MeleeD drops to 0). */
+export const STAMINA_BEFORE_KIT_FRACTION = 0.25;
+
 /**
  * Pure survival preemption decision evaluated at the top of real-time task ticks.
- * Priority order: emergency health -> stamina -> mana.
+ * Priority order: emergency health -> stamina -> mana (with low-stamina preemption ahead of
+ * stamina-draining healing kits so MeleeD never collapses to 0 under sustained HP pressure).
  */
 export function evaluateSurvivalReflex(
   self: Pick<
@@ -304,32 +308,7 @@ export function evaluateSurvivalReflex(
     nowMs < resources.fullHealthAt.untilMs &&
     self.health >= resources.fullHealthAt.value;
 
-  if (hpFrac < config.healThreshold && !fullHealthSuppressed) {
-    const healSpell = resources.hasCasterEquipped
-      ? pickAffordableSpell(resources.healSelfSpell, resources.healSelfFallbacks, self.mana)
-      : null;
-    if (healSpell) {
-      return { kind: "cast-self-spell", spell: healSpell, reason: "heal" };
-    }
-    // Prefer carried healing kits when stamina allows (higher HP yield than vendor 25-HP potions
-    // for trained Healing characters). Healing kits cost stamina and deterministically fail
-    // ("You're Exhausted!") at 0 stamina, so fall back to health potions when exhausted so we don't
-    // deadlock in an exhaustion loop. When stamina is sufficient, kits retry RNG fails immediately.
-    const hasKitStamina = self.staminaMax <= 0 || self.stamina >= MIN_STAMINA_FOR_HEALING_KIT;
-    if (resources.healingKit && hasKitStamina) {
-      return { kind: "use-item-on-self", item: resources.healingKit, reason: "heal" };
-    }
-    if (
-      resources.healthPotion &&
-      !isConsumableBackedOff(resources, "heal", resources.healthPotion, nowMs)
-    ) {
-      return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
-    }
-  }
-
-  if (stamFrac < config.staminaThreshold) {
-    const stamUnblocksKit =
-      resources.healingKit !== null && self.stamina < MIN_STAMINA_FOR_HEALING_KIT;
+  const pickStaminaAction = (): SurvivalDecision | null => {
     const stamSpell = resources.hasCasterEquipped
       ? pickAffordableSpell(
           resources.revitalizeSelfSpell,
@@ -346,16 +325,65 @@ export function evaluateSurvivalReflex(
       resources.staminaPotion,
       nowMs,
     );
-    // At critical HP with no heal available, don't preempt fighting/fleeing to eat stamina food.
-    const criticalWithoutHeal = hpFrac < 0.35 && !stamUnblocksKit;
-    if (resources.staminaPotion && !staminaSuppressed && !criticalWithoutHeal) {
+    if (resources.staminaPotion && !staminaSuppressed) {
       return { kind: "use-consumable", item: resources.staminaPotion, reason: "stamina" };
+    }
+    return null;
+  };
+
+  if (hpFrac < config.healThreshold && !fullHealthSuppressed) {
+    const healSpell = resources.hasCasterEquipped
+      ? pickAffordableSpell(resources.healSelfSpell, resources.healSelfFallbacks, self.mana)
+      : null;
+    if (healSpell) {
+      return { kind: "cast-self-spell", spell: healSpell, reason: "heal" };
+    }
+    // At critical HP with low stamina, prefer zero-stamina health potions before burning our
+    // remaining Melee Defense stamina on a healing kit.
+    const healthPotionReady =
+      resources.healthPotion !== null &&
+      !isConsumableBackedOff(resources, "heal", resources.healthPotion, nowMs);
+    const stamLow = self.staminaMax > 0 && stamFrac <= STAMINA_BEFORE_KIT_FRACTION;
+    if (stamLow && hpFrac < 0.45 && healthPotionReady && resources.healthPotion) {
+      return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
+    }
+    // When HP is not immediately fatal but stamina is collapsing, recover stamina before the next
+    // stamina-draining healing kit so sustained HP pressure doesn't starve MeleeD down to 0.
+    if (stamLow && hpFrac >= 0.45) {
+      const stamAction = pickStaminaAction();
+      if (stamAction) return stamAction;
+    }
+    // Prefer carried healing kits when stamina allows (higher HP yield than vendor 25-HP potions
+    // for trained Healing characters). Healing kits cost stamina and deterministically fail
+    // ("You're Exhausted!") at 0 stamina, so fall back to health potions when exhausted so we don't
+    // deadlock in an exhaustion loop. When stamina is sufficient, kits retry RNG fails immediately.
+    const hasKitStamina = self.staminaMax <= 0 || self.stamina >= MIN_STAMINA_FOR_HEALING_KIT;
+    if (resources.healingKit && hasKitStamina) {
+      return { kind: "use-item-on-self", item: resources.healingKit, reason: "heal" };
+    }
+    if (healthPotionReady && resources.healthPotion) {
+      return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
     }
   }
 
-  if (manaFrac < config.manaThreshold && hpFrac >= config.safeHealthForManaConversion) {
+  if (stamFrac < config.staminaThreshold) {
+    const stamUnblocksKit =
+      resources.healingKit !== null && self.stamina < MIN_STAMINA_FOR_HEALING_KIT;
+    // At critical HP with no heal available, don't preempt fighting/fleeing to eat stamina food.
+    const criticalWithoutHeal = hpFrac < 0.35 && !stamUnblocksKit;
+    if (!criticalWithoutHeal) {
+      const stamAction = pickStaminaAction();
+      if (stamAction) return stamAction;
+    }
+  }
+
+  if (
+    resources.hasCasterEquipped &&
+    manaFrac < config.manaThreshold &&
+    hpFrac >= config.safeHealthForManaConversion
+  ) {
     const manaSpell =
-      resources.hasCasterEquipped && stamFrac >= 0.4
+      stamFrac >= 0.4
         ? pickAffordableSpell(
             resources.staminaToManaSpell,
             resources.staminaToManaFallbacks,
@@ -562,13 +590,15 @@ export async function runSurvivalReflex(
           ctx.signal,
         );
         if (!res.accepted) return { acted: false };
-        if (
-          res.outcome?.kind === "item-use" &&
-          res.outcome.completion.kind === "completed" &&
-          res.outcome.completion.weenieError === "IsAtFullHealth"
-        ) {
-          resources.fullHealthAt = { value: self.health, untilMs: Date.now() + 30_000 };
-          return { acted: false };
+        if (res.outcome?.kind === "item-use") {
+          const completion = res.outcome.completion;
+          if (completion.kind !== "completed") {
+            return { acted: false };
+          }
+          if (completion.weenieError === "IsAtFullHealth") {
+            resources.fullHealthAt = { value: self.health, untilMs: Date.now() + 30_000 };
+            return { acted: false };
+          }
         }
         const action = `used ${decision.item.name}`;
         emitReflexBeat(action);

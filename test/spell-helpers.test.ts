@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   computeComponentShortfalls,
@@ -9,8 +9,8 @@ import {
   getOwnedInventoryItems,
   highestPowerPerCategory,
 } from "../src/sdk/spell-helpers.js";
-import { selectCandidateBuffs } from "../src/tasks/buff.js";
-import { makeInventoryItem, makeSpellDef } from "./helpers.js";
+import buffTask, { selectCandidateBuffs } from "../src/tasks/buff.js";
+import { makeInventoryItem, makeSelfView, makeSpellDef, makeTaskContext } from "./helpers.js";
 
 function makeSpell(
   id: number,
@@ -298,5 +298,102 @@ describe("spell-helpers", () => {
       explicitTerms: [],
     });
     expect(other.map((s) => s.id)).toEqual([]);
+  });
+
+  it("swaps to a backpack Casting Stein before mana refill and restores a two-handed weapon afterward", async () => {
+    let equippedWand = false;
+    let mana = 10;
+    const combatMode = (): LiveApiSchemas["SelfView"]["combatMode"] =>
+      equippedWand ? "magic" : "melee";
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+
+    const buffSpell = makeSpellDef({
+      id: 42,
+      name: "Two Handed Combat Mastery Self IV",
+      school: "CreatureEnchantment",
+      category: 901,
+      power: 150,
+      baseMana: 40,
+      duration: 1800,
+      isBeneficial: true,
+      castingRoute: "self-target",
+    });
+    const steinItem = makeInventoryItem({
+      guid: 9001,
+      name: "Casting Stein",
+      category: "wand",
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            guid: 100,
+            combatMode: combatMode(),
+            health: 200,
+            healthMax: 200,
+            stamina: 200,
+            staminaMax: 200,
+            mana,
+            manaMax: 200,
+          }),
+        ),
+        getSpells: vi.fn(async () => [buffSpell]),
+        getEnchantments: vi.fn(async () => ({ cooldowns: [], groups: [], instances: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" as const },
+          containers: [
+            {
+              guid: 1,
+              name: "Main Pack",
+              itemCapacity: 102,
+              pendingItemCount: 0,
+              items: [steinItem],
+            },
+          ],
+        })),
+        getEquipment: vi.fn(async () => ({
+          items: [{ guid: 8001, name: "Flaming Nodachi", slots: ["two-handed"] }],
+        })),
+        getSelfSheet: vi.fn(async () => null),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          if (cmd.kind === "set-combat-mode") {
+            const matched = cmd.mode === "magic" ? equippedWand : true;
+            return {
+              accepted: true,
+              settled: true,
+              timedOut: false,
+              outcome: { kind: "combat-mode" as const, mode: combatMode(), matched },
+            };
+          }
+          if (cmd.kind === "inventory" && cmd.item === 9001) {
+            equippedWand = true;
+            return { accepted: true, settled: true, timedOut: false, outcome: null };
+          }
+          if (cmd.kind === "use-item" && cmd.source === 9001) {
+            mana = 150;
+            return { accepted: true, settled: true, timedOut: false, outcome: null };
+          }
+          return { accepted: true, settled: true, timedOut: false, outcome: null };
+        }),
+      },
+    });
+    ctx.sleep = vi.fn(async () => {});
+    ctx.sayLocal = vi.fn(async () => {});
+
+    const res = await buffTask.run(ctx, { profile: "full" });
+    expect(res.data?.castCount).toBe(1);
+    // Must equip Casting Stein, use it for mana (no rest-posture needed), cast buff, then re-equip Nodachi.
+    expect(commands.some((c) => c.kind === "set-rest-posture")).toBe(false);
+    const equipSteinIdx = commands.findIndex((c) => c.kind === "inventory" && c.item === 9001);
+    const useSteinIdx = commands.findIndex((c) => c.kind === "use-item" && c.source === 9001);
+    const castIdx = commands.findIndex((c) => c.kind === "cast-spell" && c.spellId === 42);
+    const restoreNodachiIdx = commands.findIndex((c) => c.kind === "inventory" && c.item === 8001);
+    expect(equipSteinIdx).toBeGreaterThanOrEqual(0);
+    expect(useSteinIdx).toBeGreaterThan(equipSteinIdx);
+    expect(castIdx).toBeGreaterThan(useSteinIdx);
+    expect(restoreNodachiIdx).toBeGreaterThan(castIdx);
   });
 });
