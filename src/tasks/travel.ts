@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
+  BotPausedError,
   type CombatPosture,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
@@ -314,6 +315,46 @@ async function finalizeLootOwn(
   };
 }
 
+export type WorldPickupResult = { picked: true } | { picked: false; error: string };
+
+/**
+ * Pick up a loose ground entity into inventory (`inventory` `pickup` with `container: null`).
+ * Unlike `use-entity` (which maps 1:1 to AC wire `Use` and reads/activates objects in place),
+ * this transfers the item directly and reports failure loudly rather than swallowing errors.
+ */
+export async function pickupWorldEntity(
+  ctx: TaskContext,
+  target: Pick<LiveApiSchemas["EntitySummary"], "guid">,
+): Promise<WorldPickupResult> {
+  try {
+    const res = await ctx.client.command(
+      { kind: "inventory", item: target.guid, target: { kind: "pickup", container: null } },
+      { until: "settled", timeoutMs: 6_000 },
+      ctx.signal,
+    );
+    const invOutcome = res.outcome?.kind === "inventory" ? res.outcome : null;
+    if (invOutcome?.settledBy === "rejected") {
+      return { picked: false, error: invOutcome.error ?? "rejected" };
+    }
+    if (res.timedOut) {
+      return { picked: false, error: "timed out" };
+    }
+    if (!res.accepted) {
+      return { picked: false, error: "command not accepted" };
+    }
+    return { picked: true };
+  } catch (err) {
+    if (
+      err instanceof PausedInterruptedError ||
+      err instanceof BotPausedError ||
+      ctx.signal.aborted
+    ) {
+      throw err;
+    }
+    return { picked: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function runTraverseAndFinalize(
   ctx: TaskContext,
   destinations: readonly LiveApiSchemas["WorldPosition"][],
@@ -519,7 +560,7 @@ export async function tryCastPortalRecall(
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|pickup|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
@@ -817,11 +858,20 @@ export default defineTask({
                 res,
               );
             }
-            let lootNote = "";
-            if (thenArg === "loot") {
+            let actionNote = "";
+            let extraData: Record<string, unknown> = {};
+            if (thenArg === "pickup") {
+              const pickupRes = await pickupWorldEntity(ctx, target);
+              actionNote = pickupRes.picked
+                ? ` (picked up ${target.name})`
+                : ` (pickup failed: ${pickupRes.error})`;
+              extraData = pickupRes.picked
+                ? { pickedUp: true }
+                : { pickedUp: false, pickupError: pickupRes.error };
+            } else if (thenArg === "loot") {
               const lootRes = await openAndLootWorldContainer(ctx, target.guid, target.name);
               if (!lootRes.opened) {
-                lootNote = lootRes.locked
+                actionNote = lootRes.locked
                   ? " (locked)"
                   : lootRes.error
                     ? ` (failed to open: ${lootRes.error})`
@@ -829,7 +879,7 @@ export default defineTask({
               } else {
                 const pickedSummary =
                   lootRes.pickedNames.length > 0 ? `: ${lootRes.pickedNames.join(", ")}` : "";
-                lootNote = ` (looted ${lootRes.itemsLooted} item(s)${pickedSummary})`;
+                actionNote = ` (looted ${lootRes.itemsLooted} item(s)${pickedSummary})`;
               }
             } else if (thenArg === "open" || thenArg === "use") {
               await ctx.client
@@ -841,10 +891,16 @@ export default defineTask({
                 .catch(() => null);
             }
             ctx.hud.setProgress([
-              `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}${lootNote}`,
+              `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}${actionNote}`,
             ]);
             const outcome = formatTraverseOutcome(formatEntityTag(target.name, target.guid), res);
-            return lootNote ? { ...outcome, summary: `${outcome.summary}${lootNote}` } : outcome;
+            const mergedData =
+              Object.keys(extraData).length > 0 ? { ...outcome.data, ...extraData } : outcome.data;
+            return {
+              ...outcome,
+              ...(actionNote ? { summary: `${outcome.summary}${actionNote}` } : {}),
+              ...(mergedData ? { data: mergedData } : {}),
+            };
           }
           return formatTraverseOutcome(
             res.reached ? formatEntityTag(target.name, target.guid) : target.name,

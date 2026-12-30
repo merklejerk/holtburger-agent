@@ -59,6 +59,53 @@ describe("buff selectCandidateBuffs", () => {
       "Incantation of Two Handed Weapon Mastery Self",
     ]);
   });
+
+  it("includes Impenetrability in full self-buff profile even when castingRoute is selected-target", () => {
+    const spells = [
+      makeSpellDef({
+        id: 1484,
+        name: "Impenetrability IV",
+        school: "Item Enchantment",
+        isBeneficial: true,
+        duration: 1800,
+        castingRoute: "selected-target",
+        category: 115,
+        power: 150,
+      }),
+      makeSpellDef({
+        id: 1614,
+        name: "Blood Drinker IV",
+        school: "Item Enchantment",
+        isBeneficial: true,
+        duration: 1800,
+        castingRoute: "selected-target",
+        category: 154,
+        power: 150,
+      }),
+    ];
+
+    expect(
+      selectCandidateBuffs(spells, {
+        isOtherTarget: false,
+        profile: "full",
+        explicitTerms: [],
+      }).map((s) => s.name),
+    ).toEqual(["Impenetrability IV"]);
+    expect(
+      selectCandidateBuffs(spells, {
+        isOtherTarget: false,
+        profile: "basic",
+        explicitTerms: [],
+      }),
+    ).toEqual([]);
+    expect(
+      selectCandidateBuffs(spells, {
+        isOtherTarget: true,
+        profile: "full",
+        explicitTerms: [],
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("buff task cast retries", () => {

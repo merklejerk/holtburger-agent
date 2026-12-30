@@ -224,6 +224,7 @@ async function main(): Promise<void> {
     reason: SreTriggerReason,
     detail: string,
     now: number,
+    reviewSinceTs: number,
     sreReasons: string[] = [],
   ): void => {
     const sessionFile = sessionLog.getStatus().filePath;
@@ -234,7 +235,7 @@ async function main(): Promise<void> {
       source: { kind: "system" },
       reason,
       detail,
-      lastReviewedTs: lastSreReviewedTs,
+      lastReviewedTs: reviewSinceTs,
       sessionFile,
       worktreePath,
       ...(sreReasons.length > 0 ? { sreReasons } : {}),
@@ -243,7 +244,7 @@ async function main(): Promise<void> {
         detail,
         sessionFile,
         worktreePath,
-        lastReviewedTs: lastSreReviewedTs,
+        lastReviewedTs: reviewSinceTs,
         sreReasons,
       }),
     });
@@ -383,22 +384,24 @@ async function main(): Promise<void> {
               const logChanged = fileSig !== null && fileSig !== lastSreLogSig;
               if (logChanged || cadenceDue) {
                 lastSreLogSig = fileSig;
+                const reviewSinceTs = lastSreReviewedTs;
                 const digest = buildSessionDigest(
-                  readSessionJsonlEvents([sessionFile], lastSreReviewedTs),
-                  lastSreReviewedTs,
+                  readSessionJsonlEvents([sessionFile], reviewSinceTs),
+                  reviewSinceTs,
                 );
                 // Advance strictly past `latestTs` (`+ 1`) because `readSessionJsonlEvents` uses
                 // inclusive `parsed.ts >= sinceTs`; otherwise a single spike event re-triggers forever.
                 const nextReviewedTs =
                   digest.window.latestTs > 0
-                    ? Math.max(lastSreReviewedTs, digest.window.latestTs + 1)
-                    : Math.max(lastSreReviewedTs, now);
+                    ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
+                    : Math.max(reviewSinceTs, now);
                 if (digest.shouldTriggerSre && sinceLastSre >= SRE_SPIKE_COOLDOWN_MS) {
                   lastSreReviewedTs = nextReviewedTs;
                   pushSreCheckin(
                     "anomaly-spike",
                     `Detected repeated harness/API anomalies: ${digest.sreReasons.join("; ")}`,
                     now,
+                    reviewSinceTs,
                     digest.sreReasons,
                   );
                 } else if (cadenceDue) {
@@ -407,6 +410,7 @@ async function main(): Promise<void> {
                     "cadence",
                     `Periodic ${Math.round(sreCadenceMs / 60_000)}m SRE health & repro ledger check-in due`,
                     now,
+                    reviewSinceTs,
                     digest.sreReasons,
                   );
                 }

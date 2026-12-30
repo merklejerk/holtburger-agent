@@ -12,6 +12,8 @@ import {
   buildLoadoutDigest,
   buildSessionDigest,
   findMissingArmorCoverage,
+  formatHighBurdenWarning,
+  MAX_MAIN_PACK_SLOTS,
   readSessionJsonlEvents,
 } from "../sdk/audit.js";
 import type { LiveApiClient } from "../sdk/client.js";
@@ -23,7 +25,13 @@ import {
   PORTAL_TIE_SPELL_SLOTS,
   recordPortalTie,
 } from "../sdk/portal-ties.js";
-import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
+import {
+  formatHexId,
+  isIndoorLandblock,
+  landblockBlock,
+  parseUint32Id,
+  toUint32,
+} from "../sdk/spatial.js";
 import {
   buildSreBrief,
   checkDaemonStaleness,
@@ -266,6 +274,10 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
       `Uncovered armor slot(s): ${missingCoverage.join(", ")} — equip armor before fighting lethal mobs.`,
     );
   }
+  const burdenWarning = formatHighBurdenWarning(self?.burden);
+  if (burdenWarning) {
+    warnings.push(burdenWarning);
+  }
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
@@ -372,6 +384,18 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
 
   if (full) {
     const inventory = await deps.client.getInventory().catch(() => null);
+    if (inventory && selfGuid !== null) {
+      const mainPack = inventory.containers.find((c) => toUint32(c.guid) === toUint32(selfGuid));
+      if (mainPack) {
+        const usedSlots = mainPack.items.filter((i) => i.category !== "container").length;
+        if (usedSlots >= MAX_MAIN_PACK_SLOTS) {
+          warnings.push(
+            `Pack0 full/overflow: ${usedSlots}/${MAX_MAIN_PACK_SLOTS} non-container slots — vendor clutter or compact Pyreals into Trade Notes.`,
+          );
+          snapshot.warnings = warnings;
+        }
+      }
+    }
     snapshot.inventory = inventory;
     snapshot.equipment = equipment;
     snapshot.enchantments = enchantments;

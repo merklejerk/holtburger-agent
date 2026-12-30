@@ -54,7 +54,9 @@ export function buildSreBrief(input: SreBriefInput): string {
     "",
     "Required steps:",
     "1. Read `SRE.md` for your exact engineering & knowledge-curation charter.",
-    "2. Run `./bot sre context` to inspect the deterministic `sessionDigest` (grouped anomalies + repro tuples) and existing `h3dRepros` ledger.",
+    "2. Run `./bot sre context" +
+      (input.lastReviewedTs > 0 ? ` --since ${input.lastReviewedTs}` : "") +
+      "` to inspect the deterministic `sessionDigest` (grouped anomalies + repro tuples) and existing `h3dRepros` ledger.",
     "3. Diagnose root causes AND check for operational inefficiencies/Tactical mistakes empirically (check code + targeted raw JSONL lines around repro timestamps, skipped loot logs, repeated manual `./bot cmd` workarounds, and missing `snapshot` warnings — never guess).",
     "4. Classify each issue by layer:",
     "   - Harness bug (`src/sdk/`, `src/tasks/`, `src/daemon/`, `test/`): patch cleanly inside the worktree.",

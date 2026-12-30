@@ -40,6 +40,7 @@ const FULL_BUFF_PATTERNS = [
   /\b(acid|bludgeoning|cold|fire|lightning|piercing|slashing) protection\b/i,
   /\binvulnerability\b/i,
   /\bimpregnability\b/i,
+  /\bimpenetrability\b/i,
   /\bmagic resistance\b/i,
   /\b(war magic|void magic|life magic|creature enchantment|item enchantment|mana conversion) mastery\b/i,
   /\b(two handed (?:combat|weapon)|dirty fighting|(?:heavy|light|finesse) weapons?|missile weapons?|unarmed combat|melee defense|missile defense|magic defense) mastery\b/i,
@@ -111,11 +112,12 @@ export function selectCandidateBuffs(
     if (!PLAYER_BUFF_SCHOOLS.has(schoolKey)) {
       return false;
     }
-    // Item Enchantment `selected-target` spells target equipment items, never player GUIDs.
-    // Only `self-target` Item Enchantment auras apply directly to the caster.
+    // Item Enchantment `selected-target` spells target equipment items, never player GUIDs —
+    // except `Impenetrability`, which buffs all equipped armor when cast on self.
+    const isSelfImpenetrability = !options.isOtherTarget && /\bimpenetrability\b/i.test(spell.name);
     if (
       schoolKey === "itemenchantment" &&
-      (options.isOtherTarget || spell.castingRoute !== "self-target")
+      (options.isOtherTarget || (spell.castingRoute !== "self-target" && !isSelfImpenetrability))
     ) {
       return false;
     }

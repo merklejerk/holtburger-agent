@@ -194,7 +194,7 @@ describe("spell-helpers", () => {
     expect(filterSpellsBySkill([castable, tooHigh], levels).map((s) => s.id)).toEqual([1]);
   });
 
-  it("filters buff profiles cleanly: keeps self-target ItemEnchantment auras on self, excludes item-targeted spells and ally item buffs", () => {
+  it("filters buff profiles cleanly: keeps self-target ItemEnchantment auras and self Impenetrability on full, excludes other item-targeted spells and ally item buffs", () => {
     const spells = [
       makeSpellDef({
         id: 1,
@@ -290,7 +290,7 @@ describe("spell-helpers", () => {
       profile: "full",
       explicitTerms: [],
     });
-    expect(full.map((s) => s.id)).toEqual([8, 2, 1]);
+    expect(full.map((s) => s.id)).toEqual([8, 6, 2, 1]);
 
     const other = selectCandidateBuffs(spells, {
       isOtherTarget: true,

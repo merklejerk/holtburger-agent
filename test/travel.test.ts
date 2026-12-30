@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import { PausedInterruptedError } from "../src/sdk/index.js";
 import { PORTAL_RECALL_SPELL_IDS, type PortalTiesDocument } from "../src/sdk/portal-ties.js";
 import {
+  pickupWorldEntity,
   resolveIndoorCellDestination,
   resolveTravelEntityTarget,
   selectTownNetworkWingAnchors,
@@ -247,5 +249,82 @@ describe("tryCastPortalRecall", () => {
       label: "Portal to Town Network",
       landblockId: 0x00070156,
     });
+  });
+});
+
+describe("pickupWorldEntity", () => {
+  const book = { guid: 0x80000a67 };
+
+  it("sends inventory pickup with null container and reports success", async () => {
+    const command = vi.fn(async () => ({
+      accepted: true,
+      settled: true,
+      timedOut: false,
+      outcome: { kind: "inventory", settledBy: "updated" },
+    }));
+    const ctx = makeTaskContext({ client: { command } });
+
+    const res = await pickupWorldEntity(ctx, book);
+    expect(command).toHaveBeenCalledWith(
+      { kind: "inventory", item: 0x80000a67, target: { kind: "pickup", container: null } },
+      { until: "settled", timeoutMs: 6_000 },
+      ctx.signal,
+    );
+    expect(res).toEqual({ picked: true });
+  });
+
+  it("reports server rejection, timeout, and command errors without swallowing them", async () => {
+    const rejectedCtx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          outcome: { kind: "inventory", settledBy: "rejected", error: "Too heavy" },
+        })),
+      },
+    });
+    expect(await pickupWorldEntity(rejectedCtx, book)).toEqual({
+      picked: false,
+      error: "Too heavy",
+    });
+
+    const timeoutCtx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: false,
+          timedOut: true,
+          outcome: null,
+        })),
+      },
+    });
+    expect(await pickupWorldEntity(timeoutCtx, book)).toEqual({
+      picked: false,
+      error: "timed out",
+    });
+
+    const errorCtx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => {
+          throw new Error("404 entity not found");
+        }),
+      },
+    });
+    expect(await pickupWorldEntity(errorCtx, book)).toEqual({
+      picked: false,
+      error: "404 entity not found",
+    });
+  });
+
+  it("rethrows PausedInterruptedError so task loops can re-evaluate after resume", async () => {
+    const pausedCtx = makeTaskContext({
+      client: {
+        command: vi.fn(async () => {
+          throw new PausedInterruptedError(["user-command"]);
+        }),
+      },
+    });
+    await expect(pickupWorldEntity(pausedCtx, book)).rejects.toBeInstanceOf(PausedInterruptedError);
   });
 });

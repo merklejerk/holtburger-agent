@@ -5,6 +5,7 @@ import {
   buildSessionDigest,
   DEATH_DEDUPE_MS,
   EXPIRING_BUFF_THRESHOLD_SEC,
+  HIGH_BURDEN_WARNING_THRESHOLD,
   SRE_ANOMALY_SPIKE_THRESHOLD,
 } from "../src/sdk/audit.js";
 import type { StrategistGearDetail } from "../src/sdk/strategy.js";
@@ -209,6 +210,46 @@ describe("buildLoadoutDigest", () => {
     expect(digest.warnings.some((w) => w.includes("0-mana equipped enchanted item"))).toBe(true);
     expect(digest.warnings.some((w) => w.includes("Uncovered armor slot(s)"))).toBe(true);
   });
+
+  it("suppresses missingCoverage false positives when equipped armor is unappraised after reconnect", () => {
+    const withUnappraisedArmor = buildLoadoutDigest({
+      equipmentDetails: [
+        makeGear({
+          guid: 0x800016b1,
+          name: "Chainmail Shirt",
+          slots: ["chest-armor", "abdomen-armor", "upper-arm-armor"],
+          inspection: null,
+        }),
+        makeGear({
+          guid: 0x80006b95,
+          name: "Tetsubo Slugger",
+          slots: ["two-handed"],
+          inspection: null,
+        }),
+      ],
+    });
+    expect(withUnappraisedArmor.missingCoverage).toEqual([]);
+
+    // Unappraised weapons (e.g. `two-handed`, `main-hand`) must not masquerade as body armor.
+    const weaponOnly = buildLoadoutDigest({
+      equipmentDetails: [
+        makeGear({
+          guid: 0x80006b95,
+          name: "Tetsubo Slugger",
+          slots: ["two-handed"],
+          inspection: null,
+        }),
+      ],
+    });
+    expect(weaponOnly.missingCoverage).toHaveLength(9);
+  });
+
+  it("warns on high burden in buildLoadoutDigest", () => {
+    const digest = buildLoadoutDigest({
+      self: { burden: HIGH_BURDEN_WARNING_THRESHOLD },
+    });
+    expect(digest.warnings.some((w) => w.includes("High burden:"))).toBe(true);
+  });
 });
 
 describe("buildSessionDigest", () => {
@@ -319,5 +360,86 @@ describe("buildSessionDigest", () => {
     expect(digest.anomalies.counts.YoureTooBusy).toBe(1);
     expect(digest.shouldTriggerSre).toBe(true);
     expect(digest.sreReasons).toEqual([`${SRE_ANOMALY_SPIKE_THRESHOLD}x action-cancelled`]);
+  });
+
+  it("ignores reflex-induced ActionCancelled interrupts while still flagging real bursts and failures", () => {
+    const t0 = 3_000_000;
+    const events: Record<string, unknown>[] = [];
+    // Blocking heal interrupts (cancel followed ~1.6s later by reflex beat).
+    for (let i = 0; i < SRE_ANOMALY_SPIKE_THRESHOLD; i++) {
+      events.push(
+        {
+          ts: t0 + i * 30_000,
+          kind: "struggle",
+          category: "combat",
+          summary: "Attack interrupted: ActionCancelled",
+          details: { outcome: "interrupted", error: "ActionCancelled" },
+        },
+        {
+          ts: t0 + i * 30_000 + 1_600,
+          kind: "task-beat",
+          category: "reflex",
+          summary: "Survival reflex (heal): used Peerless Healing Kit",
+        },
+      );
+    }
+    // Non-blocking reflex beat immediately before its swing-cancel notification.
+    events.push(
+      {
+        ts: t0 + 120_000,
+        kind: "task-beat",
+        category: "reflex",
+        summary: "Survival reflex (heal): used Peerless Healing Kit",
+      },
+      {
+        ts: t0 + 120_200,
+        kind: "struggle",
+        category: "combat",
+        summary: "Attack interrupted: ActionCancelled",
+        details: { outcome: "interrupted", error: "ActionCancelled" },
+      },
+    );
+    expect(buildSessionDigest(events, t0).anomalies.counts["action-cancelled"] ?? 0).toBe(0);
+
+    // One reflex beat must not mask a real multi-cancel burst + outcome:"failed" event.
+    const realBurst: Record<string, unknown>[] = [
+      {
+        ts: t0,
+        kind: "struggle",
+        category: "combat",
+        summary: "Attack interrupted: ActionCancelled",
+        details: { outcome: "interrupted", error: "ActionCancelled" },
+      },
+      {
+        ts: t0 + 300,
+        kind: "struggle",
+        category: "combat",
+        summary: "Attack interrupted: ActionCancelled",
+        details: { outcome: "interrupted", error: "ActionCancelled" },
+      },
+      {
+        ts: t0 + 600,
+        kind: "struggle",
+        category: "combat",
+        summary: "Attack interrupted: ActionCancelled",
+        details: { outcome: "interrupted", error: "ActionCancelled" },
+      },
+      {
+        ts: t0 + 900,
+        kind: "task-beat",
+        category: "reflex",
+        summary: "Survival reflex (heal): used Peerless Healing Kit",
+      },
+      {
+        ts: t0 + 1_200,
+        kind: "struggle",
+        category: "combat",
+        summary: "Attack failed: ActionCancelled",
+        details: { outcome: "failed", error: "ActionCancelled" },
+      },
+    ];
+    const burstDigest = buildSessionDigest(realBurst, t0);
+    expect(burstDigest.anomalies.counts["action-cancelled"]).toBe(SRE_ANOMALY_SPIKE_THRESHOLD);
+    expect(burstDigest.shouldTriggerSre).toBe(true);
   });
 });

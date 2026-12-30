@@ -20,6 +20,23 @@ export const SRE_COMBAT_STALL_THRESHOLD = 2;
 
 /** Default dedupe window (ms) collapsing AC's paired `victim-notification` + `player-killed` death events. */
 export const DEATH_DEDUPE_MS = 3_000;
+/** Burden fraction at or above which snapshot and loadout audits warn about loot-cap pressure. */
+export const HIGH_BURDEN_WARNING_THRESHOLD = 0.85;
+/** Vanilla EoR main pack (`Pack0`) item capacity excluding side container slots. */
+export const MAX_MAIN_PACK_SLOTS = 102;
+/** Window (ms) matching an interrupted melee `ActionCancelled` ahead of a survival reflex beat. */
+const REFLEX_CANCEL_CORRELATION_MS = 5_000;
+/** Window (ms) matching an interrupted melee `ActionCancelled` right after a non-blocking reflex beat. */
+const REFLEX_CANCEL_POST_BEAT_MS = 1_500;
+
+/** Format a high-burden warning when `burden` reaches `HIGH_BURDEN_WARNING_THRESHOLD`. */
+export function formatHighBurdenWarning(burden: number | null | undefined): string | null {
+  if (typeof burden !== "number" || !Number.isFinite(burden)) return null;
+  if (burden < HIGH_BURDEN_WARNING_THRESHOLD) return null;
+  const pct = Math.round(burden * 100);
+  const thresholdPct = Math.round(HIGH_BURDEN_WARNING_THRESHOLD * 100);
+  return `High burden: ${pct}% (>=${thresholdPct}%) — loot rules may skip items; vendor clutter or compact Pyreals.`;
+}
 
 const ALL_RESISTANCE_ELEMENTS = [
   "acid",
@@ -363,18 +380,29 @@ export function checkItemRequirements(
   return { activable: missingReqs.length === 0, missingReqs };
 }
 
+const ARMOR_BODY_SLOT_RE =
+  /^(?:head|chest|abdomen|upper-?arms?|lower-?arms?|hands?|upper-?legs?|lower-?legs?|feet|foot)(?:-armor|-wear)$/i;
+
 /** Return core body armor slots not covered by any equipped armor item (empty when `items` is empty). */
 export function findMissingArmorCoverage(items: readonly InspectableItem[]): string[] {
   if (items.length === 0) return [];
   const covered = new Set<string>();
+  let hasUnappraisedBodyItem = false;
   for (const item of items) {
     const { unbuffed, effective } = readArmorLevels(item);
     const displayAl = unbuffed ?? effective;
-    if (displayAl === null || displayAl <= 0) continue;
+    if (displayAl === null || displayAl <= 0) {
+      if (displayAl === null && (item.slots ?? []).some((slot) => ARMOR_BODY_SLOT_RE.test(slot))) {
+        hasUnappraisedBodyItem = true;
+      }
+      continue;
+    }
     for (const slot of readCoverageSlots(item)) {
       covered.add(slot);
     }
   }
+  // Right after reconnect before appraisals populate, skip false-alarming all 9 slots.
+  if (covered.size === 0 && hasUnappraisedBodyItem) return [];
   return CORE_ARMOR_COVERAGE_SLOTS.filter((slot) => !covered.has(slot));
 }
 
@@ -447,6 +475,10 @@ export function buildLoadoutDigest(input: {
     current: typeof input.self?.burden === "number" ? Number(input.self.burden.toFixed(3)) : null,
     maxUnits: extractMaxBurdenUnits(input.sheet),
   };
+  const burdenWarning = formatHighBurdenWarning(input.self?.burden);
+  if (burdenWarning) {
+    warnings.push(burdenWarning);
+  }
 
   // Active protection coverage and expiring cast buffs (collapsed by category max remaining).
   const activeResistances = new Set<string>();
@@ -683,10 +715,25 @@ export function buildSessionDigest(
   let lastDeathTs: number | null = null;
   let overwhelmedAborts = 0;
   let kills = 0;
+  // Defer `outcome !== "failed"` combat ActionCancelled events briefly so intentional swing cancels
+  // caused by survival-reflex heals/spells do not trigger false SRE anomaly spikes.
+  const pendingActionCancels: { ts: number; summary: string; landblockId: string | null }[] = [];
+  let lastUnmatchedReflexTs: number | null = null;
+
+  const flushExpiredCancels = (nowTs: number | null): void => {
+    while (pendingActionCancels.length > 0) {
+      const head = pendingActionCancels[0];
+      if (!head) break;
+      if (nowTs !== null && nowTs - head.ts <= REFLEX_CANCEL_CORRELATION_MS) break;
+      pendingActionCancels.shift();
+      recordAnomaly(counts, repros, "action-cancelled", head);
+    }
+  };
 
   for (const ev of events) {
     const ts = typeof ev.ts === "number" ? ev.ts : 0;
     if (ts < sinceTs) continue;
+    flushExpiredCancels(ts);
     eventCount++;
     if (ts > 0 && (firstEventTs === null || ts < firstEventTs)) firstEventTs = ts;
     if (ts > latestTs) latestTs = ts;
@@ -720,7 +767,16 @@ export function buildSessionDigest(
       } else if (category === "combat") {
         const err = typeof details?.error === "string" ? details.error : summary;
         if (/action\s*cancelled/i.test(err)) {
-          recordAnomaly(counts, repros, "action-cancelled", { ts, summary, landblockId });
+          if (details?.outcome === "failed") {
+            recordAnomaly(counts, repros, "action-cancelled", { ts, summary, landblockId });
+          } else if (
+            lastUnmatchedReflexTs !== null &&
+            ts - lastUnmatchedReflexTs <= REFLEX_CANCEL_POST_BEAT_MS
+          ) {
+            lastUnmatchedReflexTs = null;
+          } else {
+            pendingActionCancels.push({ ts, summary, landblockId });
+          }
         } else if (/too busy|YoureTooBusy/i.test(err)) {
           recordAnomaly(counts, repros, "YoureTooBusy", { ts, summary, landblockId });
         }
@@ -749,6 +805,16 @@ export function buildSessionDigest(
 
     if (kind === "task-beat") {
       const cat = typeof ev.category === "string" ? ev.category : "";
+      if (cat === "reflex") {
+        // Absorb at most the most recent interrupted cancel per reflex beat so a single heal
+        // cannot mask a genuine multi-cancel combat loop.
+        if (pendingActionCancels.length > 0) {
+          pendingActionCancels.pop();
+        } else {
+          lastUnmatchedReflexTs = ts;
+        }
+        continue;
+      }
       if (cat !== "combat") continue;
       if (summary.startsWith("Overwhelmed ")) {
         overwhelmedAborts++;
@@ -771,6 +837,7 @@ export function buildSessionDigest(
       }
     }
   }
+  flushExpiredCancels(null);
 
   const effectiveStartTs = sinceTs > 0 ? sinceTs : (firstEventTs ?? latestTs);
   const durationMin =

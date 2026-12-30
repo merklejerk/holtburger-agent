@@ -62,6 +62,7 @@ describe("sre helpers", () => {
     });
     expect(brief).toContain("/repo/.bot/sre-worktree");
     expect(brief).toContain("NEVER run `./bot run`");
+    expect(brief).toContain("./bot sre context --since 123");
     expect(brief).toContain("3x edge-drop");
   });
 
