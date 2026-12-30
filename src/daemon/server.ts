@@ -53,7 +53,7 @@ import {
   tryLoadStrategyDocument,
 } from "../sdk/strategy.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
-import type { HudController } from "./hud.js";
+import { extractHudGoals, type HudController } from "./hud.js";
 import type { InboxQueue } from "./inbox.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
 import {
@@ -738,6 +738,18 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           landblockPrefix,
           ...result,
         });
+        return;
+      }
+
+      if (pathname === "/daemon/hud/refresh" && method === "POST") {
+        if (deps.hud) {
+          const store = createStateStore({
+            identity: resolveDaemonIdentity(deps.bridge.info, null, deps.bridge.getSelfSummary()),
+          });
+          deps.hud.setGoals(extractHudGoals(tryLoadStrategyDocument(store)));
+          await deps.supervisor.syncHud();
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 

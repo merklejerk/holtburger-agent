@@ -20,7 +20,7 @@ import {
   tryLoadBuildDocument,
   tryLoadStrategyDocument,
 } from "../sdk/strategy.js";
-import { HudController } from "./hud.js";
+import { extractHudGoals, HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
 import { createDaemonServer } from "./server.js";
@@ -169,7 +169,10 @@ async function main(): Promise<void> {
     lastTownReturnAt: 0,
   };
 
-  const resetCharacterSessionTrackers = (nextGuid: number | null): void => {
+  const resetCharacterSessionTrackers = (
+    nextGuid: number | null,
+    infoOverride?: LiveApiSchemas["ApiInfo"] | null,
+  ): void => {
     if (nextGuid === activeCharacterGuid) return;
     activeCharacterGuid = nextGuid;
     deathTracker.recentCount = 0;
@@ -182,6 +185,19 @@ async function main(): Promise<void> {
     coldStartNudged = false;
     strategistBeats.sawNonHubDungeon = false;
     strategistBeats.lastTownReturnAt = 0;
+    if (nextGuid === null) {
+      hud.setGoals(null);
+      return;
+    }
+    const info = infoOverride ?? bridge?.info ?? null;
+    const store = createStateStore({
+      identity: {
+        worldName: info?.worldName ?? null,
+        characterName: bridge?.self?.name ?? info?.characterName ?? null,
+        characterGuid: nextGuid,
+      },
+    });
+    hud.setGoals(extractHudGoals(tryLoadStrategyDocument(store)));
   };
 
   const pushStrategistCheckin = (
@@ -252,7 +268,7 @@ async function main(): Promise<void> {
 
   const liveBridge = new LiveApiBridge(apiUrl, client, {
     onConnected: (info) => {
-      resetCharacterSessionTrackers(info.characterGuid ?? null);
+      resetCharacterSessionTrackers(info.characterGuid ?? null, info);
       hud.setCapabilities(info.capabilities);
       void (async () => {
         if (info.automationPaused) {
@@ -510,7 +526,8 @@ async function handleLiveApiEvent(
       }
       sessionLog.recordUserPrompt("local", event.text);
       sessionLog.recordBrainWake("user-message", event.text);
-      await supervisor.setThinking(event.text);
+      // Do not echo raw user prompts onto the viewer HUD panel.
+      await supervisor.setThinking("");
       inbox.push({
         kind: "user-message",
         source: { kind: "owner", channel: "local" },
@@ -539,7 +556,8 @@ async function handleLiveApiEvent(
       }
       sessionLog.recordUserPrompt("fellowship", commandText, event.speaker.name);
       sessionLog.recordBrainWake("fellowship-message", `${event.speaker.name}: ${commandText}`);
-      await supervisor.setThinking(`Fellowship (${event.speaker.name}): ${commandText}`);
+      // Do not echo raw remote fellowship commands onto the viewer HUD panel.
+      await supervisor.setThinking("");
       inbox.push({
         kind: "fellowship-message",
         source: {
@@ -723,9 +741,11 @@ async function handleLiveApiEvent(
         event.lifecycle.kind === "exiting"
       ) {
         resetCharacterSessionTrackers(null);
+        await supervisor.syncHud();
       } else if (event.lifecycle.kind === "in-world") {
-        resetCharacterSessionTrackers(bridge.self?.guid ?? bridge.info?.characterGuid ?? null);
         await bridge.refreshSelf();
+        resetCharacterSessionTrackers(bridge.self?.guid ?? bridge.info?.characterGuid ?? null);
+        await supervisor.syncHud();
         const lb = bridge.self?.position?.landblockId ?? null;
         if (lb !== null && lb !== undefined) {
           const block = landblockBlock(lb);

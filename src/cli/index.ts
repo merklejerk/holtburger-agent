@@ -1759,12 +1759,13 @@ async function main(): Promise<void> {
           throw new Error("Usage: ./bot strategist set <strategy|build|loot-rules> '<JSON>'");
         }
         const parsed = JSON.parse(rawJson) as unknown;
-        const { client } = await requireCliClient(rootDir, flags);
+        const { baseUrl, client } = await requireCliClient(rootDir, flags);
         const identity = await resolveStateIdentity(client);
         const store = createStateStore({ identity });
         if (docKind === "strategy") {
           const doc = parseStrategyDocument(parsed, { defaultLastReviewedTs: Date.now() });
           saveStrategyDocument(store, doc);
+          await daemonJson(baseUrl, "POST", "/daemon/hud/refresh").catch(() => {});
           printJson({ ok: true, namespace: "strategy", value: doc });
           return;
         }

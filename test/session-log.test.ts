@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { formatHudStatus } from "../src/daemon/hud.js";
+import { extractHudGoals, formatHudStatus } from "../src/daemon/hud.js";
 import {
   computeCompactFileDiff,
   type SessionEvent,
@@ -168,20 +168,23 @@ describe("session-log", () => {
     }
   });
 
-  it("formats elapsed seconds in HUD Thinking status once >= 5s have passed", () => {
+  it("formats elapsed seconds in HUD Thinking status without echoing raw prompts", () => {
     const start = 1_000_000;
-    const early = formatHudStatus(
+    const silent = formatHudStatus(
       {
         mode: "standby",
         pauseReasons: [],
         multiplayer: false,
         activeTask: null,
-        thinking: { message: "Diagnosing picketed-pets error...", startedAt: start },
+        thinking: { message: "", startedAt: start },
       },
       start + 2_000,
     );
-    expect(early.content).toContain("**Thinking...**");
-    expect(early.content).not.toContain("(2s)");
+    expect(silent.content).toContain("🎯 **Long:** *pending Strategist*");
+    expect(silent.content).toContain("📌 **Short:** *pending Strategist*");
+    expect(silent.content).toContain("⚡ **Now:** 💭 **Thinking...**");
+    expect(silent.content).not.toContain("(2s)");
+    expect(silent.content).not.toContain("—");
 
     const later = formatHudStatus(
       {
@@ -193,8 +196,7 @@ describe("session-log", () => {
       },
       start + 18_500,
     );
-    expect(later.content).toContain("**Thinking...** (18s)");
-    expect(later.content).toContain("> Diagnosing picketed-pets error...");
+    expect(later.content).toContain("💭 **Thinking...** (18s) — Diagnosing picketed-pets error...");
 
     // Escalated holding task still displays Brain thinking status inside the running HUD panel.
     const holding = formatHudStatus(
@@ -214,12 +216,25 @@ describe("session-log", () => {
       },
       start + 12_000,
     );
-    expect(holding.content).toContain("**Running:** travel");
-    expect(holding.content).toContain("**Thinking...** (12s)");
-    expect(holding.content).toContain("> Solving travel: stuck");
+    expect(holding.content).toContain("⚡ **Now:** travel");
+    expect(holding.content).toContain("💭 **Thinking...** (12s) — Solving travel: stuck");
+    expect(holding.content).not.toContain("/bot pause");
   });
 
-  it("preserves pinned quest outline and custom title above live task status", () => {
+  it("renders Long/Short goals, upcoming milestones, and trims progress lines", () => {
+    const goals = extractHudGoals({
+      version: 1,
+      updatedAt: "2026-12-30T00:00:00Z",
+      lastReviewedTs: 1_000_000,
+      longTermGoal: "Reach Lv 64 with upgraded 2H gear",
+      activeGoal: "Finish Town Stamps (4/6) and clear Vitae",
+      milestones: {
+        done: ["Al Arqas stamp"],
+        upcoming: ["Yanshi stamp", "Shoushi stamp", "Third overflow milestone"],
+      },
+      upgradeTargets: [],
+      directives: [],
+    });
     const res = formatHudStatus({
       mode: "running",
       pauseReasons: [],
@@ -229,13 +244,26 @@ describe("session-log", () => {
         name: "travel",
         filePath: "/tmp/travel.ts",
         startedAt: 1_000_000,
-        progressLines: ["- [ ] Running to Keep"],
+        progressLines: ["Line 1", "Line 2", "Line 3", "Line 4"],
         lastCommand: "steer",
       },
-      pinned: { title: "Lady Aerfalle Quest", content: "- [x] Foundry\n- [ ] Keep" },
+      goals,
+      pinned: { title: "Lady Aerfalle Quest", content: "Note: lever first" },
     });
     expect(res.title).toBe("Lady Aerfalle Quest [MP]");
-    expect(res.content).toMatch(/- \[x\] Foundry\n- \[ \] Keep\n---\n\*\*Running:\*\* travel/);
+    expect(res.content).toBe(
+      [
+        "🎯 **Long:** Reach Lv 64 with upgraded 2H gear",
+        "📌 **Short:** Finish Town Stamps (4/6) and clear Vitae",
+        "- [ ] Yanshi stamp",
+        "- [ ] Shoushi stamp",
+        "Note: lever first",
+        "⚡ **Now:** travel",
+        "Line 1",
+        "Line 2",
+        "Line 3",
+      ].join("\n"),
+    );
   });
 
   it("ignores clean ok:true attack-done events while logging ok:false combat failures", () => {
