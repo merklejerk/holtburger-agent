@@ -1,20 +1,27 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
   BotPausedError,
-  DEFAULT_LOOT_RULES,
+  buildWornBaseArmorBySlot,
+  checkBurdenLimit,
+  DEFAULT_MAX_LOOT_BURDEN,
+  DEFAULT_MIN_VALUE_PER_BURDEN,
   DEFAULT_SURVIVAL_CONFIG,
   defineTask,
   ensureCombatMode,
+  evaluateLootCandidate,
   evaluateSurvivalReflex,
+  extractMaxBurdenUnits,
+  extractSkillLevels,
   healingKitTierRank,
   LiveApiError,
-  type LootRulesDocument,
+  type LootCandidateDecision,
   loadLootRules,
   loadSurvivalResources,
   navigateToEntity,
   PausedInterruptedError,
   parseNumberArg,
   runSurvivalReflex,
+  type SpellCatalogEntry,
   type SurvivalResources,
   type TaskContext,
   worldDistance,
@@ -24,150 +31,9 @@ import {
 const MIN_LOOT_WINDOW_VISIBLE_MS = 450;
 /** Minimum cadence between survival `getSelf()` polls during rapid multi-item corpse pickups. */
 export const LOOT_SURVIVAL_CHECK_INTERVAL_MS = 1_500;
-/** Default minimum pyreal-value-per-burden ratio for `--valuable` looting (skips heavy junk). */
-export const DEFAULT_MIN_VALUE_PER_BURDEN = 10;
-/** Default burden ceiling above which `--valuable` skips non-weightless pickups. */
-export const DEFAULT_MAX_LOOT_BURDEN = 0.9;
-/** Minimum healing-kit tier auto-picked when the player carries no healing kit at all. */
-export const MIN_AUTO_PICKUP_KIT_RANK = healingKitTierRank("Handy Healing Kit");
-const CANTRIP_SPELL_RE = /\b(minor|moderate|major|epic|legendary)\b/i;
-
-export interface ValuableLootOptions {
-  /** Minimum `value / max(1, burden)` ratio to loot appraised items. */
-  minValuePerBurden: number;
-  /** Highest healing-kit tier currently carried by the player (`0` if none). */
-  bestCarriedKitRank: number;
-  /** Optional declarative loot-rule overrides loaded from `character/loot-rules.json`. */
-  rules?: Partial<
-    Pick<
-      LootRulesDocument,
-      "keepCloaks" | "keepSummonGear" | "keepCantrips" | "keepPatterns" | "skipPatterns"
-    >
-  >;
-}
-
-export type ValuableLootDecision =
-  | {
-      action: "keep";
-      reason: string;
-      /** True for rares, currency/Trade Notes, and 0-burden valuables that ignore `--max-burden`. */
-      weightless: boolean;
-      isCantrip?: boolean;
-      kitRank?: number;
-    }
-  | { action: "appraise" }
-  | { action: "skip"; reason: string; kitRank?: number };
-
-function extractInspectionSpells(rawDetails: unknown): unknown[] {
-  if (!rawDetails || typeof rawDetails !== "object") return [];
-  const obj = rawDetails as Record<string, unknown>;
-  if (Array.isArray(obj.spells)) return obj.spells;
-  for (const nestedKey of ["magic", "enchantment"] as const) {
-    const nested = obj[nestedKey];
-    if (nested && typeof nested === "object" && "spells" in nested) {
-      const spells = (nested as { spells?: unknown }).spells;
-      if (Array.isArray(spells)) return spells;
-    }
-  }
-  return [];
-}
-
-function hasCantripSpell(detail: LiveApiSchemas["EntityDetail"] | null | undefined): boolean {
-  const spells = extractInspectionSpells(detail?.inspection?.details);
-  return spells.some((s) => {
-    if (typeof s === "string") return CANTRIP_SPELL_RE.test(s);
-    if (
-      s &&
-      typeof s === "object" &&
-      "name" in s &&
-      typeof (s as { name?: unknown }).name === "string"
-    ) {
-      return CANTRIP_SPELL_RE.test((s as { name: string }).name);
-    }
-    return false;
-  });
-}
-
 /** Concurrent appraisal batch size when evaluating corpse contents. */
 const APPRAISAL_BATCH_SIZE = 6;
-
-function matchesAnyPattern(nameLower: string, patterns: readonly string[] | undefined): boolean {
-  if (!patterns || patterns.length === 0) return false;
-  return patterns.some((p) => p.length > 0 && nameLower.includes(p.toLowerCase()));
-}
-
-/**
- * Pure value-per-burden and upgrade classifier for `--valuable` corpse looting.
- * When called with `detail = null`, returns `{ action: "keep", ... }` for zero-appraisal fast-path
- * winners (rares, pyreals/trade notes, cloaks, Encapsulated Spirits, summoning essences, healing
- * kit upgrades, declarative `keepPatterns`) or `{ action: "appraise" }` when server appraisal is
- * required to check value/burden ratio and cantrips.
- */
-export function evaluateValuableLootCandidate(
-  item: Pick<LiveApiSchemas["InventoryItemView"], "name" | "category" | "isRare" | "stackCount">,
-  detail: LiveApiSchemas["EntityDetail"] | null,
-  options: ValuableLootOptions,
-): ValuableLootDecision {
-  const rules = options.rules;
-  const keepCloaks = rules?.keepCloaks ?? DEFAULT_LOOT_RULES.keepCloaks;
-  const keepSummonGear = rules?.keepSummonGear ?? DEFAULT_LOOT_RULES.keepSummonGear;
-  const keepCantrips = rules?.keepCantrips ?? DEFAULT_LOOT_RULES.keepCantrips;
-  const nameLower = item.name.toLowerCase();
-
-  if (matchesAnyPattern(nameLower, rules?.skipPatterns)) {
-    return { action: "skip", reason: "rule-skip" };
-  }
-  if (item.isRare) {
-    return { action: "keep", reason: "rare", weightless: true };
-  }
-  if (item.category === "money" || /\btrade note\b|\bpyreal\b/i.test(item.name)) {
-    return { action: "keep", reason: "currency", weightless: true };
-  }
-  if (matchesAnyPattern(nameLower, rules?.keepPatterns)) {
-    return { action: "keep", reason: "rule-keep", weightless: false };
-  }
-  if (keepSummonGear && /^encapsulated spirit$/i.test(item.name.trim())) {
-    return { action: "keep", reason: "encapsulated-spirit", weightless: true };
-  }
-  if (keepSummonGear && /\bessence\b/i.test(item.name)) {
-    return { action: "keep", reason: "summon-essence", weightless: false };
-  }
-  if (keepCloaks && /\bcloak\b/i.test(item.name)) {
-    return { action: "keep", reason: "cloak", weightless: false };
-  }
-  const kitRank = healingKitTierRank(item.name);
-  if (kitRank > 0) {
-    if (
-      kitRank > options.bestCarriedKitRank ||
-      (options.bestCarriedKitRank === 0 && kitRank >= MIN_AUTO_PICKUP_KIT_RANK)
-    ) {
-      return { action: "keep", reason: "kit-upgrade", weightless: false, kitRank };
-    }
-    return { action: "skip", reason: "inferior-kit", kitRank };
-  }
-  if (!detail) {
-    return { action: "appraise" };
-  }
-
-  const ints = detail.properties?.ints ?? {};
-  const value = typeof ints.Value === "number" ? ints.Value : 0;
-  const burden = typeof ints.EncumbranceVal === "number" ? ints.EncumbranceVal : 0;
-  const cantrip = keepCantrips && hasCantripSpell(detail);
-  if (cantrip) {
-    return { action: "keep", reason: "cantrip", weightless: burden === 0, isCantrip: true };
-  }
-  if (value <= 0) {
-    return { action: "skip", reason: "no-value" };
-  }
-  if (burden === 0) {
-    return { action: "keep", reason: "weightless-valuable", weightless: true };
-  }
-  const ratio = value / Math.max(1, burden);
-  if (ratio >= options.minValuePerBurden) {
-    return { action: "keep", reason: `value/bu=${Math.round(ratio)}`, weightless: false };
-  }
-  return { action: "skip", reason: `low-ratio(${Math.round(ratio)})` };
-}
+const MAGIC_BUFF_SCHOOLS = new Set(["LifeMagic", "CreatureEnchantment", "ItemEnchantment"]);
 /**
  * Grace window to wait for a freshly killed mob's death animation to spawn its corpse entity
  * when `loot` is invoked immediately after `combat` finishes. Zero delay when a corpse is already present.
@@ -218,129 +84,105 @@ export function isQuestTimerRejectionError(errorText: string): boolean {
   return /solved this quest too (?:recently|many times)/i.test(errorText);
 }
 
+const OPEN_CONTAINER_MAX_BUSY_RETRIES = 3;
+const OPEN_CONTAINER_BUSY_RETRY_DELAY_MS = 800;
 /**
- * Open a world container (chest/corpse) and loot its contents with pause checkpoints, survival
- * reflexes, quest-timer skip tracking, and container close cleanup.
+ * Cooldown after a successful corpse item pickup before opening the next world container.
+ * ACE rejects `use-entity` with `"You're too busy!"` for ~1.0-1.2s after `inventory pickup`
+ * settles (empirically failing at <=702ms and succeeding by ~1248ms in Falcon Clan logs).
  */
-export async function openAndLootWorldContainer(
+export const POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS = 1_250;
+
+function isBusyRetryableOutcome(outcome: LiveApiSchemas["BusyOperationOutcome"] | null): boolean {
+  if (!outcome || outcome.succeeded) return false;
+  return outcome.weenieError === "YoureTooBusy" || /too busy/i.test(outcome.error ?? "");
+}
+
+/** Sleep only the remaining ACE post-pickup busy cooldown before opening the next container. */
+async function waitForPostPickupCooldown(
+  ctx: TaskContext,
+  lastPickupAt: number | null,
+): Promise<void> {
+  if (lastPickupAt === null) return;
+  const remainingMs = POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS - (Date.now() - lastPickupAt);
+  if (remainingMs > 0) {
+    await ctx.sleep(remainingMs);
+  }
+}
+
+/** Open a world container, retrying briefly on transient `"You're too busy!"` responses. */
+async function openContainerWithBusyRetry(
   ctx: TaskContext,
   containerGuid: number,
-  containerName: string,
+  timeoutMs: number,
 ): Promise<{
-  opened: boolean;
-  itemsLooted: number;
-  pickedNames: string[];
-  skippedNames: string[];
-  locked?: boolean;
-  error?: string;
+  accepted: boolean;
+  outcome: LiveApiSchemas["BusyOperationOutcome"] | null;
 }> {
-  await ctx.checkpoint();
-  const [curSelf, survivalResources] = await Promise.all([
-    ctx.client.getSelf(ctx.signal),
-    loadSurvivalResources(ctx),
-  ]);
-  if (curSelf.health <= 0) {
-    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
-  }
-  await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
-  let inv = await ctx.client.getInventory(ctx.signal);
+  let openAccepted = false;
   let openOutcome: LiveApiSchemas["BusyOperationOutcome"] | null = null;
-  let openAccepted = true;
-  if (inv.openWorldContainer !== containerGuid) {
+  for (let attempt = 0; attempt <= OPEN_CONTAINER_MAX_BUSY_RETRIES; attempt++) {
+    await ctx.checkpoint();
     const openRes = await ctx.client
       .command(
         { kind: "use-entity", guid: containerGuid, unrestricted: false },
-        { until: "settled", timeoutMs: 6_000 },
+        { until: "settled", timeoutMs },
         ctx.signal,
       )
       .catch(() => null);
-    if (openRes?.outcome?.kind === "busy") {
-      openOutcome = openRes.outcome;
-    }
+    openOutcome = openRes?.outcome?.kind === "busy" ? openRes.outcome : null;
     openAccepted = Boolean(openRes?.accepted);
-    if (openAccepted) {
+    if (openOutcome?.succeeded || (openAccepted && !isBusyRetryableOutcome(openOutcome))) {
+      break;
+    }
+    if (!isBusyRetryableOutcome(openOutcome) || attempt === OPEN_CONTAINER_MAX_BUSY_RETRIES) {
+      break;
+    }
+    await ctx.sleep(OPEN_CONTAINER_BUSY_RETRY_DELAY_MS);
+  }
+  return { accepted: openAccepted, outcome: openOutcome };
+}
+
+/** Ensure peace mode, respect ACE post-pickup cooldown, open a world container, and verify open state. */
+async function openWorldContainerSession(
+  ctx: TaskContext,
+  containerGuid: number,
+  curSelf: LiveApiSchemas["SelfView"],
+  lastPickupAt: number | null,
+  timeoutMs: number,
+): Promise<{
+  opened: boolean;
+  inv: LiveApiSchemas["InventoryView"];
+  openedAt: number;
+  outcome: LiveApiSchemas["BusyOperationOutcome"] | null;
+}> {
+  await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
+  let inv = await ctx.client.getInventory(ctx.signal);
+  let outcome: LiveApiSchemas["BusyOperationOutcome"] | null = null;
+  let accepted = true;
+  if (inv.openWorldContainer !== containerGuid) {
+    await waitForPostPickupCooldown(ctx, lastPickupAt);
+    const openRes = await openContainerWithBusyRetry(ctx, containerGuid, timeoutMs);
+    outcome = openRes.outcome;
+    accepted = openRes.accepted;
+    if (accepted) {
       inv = await ctx.client.getInventory(ctx.signal);
     }
   }
-  if (!openAccepted || inv.openWorldContainer !== containerGuid) {
-    return {
-      opened: false,
-      itemsLooted: 0,
-      pickedNames: [],
-      skippedNames: [],
-      ...(openOutcome?.locked ? { locked: true } : {}),
-      ...(openOutcome?.error ? { error: openOutcome.error } : {}),
-    };
-  }
+  return {
+    opened: accepted && inv.openWorldContainer === containerGuid,
+    inv,
+    openedAt: Date.now(),
+    outcome,
+  };
+}
 
-  const openedAt = Date.now();
-  const openWorld = inv.containers.find((c) => c.guid === containerGuid);
-  const pickedNames: string[] = [];
-  const skippedNames: string[] = [];
-  const questTimerSkipNames = new Set<string>();
-  let lastSelfCheckAt = Date.now();
-  const initialCheck = await healAndReopenCorpseIfNeeded(
-    ctx,
-    survivalResources,
-    containerGuid,
-    curSelf,
-  );
-  if (!initialCheck.reopened || initialCheck.self.health <= 0) {
-    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
-  }
-
-  for (const item of openWorld?.items ?? []) {
-    await ctx.checkpoint();
-    const lowerName = item.name.toLowerCase();
-    if (questTimerSkipNames.has(lowerName)) {
-      skippedNames.push(`${item.name} (quest-timer)`);
-      continue;
-    }
-    const now = Date.now();
-    if (now - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
-      const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, containerGuid);
-      lastSelfCheckAt = Date.now();
-      if (!check.reopened || check.self.health <= 0) {
-        break;
-      }
-    }
-    let pickRes: Awaited<ReturnType<typeof ctx.client.command>> | null = null;
-    try {
-      pickRes = await ctx.client.command(
-        { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
-        { until: "settled", timeoutMs: 4_000 },
-        ctx.signal,
-      );
-    } catch (err) {
-      if (
-        err instanceof PausedInterruptedError ||
-        err instanceof BotPausedError ||
-        ctx.signal.aborted
-      ) {
-        throw err;
-      }
-      // Abort corpse pickup immediately if player died/zoned or item vanished with the container.
-      if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
-        break;
-      }
-      continue;
-    }
-    const invOutcome = pickRes?.outcome?.kind === "inventory" ? pickRes.outcome : null;
-    if (invOutcome?.settledBy === "rejected") {
-      const errText = invOutcome.error ?? "";
-      if (isQuestTimerRejectionError(errText)) {
-        questTimerSkipNames.add(lowerName);
-        skippedNames.push(`${item.name} (quest-timer)`);
-      } else {
-        skippedNames.push(`${item.name} (rejected)`);
-      }
-      continue;
-    }
-    if (pickRes?.accepted) {
-      pickedNames.push(item.name);
-    }
-  }
-
+/** Respect minimum visual dwell time and close an open world container. */
+async function closeWorldContainerSession(
+  ctx: TaskContext,
+  containerGuid: number,
+  openedAt: number,
+): Promise<void> {
   const remainingVisibleMs = MIN_LOOT_WINDOW_VISIBLE_MS - (Date.now() - openedAt);
   if (remainingVisibleMs > 0) {
     await ctx.sleep(remainingVisibleMs);
@@ -352,6 +194,160 @@ export async function openAndLootWorldContainer(
       ctx.signal,
     )
     .catch(() => {});
+}
+
+type ItemPickupOutcome =
+  | { status: "picked"; pickedAt: number }
+  | { status: "skipped"; label: string }
+  | { status: "ignored" }
+  | { status: "abort-container"; playerLost: boolean };
+
+/** Pick up a single item from an open world container, handling quest-timer rejections and 404/409 aborts. */
+async function pickupContainerItem(
+  ctx: TaskContext,
+  item: Pick<LiveApiSchemas["InventoryItemView"], "guid" | "name">,
+  questTimerSkipNames: Set<string>,
+): Promise<ItemPickupOutcome> {
+  const lowerName = item.name.toLowerCase();
+  if (questTimerSkipNames.has(lowerName)) {
+    return { status: "skipped", label: `${item.name} (quest-timer)` };
+  }
+  let pickRes: Awaited<ReturnType<typeof ctx.client.command>>;
+  try {
+    pickRes = await ctx.client.command(
+      { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
+      { until: "settled", timeoutMs: 4_000 },
+      ctx.signal,
+    );
+  } catch (err) {
+    if (
+      err instanceof PausedInterruptedError ||
+      err instanceof BotPausedError ||
+      ctx.signal.aborted
+    ) {
+      throw err;
+    }
+    if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
+      return { status: "abort-container", playerLost: err.status === 409 };
+    }
+    return { status: "skipped", label: `${item.name} (error)` };
+  }
+  const invOutcome = pickRes.outcome?.kind === "inventory" ? pickRes.outcome : null;
+  if (invOutcome?.settledBy === "rejected") {
+    const errText = invOutcome.error ?? "";
+    if (isQuestTimerRejectionError(errText)) {
+      questTimerSkipNames.add(lowerName);
+      return { status: "skipped", label: `${item.name} (quest-timer)` };
+    }
+    return { status: "skipped", label: `${item.name} (rejected)` };
+  }
+  return pickRes.accepted ? { status: "picked", pickedAt: Date.now() } : { status: "ignored" };
+}
+
+/**
+ * Open a world container (chest/corpse) and loot its contents with pause checkpoints, survival
+ * reflexes, quest-timer skip tracking, and container close cleanup.
+ */
+export async function openAndLootWorldContainer(
+  ctx: TaskContext,
+  containerGuid: number,
+  containerName: string,
+  lastPickupAt: number | null = null,
+): Promise<{
+  opened: boolean;
+  itemsLooted: number;
+  pickedNames: string[];
+  skippedNames: string[];
+  lastPickupAt?: number;
+  locked?: boolean;
+  error?: string;
+}> {
+  await ctx.checkpoint();
+  const [curSelf, survivalResources] = await Promise.all([
+    ctx.client.getSelf(ctx.signal),
+    loadSurvivalResources(ctx),
+  ]);
+  if (curSelf.health <= 0) {
+    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+  }
+  const session = await openWorldContainerSession(ctx, containerGuid, curSelf, lastPickupAt, 6_000);
+  if (!session.opened) {
+    return {
+      opened: false,
+      itemsLooted: 0,
+      pickedNames: [],
+      skippedNames: [],
+      ...(session.outcome?.locked ? { locked: true } : {}),
+      ...(session.outcome?.error ? { error: session.outcome.error } : {}),
+    };
+  }
+
+  let { inv } = session;
+  const pickedNames: string[] = [];
+  const skippedNames: string[] = [];
+  const questTimerSkipNames = new Set<string>();
+  const attemptedGuids = new Set<number>();
+  let latestPickupAt: number | undefined;
+  let lastSelfCheckAt = Date.now();
+  const initialCheck = await healAndReopenCorpseIfNeeded(
+    ctx,
+    survivalResources,
+    containerGuid,
+    curSelf,
+  );
+  if (!initialCheck.reopened || initialCheck.self.health <= 0) {
+    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+  }
+
+  // Re-poll freshly opened corpses briefly so late-replicated items (e.g. Corpse of +Chonk)
+  // are picked up before closing instead of silently left behind.
+  const MAX_RESCANS = 2;
+  const RESCAN_DELAY_MS = 200;
+  for (let pass = 0; pass <= MAX_RESCANS; pass++) {
+    const openWorld = inv.containers.find((c) => c.guid === containerGuid);
+    const pendingItems = (openWorld?.items ?? []).filter((item) => !attemptedGuids.has(item.guid));
+    if (pendingItems.length === 0) {
+      if (pass === MAX_RESCANS || (pass > 0 && pickedNames.length === 0)) {
+        break;
+      }
+      await ctx.sleep(RESCAN_DELAY_MS);
+      inv = await ctx.client.getInventory(ctx.signal);
+      if (inv.openWorldContainer !== containerGuid) break;
+      continue;
+    }
+
+    for (const item of pendingItems) {
+      attemptedGuids.add(item.guid);
+      await ctx.checkpoint();
+      if (Date.now() - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
+        const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, containerGuid);
+        lastSelfCheckAt = Date.now();
+        if (!check.reopened || check.self.health <= 0) {
+          pass = MAX_RESCANS + 1;
+          break;
+        }
+      }
+      const outcome = await pickupContainerItem(ctx, item, questTimerSkipNames);
+      if (outcome.status === "abort-container") {
+        pass = MAX_RESCANS + 1;
+        break;
+      }
+      if (outcome.status === "skipped") {
+        skippedNames.push(outcome.label);
+      } else if (outcome.status === "picked") {
+        pickedNames.push(item.name);
+        latestPickupAt = outcome.pickedAt;
+      }
+    }
+
+    if (pass < MAX_RESCANS) {
+      await ctx.sleep(RESCAN_DELAY_MS);
+      inv = await ctx.client.getInventory(ctx.signal);
+      if (inv.openWorldContainer !== containerGuid) break;
+    }
+  }
+
+  await closeWorldContainerSession(ctx, containerGuid, session.openedAt);
 
   if (pickedNames.length > 0 || skippedNames.length > 0) {
     ctx.beat?.("loot", `Looted ${pickedNames.length} item(s) from ${containerName}`, {
@@ -365,6 +361,7 @@ export async function openAndLootWorldContainer(
     itemsLooted: pickedNames.length,
     pickedNames,
     skippedNames,
+    ...(latestPickupAt !== undefined ? { lastPickupAt: latestPickupAt } : {}),
   };
 }
 
@@ -384,6 +381,7 @@ export async function lootOwnCorpsesNearby(
   const corpses = await findNearbyCorpses(ctx, { maxRange, ownOnly: true, selfName });
   let corpsesLooted = 0;
   let itemsLooted = 0;
+  let lastPickupAt: number | null = null;
   const pickedNames: string[] = [];
 
   for (let i = 0; i < corpses.length; i++) {
@@ -407,7 +405,10 @@ export async function lootOwnCorpsesNearby(
       if (!nav.reached) continue;
     }
     try {
-      const res = await openAndLootWorldContainer(ctx, corpse.guid, corpse.name);
+      const res = await openAndLootWorldContainer(ctx, corpse.guid, corpse.name, lastPickupAt);
+      if (res.lastPickupAt !== undefined) {
+        lastPickupAt = res.lastPickupAt;
+      }
       if (res.opened) {
         corpsesLooted++;
         itemsLooted += res.itemsLooted;
@@ -466,361 +467,429 @@ async function healAndReopenCorpseIfNeeded(
     return { self: postSelf, reopened: false };
   }
   await ensureCombatMode(ctx, postSelf.combatMode, "peace", 3_000);
-  const reopenRes = await ctx.client
-    .command(
-      { kind: "use-entity", guid: corpseGuid, unrestricted: false },
-      { until: "settled", timeoutMs: 5_000 },
-      ctx.signal,
-    )
-    .catch(() => null);
+  const reopenRes = await openContainerWithBusyRetry(ctx, corpseGuid, 5_000);
   const reopened = Boolean(
-    reopenRes?.accepted &&
-      !reopenRes.timedOut &&
-      (reopenRes.outcome?.kind !== "busy" ||
+    reopenRes.accepted &&
+      !reopenRes.outcome?.timedOut &&
+      (reopenRes.outcome === null ||
         (reopenRes.outcome.succeeded && reopenRes.outcome.openedContainer !== false)),
   );
   return { self: postSelf, reopened };
 }
 
-export default defineTask({
+const lootTask = defineTask({
   name: "loot",
   description:
-    "Loot nearby corpses or recover own corpse (--range 18 --match <item> --rares --valuable --min-ratio 10 --max-burden 0.9 --own)",
+    "Loot nearby corpses or recover own corpse (--range 18 --match <item> --rares | --valuable --min-ratio 10 --max-burden 0.9 --own)",
   async run(ctx, args) {
-    const storedRules = loadLootRules(ctx.state);
-    const maxRange = parseNumberArg(args.range ?? args.radius, 18, 3);
-    const matchFilter = typeof args.match === "string" ? args.match.toLowerCase() : null;
-    const raresOnly = args.rares === true;
-    const valuableOnly = args.valuable === true;
-    const minValuePerBurden = parseNumberArg(
-      args["min-ratio"],
-      storedRules.minValuePerBurden ?? DEFAULT_MIN_VALUE_PER_BURDEN,
-      1,
-    );
-    const maxBurden = parseNumberArg(
-      args["max-burden"],
-      storedRules.maxBurden ?? DEFAULT_MAX_LOOT_BURDEN,
-      0.2,
-    );
-    const ownOnly = args.own === true;
-
-    const [self, survivalResources] = await Promise.all([
-      ctx.client.getSelf(ctx.signal),
-      loadSurvivalResources(ctx),
-    ]);
-    const selfName = (self.name ?? "").toLowerCase();
-    // `loadSurvivalResources` already picked the highest-tier carried kit from inventory.
-    let bestCarriedKitRank = survivalResources.healingKit
-      ? healingKitTierRank(survivalResources.healingKit.name)
-      : 0;
-
-    const corpses = await findNearbyCorpses(ctx, { maxRange, ownOnly, selfName });
-
-    if (corpses.length === 0) {
-      const msg = `No corpses found within ${maxRange}m.`;
-      await ctx.sayLocal(msg);
-      return { summary: msg, data: { corpsesLooted: 0, itemsLooted: 0 } };
-    }
-
-    let corpsesLooted = 0;
-    let itemsLooted = 0;
-    const raresLooted: string[] = [];
-    const questTimerSkipNames = new Set<string>();
-
-    for (let idx = 0; idx < corpses.length; idx++) {
-      await ctx.checkpoint();
-      const corpse = corpses[idx];
-      if (!corpse) continue;
-
-      ctx.hud.setProgress([
-        `Looting corpse **${idx + 1}/${corpses.length}**: ${corpse.name}`,
-        `Items looted: **${itemsLooted}**`,
-      ]);
-
-      try {
-        if ((corpse.distanceToSelf ?? 0) > 3.5) {
-          const nav = await navigateToEntity(ctx, corpse.guid, {
-            arrivalDistance: 2.5,
-            maxSteps: 10,
-            doorPolicy: "open-only",
-          });
-          if (!nav.reached) {
-            continue;
-          }
-        }
-
-        const curSelf = await ctx.client.getSelf(ctx.signal);
-        if (curSelf.health <= 0) {
-          break;
-        }
-        await ensureCombatMode(ctx, curSelf.combatMode, "peace", 3_000);
-        let inv = await ctx.client.getInventory(ctx.signal);
-        if (inv.openWorldContainer !== corpse.guid) {
-          await ctx.client.command(
-            { kind: "use-entity", guid: corpse.guid, unrestricted: false },
-            { until: "settled", timeoutMs: 5_000 },
-            ctx.signal,
-          );
-          inv = await ctx.client.getInventory(ctx.signal);
-        }
-
-        if (inv.openWorldContainer !== corpse.guid) {
-          continue;
-        }
-        const openedAt = Date.now();
-
-        const container = inv.containers.find((c) => c.guid === corpse.guid);
-        const rawItems = (container?.items ?? []).filter((item) => {
-          const matchesExplicit =
-            matchFilter !== null && item.name.toLowerCase().includes(matchFilter);
-          if (matchesExplicit) return true;
-          if (raresOnly && !item.isRare) return false;
-          if (matchFilter && !matchesExplicit) return false;
-          return true;
-        });
-
-        const toLoot: {
-          item: LiveApiSchemas["InventoryItemView"];
-          weightless: boolean;
-          isCantrip?: boolean;
-          kitRank?: number;
-        }[] = [];
-        let bestCorpseKitRank = bestCarriedKitRank;
-
-        // Pass 1: fast-path classification + collect items needing server appraisal.
-        const initialDecisions: {
-          item: LiveApiSchemas["InventoryItemView"];
-          matchesExplicit: boolean;
-          decision: ValuableLootDecision | null;
-        }[] = [];
-        const needAppraisal: LiveApiSchemas["InventoryItemView"][] = [];
-
-        for (const item of rawItems) {
-          const matchesExplicit =
-            matchFilter !== null && item.name.toLowerCase().includes(matchFilter);
-          if (!valuableOnly || matchesExplicit) {
-            initialDecisions.push({ item, matchesExplicit, decision: null });
-            continue;
-          }
-          const decision = evaluateValuableLootCandidate(item, null, {
-            minValuePerBurden,
-            bestCarriedKitRank: bestCorpseKitRank,
-            rules: storedRules,
-          });
-          if (
-            decision.action === "keep" &&
-            decision.kitRank &&
-            decision.kitRank > bestCorpseKitRank
-          ) {
-            bestCorpseKitRank = decision.kitRank;
-          }
-          if (decision.action === "appraise") {
-            needAppraisal.push(item);
-          }
-          initialDecisions.push({ item, matchesExplicit, decision });
-        }
-
-        // Pass 2: pipeline appraisals concurrently in bounded batches instead of serial RTTs.
-        const appraisedByGuid = new Map<number, LiveApiSchemas["EntityDetail"] | null>();
-        for (let i = 0; i < needAppraisal.length; i += APPRAISAL_BATCH_SIZE) {
-          const batch = needAppraisal.slice(i, i + APPRAISAL_BATCH_SIZE);
-          const details = await Promise.all(
-            batch.map((item) =>
-              ctx.client
-                .appraiseEntityProperties(item.guid, ctx.signal, { includeInspection: true })
-                .catch(() => null),
-            ),
-          );
-          for (let j = 0; j < batch.length; j++) {
-            const batchItem = batch[j];
-            if (batchItem) {
-              appraisedByGuid.set(batchItem.guid, details[j] ?? null);
-            }
-          }
-        }
-
-        // Pass 3: finalize keep list preserving corpse order.
-        for (const entry of initialDecisions) {
-          if (!valuableOnly || entry.matchesExplicit) {
-            toLoot.push({ item: entry.item, weightless: true });
-            continue;
-          }
-          let decision = entry.decision;
-          if (decision?.action === "appraise") {
-            const detail = appraisedByGuid.get(entry.item.guid) ?? null;
-            decision = evaluateValuableLootCandidate(entry.item, detail, {
-              minValuePerBurden,
-              bestCarriedKitRank: bestCorpseKitRank,
-              rules: storedRules,
-            });
-          }
-          if (decision?.action === "keep") {
-            if (decision.kitRank && decision.kitRank > bestCorpseKitRank) {
-              bestCorpseKitRank = decision.kitRank;
-            }
-            toLoot.push({
-              item: entry.item,
-              weightless: decision.weightless,
-              ...(decision.isCantrip ? { isCantrip: true } : {}),
-              ...(decision.kitRank ? { kitRank: decision.kitRank } : {}),
-            });
-          }
-        }
-
-        const pickedNames: string[] = [];
-        const skippedNames: string[] = [];
-        const cantripsLooted: string[] = [];
-        const pickedGuids = new Set<number>();
-        // Track last survival snapshot so fast corpse recovery (`--own` / `--match`) avoids a
-        // redundant `getSelf()` RTT before every single item while staying protected under fire.
-        let lastSelfSnapshot: LiveApiSchemas["SelfView"] = curSelf;
-        let lastSelfCheckAt = Date.now();
-        // Check survival once up front with the already-fetched `curSelf` (zero extra RTT when healthy).
-        const initialCheck = await healAndReopenCorpseIfNeeded(
-          ctx,
-          survivalResources,
-          corpse.guid,
-          lastSelfSnapshot,
-        );
-        lastSelfSnapshot = initialCheck.self;
-        if (!initialCheck.reopened || lastSelfSnapshot.health <= 0) {
-          continue;
-        }
-        for (const entry of toLoot) {
-          const { item } = entry;
-          const lowerName = item.name.toLowerCase();
-          if (questTimerSkipNames.has(lowerName)) {
-            skippedNames.push(`${item.name} (quest-timer)`);
-            continue;
-          }
-          await ctx.checkpoint();
-          const needsBurdenCheck = valuableOnly && !entry.weightless;
-          const now = Date.now();
-          if (needsBurdenCheck || now - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
-            const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, corpse.guid);
-            lastSelfSnapshot = check.self;
-            lastSelfCheckAt = Date.now();
-            if (!check.reopened || lastSelfSnapshot.health <= 0) {
-              break;
-            }
-          }
-          if (needsBurdenCheck && (lastSelfSnapshot.burden ?? 0) >= maxBurden) {
-            skippedNames.push(`${item.name} (burden)`);
-            continue;
-          }
-          let pickRes: Awaited<ReturnType<typeof ctx.client.command>> | null = null;
-          try {
-            pickRes = await ctx.client.command(
-              { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
-              { until: "settled", timeoutMs: 4_000 },
-              ctx.signal,
-            );
-          } catch (err) {
-            if (
-              err instanceof PausedInterruptedError ||
-              err instanceof BotPausedError ||
-              ctx.signal.aborted
-            ) {
-              throw err;
-            }
-            if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
-              break;
-            }
-            continue;
-          }
-          const invOutcome = pickRes?.outcome?.kind === "inventory" ? pickRes.outcome : null;
-          if (invOutcome?.settledBy === "rejected") {
-            const errText = invOutcome.error ?? "";
-            if (isQuestTimerRejectionError(errText)) {
-              questTimerSkipNames.add(lowerName);
-              skippedNames.push(`${item.name} (quest-timer)`);
-            } else {
-              skippedNames.push(`${item.name} (rejected)`);
-            }
-            continue;
-          }
-          if (pickRes.accepted) {
-            itemsLooted++;
-            pickedGuids.add(item.guid);
-            pickedNames.push(item.name);
-            if (entry.kitRank && entry.kitRank > bestCarriedKitRank) {
-              bestCarriedKitRank = entry.kitRank;
-            }
-            if (entry.isCantrip) {
-              cantripsLooted.push(item.name);
-            }
-            if (item.isRare) {
-              raresLooted.push(item.name);
-              await ctx.hud.toast(`Looted RARE: ${item.name}!`, "success", "alert");
-            }
-          }
-        }
-        for (const raw of rawItems) {
-          if (!pickedGuids.has(raw.guid) && !toLoot.some((e) => e.item.guid === raw.guid)) {
-            skippedNames.push(raw.name);
-          }
-        }
-        if (pickedNames.length > 0 || rawItems.length > 0) {
-          const preview = pickedNames.slice(0, 4).join(", ");
-          const extra = pickedNames.length > 4 ? ` +${pickedNames.length - 4} more` : "";
-          const cantripNote =
-            cantripsLooted.length > 0 ? ` [cantrip: ${cantripsLooted.join(", ")}]` : "";
-          ctx.beat?.(
-            "loot",
-            pickedNames.length > 0
-              ? `Looted ${pickedNames.length}/${rawItems.length} item(s) from ${corpse.name}: ${preview}${extra}${cantripNote}`
-              : `Inspected ${corpse.name}: skipped all ${rawItems.length} item(s)`,
-            {
-              corpse: corpse.name,
-              seenCount: rawItems.length,
-              count: pickedNames.length,
-              items: pickedNames.slice(0, 12),
-              ...(skippedNames.length > 0 ? { skipped: skippedNames.slice(0, 12) } : {}),
-              ...(cantripsLooted.length > 0 ? { cantrips: cantripsLooted } : {}),
-            },
-          );
-        }
-
-        const remainingVisibleMs = MIN_LOOT_WINDOW_VISIBLE_MS - (Date.now() - openedAt);
-        if (remainingVisibleMs > 0) {
-          await ctx.sleep(remainingVisibleMs);
-        }
-
-        await ctx.client
-          .command(
-            { kind: "close-container", guid: corpse.guid },
-            { until: "settled", timeoutMs: 3_000 },
-            ctx.signal,
-          )
-          .catch(() => {});
-        corpsesLooted++;
-      } catch (err) {
-        if (err instanceof PausedInterruptedError) {
-          idx--;
-          continue;
-        }
-        // Skip corpses that decayed or left PVS while iterating.
-        if (
-          err instanceof LiveApiError &&
-          !(err instanceof BotPausedError) &&
-          (err.status === 400 || err.status === 404)
-        ) {
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    const rareSuffix = raresLooted.length > 0 ? ` Rares: ${raresLooted.join(", ")}!` : "";
-    const summary = `Looted ${itemsLooted} item(s) from ${corpsesLooted} corpse(s).${rareSuffix}`;
-    await ctx.sayLocal(summary);
-    return {
-      summary,
-      data: {
-        corpsesLooted,
-        itemsLooted,
-        ...(raresLooted.length > 0 ? { raresLooted } : {}),
-      },
-    };
+    return await runLootPass(ctx, args);
   },
 });
+
+async function runLootPass(
+  ctx: TaskContext,
+  args: Record<string, string | boolean>,
+  visitedCorpseGuids?: Set<number>,
+) {
+  const maxRange = parseNumberArg(args.range ?? args.radius, 18, 3);
+  const matchFilter = typeof args.match === "string" ? args.match.toLowerCase() : null;
+  const raresOnly = args.rares === true;
+  const valuableOnly = args.valuable === true;
+  if (raresOnly && valuableOnly) {
+    throw new Error(
+      "Cannot combine --rares (rares only) with --valuable (already keeps all rares). Pass --valuable alone or --rares alone.",
+    );
+  }
+  // Only load `loot-rules.json` when running `--valuable` so `--own` / `--rares` / `--match`
+  // corpse recovery cannot fail on malformed loot rules.
+  const storedRules = valuableOnly ? loadLootRules(ctx.state) : null;
+  const nowMs = Date.now();
+  const activeRules = storedRules
+    ? storedRules.rules.filter((r) => !r.expiresAt || Date.parse(r.expiresAt) > nowMs)
+    : [];
+  const minValuePerBurden = parseNumberArg(
+    args["min-ratio"],
+    storedRules ? storedRules.minValuePerBurden : DEFAULT_MIN_VALUE_PER_BURDEN,
+    1,
+  );
+  const maxBurden = parseNumberArg(
+    args["max-burden"],
+    storedRules ? storedRules.maxBurden : DEFAULT_MAX_LOOT_BURDEN,
+    0.2,
+  );
+  const ownOnly = args.own === true;
+  const quiet = args.quiet === true;
+
+  const [self, survivalResources, spellsRes, sheetRes, equipRes] = await Promise.all([
+    ctx.client.getSelf(ctx.signal),
+    loadSurvivalResources(ctx),
+    valuableOnly ? ctx.client.getSpells(undefined, ctx.signal).catch(() => []) : [],
+    valuableOnly ? ctx.client.getSelfSheet(ctx.signal).catch(() => null) : null,
+    valuableOnly ? ctx.client.getEquipment(ctx.signal).catch(() => null) : null,
+  ]);
+  const spellCatalog = new Map<number, SpellCatalogEntry>();
+  for (const s of spellsRes) {
+    spellCatalog.set(s.id, {
+      name: s.name,
+      school: s.school,
+      isBeneficial: s.isBeneficial,
+      power: s.power,
+    });
+  }
+  const untrainedSchools = new Set<string>();
+  for (const entry of sheetRes?.skills ?? []) {
+    const skillType = entry.stat?.skillType;
+    const training = entry.stat?.training;
+    if (
+      skillType &&
+      MAGIC_BUFF_SCHOOLS.has(skillType) &&
+      (training === "Untrained" || training === "Unusable")
+    ) {
+      untrainedSchools.add(skillType);
+    }
+  }
+  const skillLevels = sheetRes ? extractSkillLevels(sheetRes) : undefined;
+  const maxBurdenUnits = extractMaxBurdenUnits(sheetRes);
+  const needsWornArmor =
+    valuableOnly && activeRules.some((r) => r.match.minArmorDelta !== undefined);
+  const equippedDetails =
+    needsWornArmor && equipRes?.items?.length
+      ? await Promise.all(
+          equipRes.items.map((eq) =>
+            ctx.client
+              .appraiseEntityProperties(eq.guid, ctx.signal, { includeInspection: true })
+              .catch(() => null),
+          ),
+        )
+      : [];
+  const wornBaseArmorBySlot = needsWornArmor
+    ? buildWornBaseArmorBySlot(equippedDetails)
+    : undefined;
+  const selfName = (self.name ?? "").toLowerCase();
+  // `loadSurvivalResources` already picked the highest-tier carried kit from inventory.
+  let bestCarriedKitRank = survivalResources.healingKit
+    ? healingKitTierRank(survivalResources.healingKit.name)
+    : 0;
+
+  const allCorpses = await findNearbyCorpses(ctx, { maxRange, ownOnly, selfName });
+  const corpses = visitedCorpseGuids
+    ? allCorpses.filter((c) => !visitedCorpseGuids.has(c.guid))
+    : allCorpses;
+
+  if (corpses.length === 0) {
+    const msg = `No corpses found within ${maxRange}m.`;
+    if (!quiet) await ctx.sayLocal(msg);
+    return { summary: msg, data: { corpsesLooted: 0, itemsLooted: 0 } };
+  }
+
+  let corpsesLooted = 0;
+  let itemsLooted = 0;
+  let lastPickupAt: number | null = null;
+  const raresLooted: string[] = [];
+  const questTimerSkipNames = new Set<string>();
+
+  for (let idx = 0; idx < corpses.length; idx++) {
+    await ctx.checkpoint();
+    const corpse = corpses[idx];
+    if (!corpse) continue;
+
+    ctx.hud.setProgress([
+      `Looting corpse **${idx + 1}/${corpses.length}**: ${corpse.name}`,
+      `Items looted: **${itemsLooted}**`,
+    ]);
+
+    try {
+      if ((corpse.distanceToSelf ?? 0) > 3.5) {
+        const nav = await navigateToEntity(ctx, corpse.guid, {
+          arrivalDistance: 2.5,
+          maxSteps: 10,
+          doorPolicy: "open-only",
+        });
+        if (!nav.reached) {
+          continue;
+        }
+      }
+
+      const curSelf = await ctx.client.getSelf(ctx.signal);
+      if (curSelf.health <= 0) {
+        break;
+      }
+      const session = await openWorldContainerSession(
+        ctx,
+        corpse.guid,
+        curSelf,
+        lastPickupAt,
+        5_000,
+      );
+      if (!session.opened) {
+        continue;
+      }
+      visitedCorpseGuids?.add(corpse.guid);
+
+      const container = session.inv.containers.find((c) => c.guid === corpse.guid);
+      const rawCandidates: {
+        item: LiveApiSchemas["InventoryItemView"];
+        matchesExplicit: boolean;
+      }[] = [];
+      for (const item of container?.items ?? []) {
+        const matchesExplicit =
+          matchFilter !== null && item.name.toLowerCase().includes(matchFilter);
+        if (!matchesExplicit && ((raresOnly && !item.isRare) || matchFilter !== null)) {
+          continue;
+        }
+        rawCandidates.push({ item, matchesExplicit });
+      }
+
+      const toLoot: {
+        item: LiveApiSchemas["InventoryItemView"];
+        weightless: boolean;
+        itemBurden?: number;
+        isCantrip?: boolean;
+        kitRank?: number;
+      }[] = [];
+      let bestCorpseKitRank = bestCarriedKitRank;
+
+      // Pass 1: fast-path classification + collect items needing server appraisal.
+      const initialDecisions: {
+        item: LiveApiSchemas["InventoryItemView"];
+        matchesExplicit: boolean;
+        decision: LootCandidateDecision | null;
+      }[] = [];
+      const needAppraisal: LiveApiSchemas["InventoryItemView"][] = [];
+
+      for (const { item, matchesExplicit } of rawCandidates) {
+        if (!valuableOnly || matchesExplicit) {
+          initialDecisions.push({ item, matchesExplicit, decision: null });
+          continue;
+        }
+        const decision = evaluateLootCandidate(item, null, {
+          minValuePerBurden,
+          bestCarriedKitRank: bestCorpseKitRank,
+          rules: activeRules,
+          nowMs,
+        });
+        if (
+          decision.action === "keep" &&
+          decision.kitRank &&
+          decision.kitRank > bestCorpseKitRank
+        ) {
+          bestCorpseKitRank = decision.kitRank;
+        }
+        if (decision.action === "appraise") {
+          needAppraisal.push(item);
+        }
+        initialDecisions.push({ item, matchesExplicit, decision });
+      }
+
+      // Pass 2: pipeline appraisals concurrently in bounded batches instead of serial RTTs.
+      const appraisedByGuid = new Map<number, LiveApiSchemas["EntityDetail"] | null>();
+      for (let i = 0; i < needAppraisal.length; i += APPRAISAL_BATCH_SIZE) {
+        const batch = needAppraisal.slice(i, i + APPRAISAL_BATCH_SIZE);
+        const details = await Promise.all(
+          batch.map((item) =>
+            ctx.client
+              .appraiseEntityProperties(item.guid, ctx.signal, { includeInspection: true })
+              .catch(() => null),
+          ),
+        );
+        for (let j = 0; j < batch.length; j++) {
+          const batchItem = batch[j];
+          if (batchItem) {
+            appraisedByGuid.set(batchItem.guid, details[j] ?? null);
+          }
+        }
+      }
+
+      // Pass 3: finalize keep list preserving corpse order.
+      for (const entry of initialDecisions) {
+        if (!valuableOnly || entry.matchesExplicit) {
+          toLoot.push({ item: entry.item, weightless: true });
+          continue;
+        }
+        let decision = entry.decision;
+        if (decision?.action === "appraise") {
+          const detail = appraisedByGuid.get(entry.item.guid) ?? null;
+          decision = evaluateLootCandidate(entry.item, detail, {
+            minValuePerBurden,
+            bestCarriedKitRank: bestCorpseKitRank,
+            rules: activeRules,
+            nowMs,
+            spellCatalog,
+            untrainedSchools,
+            ...(wornBaseArmorBySlot ? { wornBaseArmorBySlot } : {}),
+            ...(skillLevels ? { skillLevels } : {}),
+          });
+        }
+        if (decision?.action === "keep") {
+          if (decision.kitRank && decision.kitRank > bestCorpseKitRank) {
+            bestCorpseKitRank = decision.kitRank;
+          }
+          toLoot.push({
+            item: entry.item,
+            weightless: decision.weightless,
+            ...(decision.itemBurden !== undefined ? { itemBurden: decision.itemBurden } : {}),
+            ...(decision.isCantrip ? { isCantrip: true } : {}),
+            ...(decision.kitRank ? { kitRank: decision.kitRank } : {}),
+          });
+        }
+      }
+
+      const pickedNames: string[] = [];
+      const skippedNames: string[] = [];
+      const cantripsLooted: string[] = [];
+      const pickedGuids = new Set<number>();
+      let playerLost = false;
+      // Track last survival snapshot so fast corpse recovery (`--own` / `--match`) avoids a
+      // redundant `getSelf()` RTT before every single item while staying protected under fire.
+      let lastSelfSnapshot: LiveApiSchemas["SelfView"] = curSelf;
+      let lastSelfCheckAt = Date.now();
+      // Check survival once up front with the already-fetched `curSelf` (zero extra RTT when healthy).
+      const initialCheck = await healAndReopenCorpseIfNeeded(
+        ctx,
+        survivalResources,
+        corpse.guid,
+        lastSelfSnapshot,
+      );
+      lastSelfSnapshot = initialCheck.self;
+      if (lastSelfSnapshot.health <= 0) {
+        break;
+      }
+      if (!initialCheck.reopened) {
+        continue;
+      }
+      for (const entry of toLoot) {
+        const { item } = entry;
+        await ctx.checkpoint();
+        const needsBurdenCheck = valuableOnly && !entry.weightless;
+        if (needsBurdenCheck || Date.now() - lastSelfCheckAt >= LOOT_SURVIVAL_CHECK_INTERVAL_MS) {
+          const check = await healAndReopenCorpseIfNeeded(ctx, survivalResources, corpse.guid);
+          lastSelfSnapshot = check.self;
+          lastSelfCheckAt = Date.now();
+          if (lastSelfSnapshot.health <= 0) {
+            playerLost = true;
+            break;
+          }
+          if (!check.reopened) {
+            break;
+          }
+        }
+        if (needsBurdenCheck) {
+          const curBurden = lastSelfSnapshot.burden ?? 0;
+          const burdenCheck = checkBurdenLimit(
+            curBurden,
+            entry.itemBurden,
+            maxBurdenUnits,
+            maxBurden,
+          );
+          if (burdenCheck.exceeds) {
+            const label =
+              curBurden >= maxBurden
+                ? `${item.name} (burden)`
+                : `${item.name} (burden ${Math.round(burdenCheck.projectedBurden * 100)}%>${Math.round(maxBurden * 100)}%)`;
+            skippedNames.push(label);
+            continue;
+          }
+        }
+        const outcome = await pickupContainerItem(ctx, item, questTimerSkipNames);
+        if (outcome.status === "abort-container") {
+          playerLost = outcome.playerLost;
+          break;
+        }
+        if (outcome.status === "skipped") {
+          skippedNames.push(outcome.label);
+          continue;
+        }
+        if (outcome.status === "picked") {
+          itemsLooted++;
+          lastPickupAt = outcome.pickedAt;
+          pickedGuids.add(item.guid);
+          pickedNames.push(item.name);
+          if (entry.kitRank && entry.kitRank > bestCarriedKitRank) {
+            bestCarriedKitRank = entry.kitRank;
+          }
+          if (entry.isCantrip) {
+            cantripsLooted.push(item.name);
+          }
+          if (item.isRare) {
+            raresLooted.push(item.name);
+            await ctx.hud.toast(`Looted RARE: ${item.name}!`, "success", "alert");
+          }
+        }
+      }
+      const toLootGuids = new Set(toLoot.map((e) => e.item.guid));
+      for (const { item } of rawCandidates) {
+        if (!pickedGuids.has(item.guid) && !toLootGuids.has(item.guid)) {
+          skippedNames.push(item.name);
+        }
+      }
+      if (pickedNames.length > 0 || rawCandidates.length > 0) {
+        const preview = pickedNames.slice(0, 4).join(", ");
+        const extra = pickedNames.length > 4 ? ` +${pickedNames.length - 4} more` : "";
+        const cantripNote =
+          cantripsLooted.length > 0 ? ` [cantrip: ${cantripsLooted.join(", ")}]` : "";
+        ctx.beat?.(
+          "loot",
+          pickedNames.length > 0
+            ? `Looted ${pickedNames.length}/${rawCandidates.length} item(s) from ${corpse.name}: ${preview}${extra}${cantripNote}`
+            : `Inspected ${corpse.name}: skipped all ${rawCandidates.length} item(s)`,
+          {
+            corpse: corpse.name,
+            seenCount: rawCandidates.length,
+            count: pickedNames.length,
+            items: pickedNames.slice(0, 12),
+            ...(skippedNames.length > 0 ? { skipped: skippedNames.slice(0, 12) } : {}),
+            ...(cantripsLooted.length > 0 ? { cantrips: cantripsLooted } : {}),
+          },
+        );
+      }
+
+      if (playerLost) {
+        break;
+      }
+
+      await closeWorldContainerSession(ctx, corpse.guid, session.openedAt);
+      corpsesLooted++;
+    } catch (err) {
+      if (err instanceof PausedInterruptedError) {
+        idx--;
+        continue;
+      }
+      // Skip corpses that decayed or left PVS while iterating.
+      if (
+        err instanceof LiveApiError &&
+        !(err instanceof BotPausedError) &&
+        (err.status === 400 || err.status === 404)
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const rareSuffix = raresLooted.length > 0 ? ` Rares: ${raresLooted.join(", ")}!` : "";
+  const summary = `Looted ${itemsLooted} item(s) from ${corpsesLooted} corpse(s).${rareSuffix}`;
+  if (!quiet) await ctx.sayLocal(summary);
+  return {
+    summary,
+    data: {
+      corpsesLooted,
+      itemsLooted,
+      ...(raresLooted.length > 0 ? { raresLooted } : {}),
+    },
+  };
+}
+
+/** Quietly run a v2 `--valuable` loot pass over nearby corpses (used by `travel --combat clear`). */
+export async function lootValuableCorpsesNearby(
+  ctx: TaskContext,
+  maxRange = 18,
+  visitedCorpseGuids?: Set<number>,
+): Promise<void> {
+  await runLootPass(
+    ctx,
+    { range: String(maxRange), valuable: true, quiet: true },
+    visitedCorpseGuids,
+  );
+}
+
+export default lootTask;

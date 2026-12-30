@@ -13,6 +13,7 @@ import {
   IDENTITY_ROTATION,
   makePathGoal,
   offsetOutdoorPosition,
+  offsetPosition,
   resolveCellFloorPosition,
 } from "./nav-primitives.js";
 import {
@@ -75,6 +76,13 @@ const COMBAT_TICK_MS = 260;
 const OBSTRUCTED_COOLDOWN_MS = 8_000;
 /** Default watchdog window with no kills or target HP drops before combat escalates as `"stalled"`. */
 export const DEFAULT_NO_PROGRESS_TIMEOUT_MS = 20_000;
+/** Consecutive `attack-done: ActionCancelled` events (with zero swings commenced/landed) before melee stalls early. */
+export const ACTION_CANCELLED_STALL_COUNT = 6;
+/** Lower `ActionCancelled` threshold when `h3d` has already exhausted retries and emitted `outcome: "failed"`. */
+export const ACTION_CANCELLED_FAILED_MIN_COUNT = 4;
+/** Elapsed no-progress time before a melee loop breaks `alreadyEngagingTarget` to re-seat and re-swing. */
+export const MELEE_REENGAGE_STALL_MS = 8_000;
+const MELEE_RAMP_DZ_THRESHOLD_M = 0.35;
 const MELEE_ARRIVAL_DIST_M = 1.8;
 const MELEE_APPROACH_THRESHOLD_M = 2.8;
 const MISSILE_ARRIVAL_DIST_M = 20;
@@ -116,6 +124,7 @@ interface HostileSelectionOptions {
   preferredName?: string | null;
   maxDistance: number;
   obstructedCooldowns?: Map<number, number>;
+  excludeGuids?: ReadonlySet<number>;
   defensiveOnly?: boolean;
   recentAttackers?: ReadonlySet<number>;
 }
@@ -140,6 +149,9 @@ export function rankHostileCandidates(
       return false;
     }
     if (e.isDead || !e.isHostile) {
+      return false;
+    }
+    if (options.excludeGuids?.has(e.guid)) {
       return false;
     }
     if (options.defensiveOnly && !isAttacker(e) && !isExplicitTarget(e)) {
@@ -408,6 +420,8 @@ export interface EngageCombatOptions {
   targetGuid?: number | null;
   /** Explicit case-insensitive target name substring. */
   targetName?: string | null;
+  /** Optional entity GUIDs temporarily excluded from target selection (e.g. stall-suppressed mobs). */
+  excludeGuids?: ReadonlySet<number>;
   /** Movement & positioning posture (`auto` | `kite` | `pull` | `stand`, default `"auto"`). */
   tactic?: CombatTactic;
   /** Optional survival reflex config override. */
@@ -422,7 +436,7 @@ export interface EngageCombatOptions {
   noProgressTimeoutMs?: number;
   /** Exit cleanly with `reason: "flee-needed"` when overwhelmed by attackers or critically low on stamina + HP. */
   fleeOnOverwhelmed?: boolean;
-  /** Active attacker count threshold for `fleeOnOverwhelmed` when HP < 70% (default `5`). */
+  /** Active attacker count threshold for `fleeOnOverwhelmed` when HP < `OVERWHELMED_HP_THRESHOLD` (default `5`). */
   maxActiveAttackers?: number;
 }
 
@@ -450,11 +464,17 @@ export interface EngageCombatResult {
     combatMode: string;
     lastTargetHp: number | null;
     noProgressMs: number;
+    /** Consecutive `ActionCancelled` `attack-done` events observed before early stall abort. */
+    actionCancelledCount?: number;
+    /** Last `WeenieError` name reported by `attack-done` when aborted on combat feedback errors. */
+    lastAttackError?: string;
   };
 }
 
-/** Default active attacker threshold that triggers a disengage/flee when HP drops below 70%. */
+/** Default active attacker threshold that triggers a disengage/flee when HP drops below `OVERWHELMED_HP_THRESHOLD`. */
 export const DEFAULT_FLEE_ATTACKER_THRESHOLD = 5;
+/** Health fraction below which `maxActiveAttackers` triggers an `"overwhelmed"` disengage. */
+export const OVERWHELMED_HP_THRESHOLD = 0.6;
 
 /**
  * Pure disengage predicate deciding whether combat should flee to break aggro rather than
@@ -468,7 +488,7 @@ export function shouldFleeCombat(
 ): "overwhelmed" | "exhausted" | null {
   const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
   const stamFrac = self.staminaMax > 0 ? self.stamina / self.staminaMax : 1;
-  if (activeAttackerCount >= maxActiveAttackers && hpFrac < 0.7) {
+  if (activeAttackerCount >= maxActiveAttackers && hpFrac < OVERWHELMED_HP_THRESHOLD) {
     return "overwhelmed";
   }
   // At 0 stamina, AC drops Melee/Missile Defense to 0 and prevents attacking — disengage before
@@ -945,17 +965,7 @@ export async function chooseClearStrafeDirection(
   const dirBackLeft = { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 };
   const dirs = [dirRight, dirLeft, dirBack, dirBackRight, dirBackLeft] as const;
   const makeStepPos = (dx: number, dy: number, zOffset: number): LiveApiSchemas["WorldPosition"] =>
-    isIndoorLandblock(selfPos.landblockId)
-      ? {
-          landblockId: toUint32(selfPos.landblockId),
-          coords: {
-            x: selfPos.coords.x + dx * probeDist,
-            y: selfPos.coords.y + dy * probeDist,
-            z: selfPos.coords.z + zOffset,
-          },
-          rotation: selfPos.rotation,
-        }
-      : offsetOutdoorPosition(selfPos, dx * probeDist, dy * probeDist, selfPos.coords.z + zOffset);
+    offsetPosition(selfPos, dx * probeDist, dy * probeDist, selfPos.coords.z + zOffset);
 
   const rays: LiveApiSchemas["RaycastSpec"][] = dirs.map((d) => ({
     from: {
@@ -1147,6 +1157,7 @@ interface CombatSessionConfig {
   readonly disableLoadoutSwap: boolean;
   readonly disableSummon: boolean;
   readonly noProgressTimeoutMs: number;
+  readonly excludeGuids: ReadonlySet<number> | undefined;
 }
 
 interface DamageProbe {
@@ -1154,6 +1165,34 @@ interface DamageProbe {
   kind: DamageElement | "nether";
   healthFraction: number;
   zeroDamageStreak: number;
+}
+
+interface CornerBackState {
+  cellId: number | null;
+  count: number;
+  lastAt: number;
+  /** Set after a corner-back pulse or re-approach steer so melee re-issues `begin-combat`. */
+  needsReengage: boolean;
+}
+
+interface CancelWatchState {
+  /** Cursor for incremental `GET /v1/events?topics=combat` polling (`null` until lazily initialized). */
+  seq: number | null;
+  /** Only count `attack-done: ActionCancelled` events at or after this timestamp. */
+  sinceTs: number;
+  /** Consecutive `attack-done: ActionCancelled` events with zero swings commenced/landed/evaded. */
+  streak: number;
+  /** True once `h3d` emitted `outcome: "failed"` for `ActionCancelled` in the current streak. */
+  failed: boolean;
+  /** Last `WeenieError` string observed in the active cancellation streak. */
+  lastError: string | null;
+}
+
+interface ProgressWatchdogState {
+  lastProgressAt: number;
+  lastTargetEngagedAt: number;
+  lastMeleeReengageAt: number;
+  lastObservedTargetHp: { guid: number; hp: number } | null;
 }
 
 interface CombatSessionState {
@@ -1178,13 +1217,113 @@ interface CombatSessionState {
   lastSteerAt: number;
   /** Timestamp of the most recent successful corner-escape `steer`, protected from `drive-pulse` clobbering. */
   lastEscapeSteerAt: number;
+  cornerBack: CornerBackState;
   pullRetreating: boolean;
   /** Tracks consecutive physical-approach ticks without closing distance (e.g. target across a pit/ledge). */
   approachStall: { guid: number; lastDist: number; ticks: number } | null;
-  /** Timestamp of the last kill or observed target HP drop for the no-progress watchdog. */
-  lastProgressAt: number;
-  /** Last observed target HP fraction for detecting damage progress. */
-  lastObservedTargetHp: { guid: number; hp: number } | null;
+  watchdog: ProgressWatchdogState;
+  cancelWatch: CancelWatchState;
+}
+
+function resetCancelWatch(state: CombatSessionState, now: number): void {
+  state.cancelWatch.sinceTs = now;
+  state.cancelWatch.streak = 0;
+  state.cancelWatch.failed = false;
+  state.cancelWatch.lastError = null;
+}
+
+function recordCombatProgress(
+  state: CombatSessionState,
+  now: number,
+  observedHp: { guid: number; hp: number } | null,
+): void {
+  state.watchdog.lastProgressAt = now;
+  state.watchdog.lastMeleeReengageAt = 0;
+  state.watchdog.lastObservedTargetHp = observedHp;
+  resetCancelWatch(state, now);
+}
+
+/**
+ * Pure reducer over `GET /v1/events?topics=combat` envelopes tracking consecutive
+ * `attack-done: ActionCancelled` failures since `sinceTs`. Any commenced, landed, or
+ * evaded outgoing attack resets the streak so normal combat never false-triggers.
+ */
+export function reduceCombatActionCancelledStreak(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+  streak: number,
+  failed: boolean,
+  lastError: string | null = null,
+): { streak: number; failed: boolean; lastError: string | null; triggered: boolean } {
+  let nextStreak = streak;
+  let nextFailed = failed;
+  let nextLastError = lastError;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs) continue;
+    if (env.event.kind !== "combat-feedback") continue;
+    const detail = env.event.detail;
+    if (
+      detail.kind === "attack-commenced" ||
+      detail.kind === "attacker-notification" ||
+      detail.kind === "evasion-attacker"
+    ) {
+      nextStreak = 0;
+      nextFailed = false;
+      nextLastError = null;
+      continue;
+    }
+    if (
+      detail.kind === "attack-done" &&
+      !detail.ok &&
+      typeof detail.error === "string" &&
+      /action\s*cancelled/i.test(detail.error)
+    ) {
+      nextStreak++;
+      nextLastError = detail.error;
+      if (detail.outcome === "failed") {
+        nextFailed = true;
+      }
+    }
+  }
+  return {
+    streak: nextStreak,
+    failed: nextFailed,
+    lastError: nextLastError,
+    triggered:
+      nextStreak >= ACTION_CANCELLED_STALL_COUNT ||
+      (nextFailed && nextStreak >= ACTION_CANCELLED_FAILED_MIN_COUNT),
+  };
+}
+
+/** Incrementally fetch `combat` feedback events without mutating streak state yet. */
+async function fetchCombatFeedbackPage(
+  ctx: TaskContext,
+  state: CombatSessionState,
+): Promise<LiveApiSchemas["ApiEventEnvelope"][] | null> {
+  // Lazily advance to the live event head on first melee tick so pre-fight history is never replayed.
+  if (state.cancelWatch.seq === null) {
+    let cursor = 0;
+    for (;;) {
+      const page = await ctx.client
+        .getEvents({ since: cursor, topics: "combat", limit: 500 }, ctx.signal)
+        .catch(() => null);
+      if (!page) return null;
+      const next = page.nextSeq;
+      if (page.events.length < 500 || next === cursor) {
+        cursor = next;
+        break;
+      }
+      cursor = next;
+    }
+    state.cancelWatch.seq = cursor;
+    return null;
+  }
+  const page = await ctx.client
+    .getEvents({ since: state.cancelWatch.seq, topics: "combat", limit: 100 }, ctx.signal)
+    .catch(() => null);
+  if (!page) return null;
+  state.cancelWatch.seq = page.nextSeq;
+  return page.events;
 }
 
 function targetIneffectiveKey(
@@ -1369,6 +1508,7 @@ async function selectCombatTarget(
     preferredName: cfg.explicitName,
     maxDistance: cfg.maxRange,
     obstructedCooldowns: state.obstructedCooldowns,
+    ...(cfg.excludeGuids ? { excludeGuids: cfg.excludeGuids } : {}),
     defensiveOnly: cfg.defensiveOnly,
     recentAttackers,
   });
@@ -1473,6 +1613,146 @@ async function selectCombatTarget(
   return null;
 }
 
+const MELEE_WALL_BACK_COOLDOWN_MS = 1_500;
+const MELEE_WALL_BACK_PULSE_MS = 500;
+const MAX_MELEE_WALL_BACK_PULSES = 4;
+const MELEE_CORNER_SCAN_DIST_M = 12.0;
+/** Maximum wall distance (m) on both orthogonal rays to qualify as a reachable nearby corner. */
+export const MELEE_CORNER_MAX_WALL_DIST_M = 8.0;
+const MELEE_CORNER_PINNED_DIST_M = 1.8;
+const MELEE_CORNER_OPEN_DIST_M = 2.5;
+const CORNER_RAY_COUNT = 8;
+
+export interface MeleeCornerEvaluation {
+  /** `true` only when two orthogonal walls hug the fighter (`<= 1.8m`) with open room opposite. */
+  pinned: boolean;
+  /** World-space XY direction (`atan2(dy, dx)`) pointing straight out of the corner into open room. */
+  faceAngleRad: number;
+  /** World-space XY direction (`atan2(dy, dx)`) pointing into the corner (for `backward` pulses). */
+  backAngleRad: number;
+}
+
+/**
+ * Evaluate an 8-ray horizontal ring (`angle = i * PI / 4`, `0 = +X East`, CCW) around a melee
+ * fighter to distinguish **true corners** (two orthogonal walls meeting) from flat walls or
+ * narrow doorways, and pick the best corner direction to back into away from the attacker pack.
+ */
+export function evaluateMeleeCornerRays(
+  hitDistances: readonly (number | null)[],
+  preferAwayAngleRad?: number | null,
+): MeleeCornerEvaluation | null {
+  if (hitDistances.length !== CORNER_RAY_COUNT) return null;
+
+  const isOpen = (idx: number): boolean => {
+    const d = hitDistances[idx % CORNER_RAY_COUNT];
+    return d === null || d === undefined || d >= MELEE_CORNER_OPEN_DIST_M;
+  };
+
+  let best: (MeleeCornerEvaluation & { score: number }) | null = null;
+  for (let i = 0; i < CORNER_RAY_COUNT; i++) {
+    const d1 = hitDistances[i];
+    const d2 = hitDistances[(i + 2) % CORNER_RAY_COUNT];
+    if (
+      d1 === null ||
+      d1 === undefined ||
+      d2 === null ||
+      d2 === undefined ||
+      d1 > MELEE_CORNER_MAX_WALL_DIST_M ||
+      d2 > MELEE_CORNER_MAX_WALL_DIST_M
+    ) {
+      continue;
+    }
+    // Require open room on the opposite arc so narrow corridors/doorways never count as corners.
+    const oppositeOpen = isOpen(i + 4) || isOpen(i + 5) || isOpen(i + 6);
+    if (!oppositeOpen) continue;
+
+    const pinned = d1 <= MELEE_CORNER_PINNED_DIST_M && d2 <= MELEE_CORNER_PINNED_DIST_M;
+    const backAngleRad = (((i + 1) % CORNER_RAY_COUNT) * Math.PI) / 4;
+    const faceAngleRad = (((i + 5) % CORNER_RAY_COUNT) * Math.PI) / 4;
+
+    // Penalize corners that lie behind the attacker centroid so we don't try to walk through mobs.
+    let score = Math.hypot(d1, d2);
+    if (preferAwayAngleRad !== null && preferAwayAngleRad !== undefined) {
+      const alignment = Math.cos(backAngleRad - preferAwayAngleRad);
+      if (alignment < -0.2) {
+        score += 10;
+      } else {
+        score -= alignment * 2;
+      }
+    }
+
+    if (!best || (pinned && !best.pinned) || (pinned === best.pinned && score < best.score)) {
+      best = { pinned, faceAngleRad, backAngleRad, score };
+    }
+  }
+
+  if (!best) return null;
+  return {
+    pinned: best.pinned,
+    faceAngleRad: best.faceAngleRad,
+    backAngleRad: best.backAngleRad,
+  };
+}
+
+/** Build the 8 horizontal chest-height rays used by `evaluateMeleeCornerRays`. */
+function buildCornerScanRays(
+  selfPos: LiveApiSchemas["WorldPosition"],
+): LiveApiSchemas["RaycastSpec"][] {
+  const fromZ = selfPos.coords.z + CHEST_RAY_Z_OFFSET_M;
+  const rays: LiveApiSchemas["RaycastSpec"][] = [];
+  for (let i = 0; i < CORNER_RAY_COUNT; i++) {
+    const angle = (i * Math.PI) / 4;
+    rays.push({
+      from: {
+        landblockId: selfPos.landblockId,
+        coords: { x: selfPos.coords.x, y: selfPos.coords.y, z: fromZ },
+      },
+      to: {
+        landblockId: selfPos.landblockId,
+        coords: {
+          x: selfPos.coords.x + Math.cos(angle) * MELEE_CORNER_SCAN_DIST_M,
+          y: selfPos.coords.y + Math.sin(angle) * MELEE_CORNER_SCAN_DIST_M,
+          z: fromZ,
+        },
+      },
+    });
+  }
+  return rays;
+}
+
+/**
+ * Compute the 2D XY centroid of same-cell `attackers` so corner selection prefers backing away
+ * from the active pack rather than walking through it.
+ */
+export function computeAttackerCentroid(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  attackers: readonly LiveApiSchemas["EntitySummary"][],
+): { x: number; y: number } | null {
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const selfCell = toUint32(selfPos.landblockId);
+  for (const attacker of attackers) {
+    if (!attacker.position) continue;
+    if (toUint32(attacker.position.landblockId) !== selfCell) continue;
+    sumX += attacker.position.coords.x;
+    sumY += attacker.position.coords.y;
+    count++;
+  }
+  if (count === 0) return null;
+  return { x: sumX / count, y: sumY / count };
+}
+
+/** Return true when `combatState` reports an in-flight attack/charge/readiness sequence. */
+function isCombatSequenceActive(combatState: LiveApiSchemas["CombatView"] | null): boolean {
+  return (
+    combatState !== null &&
+    combatState.state !== undefined &&
+    combatState.state !== "idle" &&
+    combatState.state !== "retiring"
+  );
+}
+
 /** Run concurrent move-while-casting positioning (cover, pull retreat, circle-strafe, or curved orbit). */
 async function stepCombatMovement(
   ctx: TaskContext,
@@ -1481,6 +1761,7 @@ async function stepCombatMovement(
   targetIntel: ResolvedCreatureIntel | null,
   aliveHostiles: readonly LiveApiSchemas["EntitySummary"][],
   activeAttackers: readonly LiveApiSchemas["EntitySummary"][],
+  combatState: LiveApiSchemas["CombatView"] | null,
   tactic: "stand" | "kite" | "pull",
   indoor: boolean,
   cfg: CombatSessionConfig,
@@ -1491,6 +1772,95 @@ async function stepCombatMovement(
   if (!indoor && now - state.lastOrbitFlipAt >= ORBIT_FLIP_INTERVAL_MS) {
     state.orbitSign = state.orbitSign === 1 ? -1 : 1;
     state.lastOrbitFlipAt = now;
+  }
+
+  // Indoor melee corner-tanking: raycast an 8-direction ring to locate a TRUE corner (two
+  // orthogonal walls meeting with open room opposite — never mistaking a flat wall for a corner).
+  // Back into the corner while facing straight out into the room so rear flanks stay blocked.
+  // Require a live non-active `combatState` so a transient `getCombat()` error never cancels an
+  // in-flight swing (`Action cancelled.`) or fights `steer(approach)` when closing on a pack.
+  if (
+    cfg.style === "melee" &&
+    indoor &&
+    self.position &&
+    activeAttackers.length >= 2 &&
+    !self.busy &&
+    combatState !== null &&
+    !isCombatSequenceActive(combatState)
+  ) {
+    const cellId = toUint32(self.position.landblockId);
+    if (state.cornerBack.cellId !== cellId) {
+      state.cornerBack.cellId = cellId;
+      state.cornerBack.count = 0;
+    }
+    if (
+      state.cornerBack.count < MAX_MELEE_WALL_BACK_PULSES &&
+      now - state.cornerBack.lastAt >= MELEE_WALL_BACK_COOLDOWN_MS
+    ) {
+      const rayRes = await ctx.client
+        .preview(
+          {
+            kind: "raycast",
+            includeDynamicDoors: true,
+            rays: buildCornerScanRays(self.position),
+          },
+          ctx.signal,
+        )
+        .catch(() => null);
+      if (rayRes?.kind === "raycast" && rayRes.results.length === CORNER_RAY_COUNT) {
+        // Always advance cooldown even when no corner exists so open rooms don't spam 8-ray scans every tick.
+        state.cornerBack.lastAt = now;
+        const hitDistances = rayRes.results.map((r) =>
+          r.hit && r.distance != null ? r.distance : null,
+        );
+        const centroid = computeAttackerCentroid(self.position, activeAttackers);
+        const preferAwayAngleRad = centroid
+          ? Math.atan2(self.position.coords.y - centroid.y, self.position.coords.x - centroid.x)
+          : null;
+        const corner = evaluateMeleeCornerRays(hitDistances, preferAwayAngleRad);
+        if (corner?.pinned) {
+          // Secure in a true corner: stop backing/raycasting in this cell and leave facing to
+          // `begin-combat` so we never override target orientation or swing at empty air.
+          state.cornerBack.count = MAX_MELEE_WALL_BACK_PULSES;
+          return;
+        }
+        if (corner) {
+          const facePos: LiveApiSchemas["WorldPosition"] = {
+            landblockId: self.position.landblockId,
+            coords: {
+              x: self.position.coords.x + Math.cos(corner.faceAngleRad) * 5.0,
+              y: self.position.coords.y + Math.sin(corner.faceAngleRad) * 5.0,
+              z: self.position.coords.z,
+            },
+            rotation: self.position.rotation,
+          };
+          await ctx.client
+            .command(
+              { kind: "snap-facing", target: null, targetPosition: facePos, heading: null },
+              { until: "accepted" },
+              ctx.signal,
+            )
+            .catch(() => {});
+          await ctx.client
+            .command(
+              {
+                kind: "drive-pulse",
+                lateral: null,
+                longitudinal: "backward",
+                turning: null,
+                durationMs: MELEE_WALL_BACK_PULSE_MS,
+                gait: "run",
+              },
+              { until: "accepted" },
+              ctx.signal,
+            )
+            .catch(() => {});
+          state.cornerBack.count++;
+          state.cornerBack.needsReengage = true;
+        }
+      }
+    }
+    return;
   }
 
   if (tactic === "stand" || cfg.style === "melee" || !self.position || !target.position) {
@@ -1800,6 +2170,7 @@ async function stepPhysicalAttack(
   combatState: LiveApiSchemas["CombatView"] | null,
   cfg: CombatSessionConfig,
   state: CombatSessionState,
+  forceReengage = false,
 ): Promise<void> {
   const arrivalDistance = cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : MISSILE_ARRIVAL_DIST_M;
   const approachThreshold =
@@ -1844,7 +2215,8 @@ async function stepPhysicalAttack(
     state.approachStall = null;
   }
 
-  const alreadyEngagingTarget = combatState?.target === target.guid && combatState.state !== "idle";
+  const alreadyEngagingTarget =
+    !forceReengage && combatState?.target === target.guid && isCombatSequenceActive(combatState);
   if (alreadyEngagingTarget) {
     return;
   }
@@ -1926,8 +2298,10 @@ export async function engageCombat(
     disableLoadoutSwap: options.disableLoadoutSwap === true,
     disableSummon: options.disableSummon === true,
     noProgressTimeoutMs: options.noProgressTimeoutMs ?? DEFAULT_NO_PROGRESS_TIMEOUT_MS,
+    excludeGuids: options.excludeGuids,
   };
 
+  const sessionStartMs = Date.now();
   const state: CombatSessionState = {
     visitedCellIds: new Set<number>(
       initialSelf.position && indoorStart ? [toUint32(initialSelf.position.landblockId)] : [],
@@ -1947,13 +2321,25 @@ export async function engageCombat(
     lastTargetGuid: cfg.explicitGuid,
     kills: 0,
     orbitSign: 1,
-    lastOrbitFlipAt: Date.now(),
+    lastOrbitFlipAt: sessionStartMs,
     lastSteerAt: 0,
     lastEscapeSteerAt: 0,
+    cornerBack: { cellId: null, count: 0, lastAt: 0, needsReengage: false },
     pullRetreating: false,
     approachStall: null,
-    lastProgressAt: Date.now(),
-    lastObservedTargetHp: null,
+    watchdog: {
+      lastProgressAt: sessionStartMs,
+      lastTargetEngagedAt: sessionStartMs,
+      lastMeleeReengageAt: 0,
+      lastObservedTargetHp: null,
+    },
+    cancelWatch: {
+      seq: null,
+      sinceTs: sessionStartMs,
+      streak: 0,
+      failed: false,
+      lastError: null,
+    },
   };
 
   let exitReason: EngageCombatResult["reason"] = "cleared";
@@ -1972,7 +2358,8 @@ export async function engageCombat(
     }
 
     try {
-      const [self, selection, combatState, entities] = await Promise.all([
+      const watchMeleeFeedback = style === "melee" && cfg.noProgressTimeoutMs > 0;
+      const [self, selection, combatState, entities, feedbackEvents] = await Promise.all([
         ctx.client.getSelf(ctx.signal),
         ctx.client.getSelection(ctx.signal),
         ctx.client.getCombat(ctx.signal).catch(() => null),
@@ -1986,8 +2373,13 @@ export async function engageCombat(
           },
           ctx.signal,
         ),
+        watchMeleeFeedback ? fetchCombatFeedbackPage(ctx, state) : Promise.resolve(null),
       ]);
       const recentAttackers = new Set(combatState?.recentAttackers ?? []);
+      if (self.health <= 0) {
+        exitReason = "aborted";
+        break;
+      }
       const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
       if (self.position && indoor) {
         state.visitedCellIds.add(toUint32(self.position.landblockId));
@@ -1996,8 +2388,7 @@ export async function engageCombat(
       const killsBefore = state.kills;
       const quotaDone = await checkTargetKilled(ctx, entities, cfg, state);
       if (state.kills > killsBefore) {
-        state.lastProgressAt = Date.now();
-        state.lastObservedTargetHp = null;
+        recordCombatProgress(state, Date.now(), null);
       }
       if (quotaDone) {
         exitReason = quotaDone;
@@ -2020,6 +2411,12 @@ export async function engageCombat(
       }
 
       const isNewTarget = state.currentTargetGuid !== target.guid;
+      if (isNewTarget) {
+        const now = Date.now();
+        state.watchdog.lastTargetEngagedAt = now;
+        state.watchdog.lastMeleeReengageAt = 0;
+        resetCancelWatch(state, now);
+      }
       state.currentTargetGuid = target.guid;
       state.currentTargetName = target.name;
       state.lastTargetGuid = target.guid;
@@ -2029,23 +2426,38 @@ export async function engageCombat(
       // No-progress watchdog: reset timer whenever target HP drops, or escalate if stalled.
       const observedHp = target.healthFraction;
       if (observedHp !== null && observedHp !== undefined) {
-        const prevObs = state.lastObservedTargetHp;
+        const prevObs = state.watchdog.lastObservedTargetHp;
         if (prevObs && prevObs.guid === target.guid && observedHp < prevObs.hp - 0.01) {
-          state.lastProgressAt = Date.now();
-          state.lastObservedTargetHp = { guid: target.guid, hp: observedHp };
+          recordCombatProgress(state, Date.now(), { guid: target.guid, hp: observedHp });
         } else if (!prevObs || prevObs.guid !== target.guid) {
-          state.lastObservedTargetHp = { guid: target.guid, hp: observedHp };
+          state.watchdog.lastObservedTargetHp = { guid: target.guid, hp: observedHp };
         }
       }
+      let actionCancelledStall = false;
+      if (watchMeleeFeedback && feedbackEvents && feedbackEvents.length > 0) {
+        const reduced = reduceCombatActionCancelledStreak(
+          feedbackEvents,
+          state.cancelWatch.sinceTs,
+          state.cancelWatch.streak,
+          state.cancelWatch.failed,
+          state.cancelWatch.lastError,
+        );
+        state.cancelWatch.streak = reduced.streak;
+        state.cancelWatch.failed = reduced.failed;
+        state.cancelWatch.lastError = reduced.lastError;
+        actionCancelledStall = reduced.triggered;
+      }
       if (
-        cfg.noProgressTimeoutMs > 0 &&
-        Date.now() - state.lastProgressAt >= cfg.noProgressTimeoutMs
+        actionCancelledStall ||
+        (cfg.noProgressTimeoutMs > 0 &&
+          Date.now() - state.watchdog.lastProgressAt >= cfg.noProgressTimeoutMs)
       ) {
         const deltaZ =
           self.position && target.position
             ? Number((target.position.coords.z - self.position.coords.z).toFixed(2))
             : null;
-        const noProgressMs = Date.now() - state.lastProgressAt;
+        const noProgressMs = Date.now() - state.watchdog.lastProgressAt;
+        const lastAttackError = state.cancelWatch.lastError ?? "ActionCancelled";
         stallDetails = {
           targetGuid: target.guid,
           targetName: target.name,
@@ -2054,10 +2466,22 @@ export async function engageCombat(
           combatMode: self.combatMode,
           lastTargetHp: target.healthFraction ?? null,
           noProgressMs,
+          ...(actionCancelledStall
+            ? {
+                actionCancelledCount: state.cancelWatch.streak,
+                lastAttackError,
+              }
+            : {}),
         };
+        const hpPctLabel =
+          target.healthFraction !== null && target.healthFraction !== undefined
+            ? Math.round(target.healthFraction * 100)
+            : "?";
         ctx.beat?.(
           "combat",
-          `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${target.healthFraction !== null && target.healthFraction !== undefined ? Math.round(target.healthFraction * 100) : "?"}%)`,
+          actionCancelledStall
+            ? `Combat stalled on ${target.name} (${formatHexId(target.guid)}): ${lastAttackError} x${state.cancelWatch.streak} (0 attacks landed) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%)`
+            : `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%)`,
           stallDetails,
         );
         exitReason = "stalled";
@@ -2127,6 +2551,7 @@ export async function engageCombat(
         targetIntel,
         aliveHostiles,
         activeAttackers,
+        combatState,
         tactic,
         indoor,
         cfg,
@@ -2179,10 +2604,14 @@ export async function engageCombat(
       }
 
       const survivalCfg = effectiveSurvivalConfig(cfg.survivalConfig, targetIntel);
+      const reflexStartMs = Date.now();
       const reflex = await runSurvivalReflex(ctx, self, survivalResources, survivalCfg, {
         nonBlocking: isMobile,
       });
       if (reflex.acted) {
+        // Don't count intentional reflex heal/recovery time or its swing cancel against stall watchdogs.
+        state.watchdog.lastProgressAt += Math.min(Date.now() - reflexStartMs, 5_000);
+        resetCancelWatch(state, Date.now());
         ctx.hud.setProgress([
           `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
           `Reflex: ${reflex.action ?? "recovered"}`,
@@ -2241,7 +2670,78 @@ export async function engageCombat(
         await stepMagicAttack(ctx, self, target, targetIntel, dist, tactic, cfg, state);
         await ctx.sleep(COMBAT_TICK_MS);
       } else {
-        await stepPhysicalAttack(ctx, target, dist, combatState, cfg, state);
+        const nowMs = Date.now();
+        if (
+          state.cornerBack.needsReengage &&
+          nowMs - state.cornerBack.lastAt < MELEE_WALL_BACK_PULSE_MS + 100
+        ) {
+          // Let the active backward corner-seating pulse finish before re-engaging target facing.
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
+        const cornerReengage = state.cornerBack.needsReengage;
+        if (cornerReengage) {
+          state.cornerBack.needsReengage = false;
+        }
+        const meleeStalling =
+          style === "melee" &&
+          cfg.noProgressTimeoutMs > 0 &&
+          nowMs - state.watchdog.lastTargetEngagedAt >= MELEE_REENGAGE_STALL_MS &&
+          nowMs - state.watchdog.lastProgressAt >= MELEE_REENGAGE_STALL_MS &&
+          nowMs - state.watchdog.lastMeleeReengageAt >= MELEE_REENGAGE_STALL_MS;
+        if (meleeStalling) {
+          state.watchdog.lastMeleeReengageAt = nowMs;
+          const deltaZ =
+            self.position && target.position
+              ? Math.abs(target.position.coords.z - self.position.coords.z)
+              : 0;
+          ctx.beat?.(
+            "combat",
+            `Re-engaging stalled melee target ${target.name} (${formatHexId(target.guid)}) at ${dist.toFixed(1)}m (dz=${deltaZ.toFixed(2)})`,
+            {
+              targetGuid: target.guid,
+              distanceM: Number(dist.toFixed(1)),
+              deltaZ: Number(deltaZ.toFixed(2)),
+              noProgressMs: nowMs - state.watchdog.lastProgressAt,
+            },
+          );
+          await ctx.client
+            .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
+            .catch(() => {});
+          if (deltaZ >= MELEE_RAMP_DZ_THRESHOLD_M || dist >= MELEE_ARRIVAL_DIST_M) {
+            await ctx.client
+              .command(
+                {
+                  kind: "steer",
+                  goal: {
+                    kind: "approach",
+                    target: target.guid,
+                    arrivalDistance: Math.min(1.0, MELEE_ARRIVAL_DIST_M),
+                    gait: "run",
+                  },
+                  maxDurationMs: 2_500,
+                  stuckTimeoutMs: 1_500,
+                },
+                { until: "accepted" },
+                ctx.signal,
+              )
+              .catch(() => {});
+            state.lastSteerAt = nowMs;
+            // Let the re-approach steer actually close before issuing `begin-combat` on the next tick.
+            state.cornerBack.needsReengage = true;
+            await ctx.sleep(COMBAT_TICK_MS);
+            continue;
+          }
+        }
+        await stepPhysicalAttack(
+          ctx,
+          target,
+          dist,
+          combatState,
+          cfg,
+          state,
+          meleeStalling || cornerReengage,
+        );
         await ctx.sleep(style === "melee" ? 600 : COMBAT_TICK_MS);
       }
     } catch (err) {

@@ -95,14 +95,28 @@ export type InboxEvent =
       ts: number;
       kind: "strategist-checkin-due";
       source: { kind: "system" };
-      /** Trigger reason: cold-start bootstrap, passive clock cadence, death/Vitae loss, or escalation. */
-      reason: "cold-start" | "cadence" | "death" | "escalated";
+      /** Trigger reason: cold-start bootstrap, fallback clock, death/Vitae loss, level-up, town return, or escalation. */
+      reason: "cold-start" | "cadence" | "death" | "escalated" | "level-up" | "town-return";
       detail?: string;
       /** Last raw session JSONL timestamp reviewed by the Strategist (`0` if never reviewed). */
       lastReviewedTs: number;
       /** Path to the active lossless `.bot/sessions/*.jsonl` file, if open. */
       sessionFile: string | null;
       /** Ready-to-pass canonical prompt for spawning the async read-only Strategist subagent. */
+      prompt: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "sre-checkin-due";
+      source: { kind: "system" };
+      /** Trigger reason: urgent stop-the-line bug, repeated anomaly spike, or low background cadence. */
+      reason: "urgent" | "anomaly-spike" | "cadence";
+      detail?: string;
+      lastReviewedTs: number;
+      sessionFile: string | null;
+      worktreePath: string;
+      sreReasons?: string[];
       prompt: string;
     };
 
@@ -134,6 +148,13 @@ export interface CompactSelfSummary {
   burden: number | null;
 }
 
+/** Local source-mtime check reported by `/daemon/status` so stale daemons never go unnoticed. */
+export interface DaemonStalenessInfo {
+  stale: boolean;
+  newestSourceFile: string | null;
+  newestSourceMtime: number | null;
+}
+
 /** Response returned by `GET /daemon/status` and `./bot status`. */
 export interface DaemonStatus {
   connected: boolean;
@@ -151,6 +172,7 @@ export interface DaemonStatus {
   inboxCursor: number;
   pendingInboxCount: number;
   activeWaiterCount?: number;
+  staleness?: DaemonStalenessInfo;
   selfSummary: CompactSelfSummary | null;
 }
 

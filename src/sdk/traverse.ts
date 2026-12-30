@@ -106,6 +106,9 @@ export type EscalationCode =
   | "unexpected-teleport"
   | "stuck";
 
+/** Maximum vertical delta (m) for a nearby interactive POI to count as same-floor. */
+export const SAME_FLOOR_POI_MAX_DZ = 2.5;
+
 /** Structured diagnostic payload sent with `ctx.escalate(...)`. */
 export interface EscalationPayload {
   code: EscalationCode;
@@ -120,6 +123,9 @@ export interface EscalationPayload {
     name: string;
     category: string;
     distance: number;
+    cellId?: string;
+    deltaZ?: number;
+    sameFloor?: boolean;
   }>;
   incidents?: NavIncident[];
 }
@@ -171,8 +177,11 @@ export interface TraverseResult {
   timing?: TraverseTiming;
 }
 
+const UNREACHABLE_CLEAR_SUPPRESS_MS = 8_000;
+const UNREACHABLE_CLEAR_ENTITY_TTL_MS = 15_000;
+
 const SAFE_SURVIVAL_CONFIG: SurvivalConfig = {
-  healThreshold: 0.85,
+  healThreshold: 0.68,
   manaThreshold: 0,
   staminaThreshold: 0.35,
   safeHealthForManaConversion: 0.8,
@@ -206,10 +215,47 @@ function toNavWatch(watch: TraverseWatchPolicy | undefined): NavWatchSpec | unde
   };
 }
 
+/**
+ * Format and rank nearby world POIs with cell/vertical cues so agents never mistake a
+ * ceiling/upper-floor door for a reachable same-floor interaction target.
+ */
+export function formatNearbyPois(
+  entities: readonly LiveApiSchemas["EntitySummary"][],
+  selfPos?: LiveApiSchemas["WorldPosition"] | null,
+): NonNullable<EscalationPayload["nearbyPointsOfInterest"]> {
+  const formatted = entities.map((e) => {
+    const distance = Number((e.distanceToSelf ?? 0).toFixed(1));
+    const hasCoords = Boolean(selfPos && e.position);
+    const deltaZ =
+      hasCoords && selfPos && e.position
+        ? Number((e.position.coords.z - selfPos.coords.z).toFixed(2))
+        : undefined;
+    const sameFloor = deltaZ !== undefined ? Math.abs(deltaZ) <= SAME_FLOOR_POI_MAX_DZ : undefined;
+    const cellId = e.position ? formatHexId(e.position.landblockId) : undefined;
+    return {
+      guid: e.guid,
+      name: e.name,
+      category: e.category,
+      distance,
+      ...(cellId !== undefined ? { cellId } : {}),
+      ...(deltaZ !== undefined ? { deltaZ } : {}),
+      ...(sameFloor !== undefined ? { sameFloor } : {}),
+    };
+  });
+  formatted.sort((a, b) => {
+    const aRank = a.sameFloor === false ? 1 : 0;
+    const bRank = b.sameFloor === false ? 1 : 0;
+    if (aRank !== bRank) return aRank - bRank;
+    return a.distance - b.distance;
+  });
+  return formatted.slice(0, 8);
+}
+
 /** Collect a compact snapshot of nearby world points of interest for one-turn Brain diagnosis. */
 async function collectNearbyPois(
   ctx: TaskContext,
   selfGuid: number,
+  selfPos?: LiveApiSchemas["WorldPosition"] | null,
 ): Promise<NonNullable<EscalationPayload["nearbyPointsOfInterest"]>> {
   const [entities, widePortals] = await Promise.all([
     ctx.client
@@ -235,12 +281,7 @@ async function collectNearbyPois(
       combined.push(e);
     }
   }
-  return combined.slice(0, 8).map((e) => ({
-    guid: e.guid,
-    name: e.name,
-    category: e.category,
-    distance: Number((e.distanceToSelf ?? 0).toFixed(1)),
-  }));
+  return formatNearbyPois(combined, selfPos);
 }
 
 /**
@@ -465,7 +506,7 @@ async function buildAndEmitEscalation(
   const cellId = self?.position ? toUint32(self.position.landblockId) : 0;
   const outdoorCoords = self?.outdoorCoords ? formatOutdoorCoords(self.outdoorCoords) : null;
   const indoor = self?.position ? isIndoorLandblock(self.position.landblockId) : false;
-  const pois = self ? await collectNearbyPois(ctx, self.guid) : [];
+  const pois = self ? await collectNearbyPois(ctx, self.guid, self.position) : [];
   const shouldHold = policy.holdOnEscalate ?? indoor;
 
   const failingDest = remainingDests[0];
@@ -555,6 +596,13 @@ async function ensureHostileCombatStance(
   await ensureCombatMode(ctx, self.combatMode, style, 2_000).catch(() => {});
 }
 
+function formatCombatStallReason(stallGuid: number | null, lastAttackError?: string): string {
+  const parts = ["combat-stalled"];
+  if (lastAttackError) parts.push(lastAttackError);
+  if (stallGuid !== null) parts.push(formatHexId(stallGuid));
+  return parts.join(":");
+}
+
 /**
  * Policy-driven autonomous traversal coordinator.
  * Composes streaming navigation (`nav.ts`), inline combat (`combat.ts`), door handling,
@@ -585,12 +633,98 @@ export async function traverse(
   let combatInterrupts = 0;
   let jumpAttempts = 0;
   let clearWatchSuppressUntil = 0;
+  const unreachableClearGuids = new Map<number, number>();
+  const stalledTargetCounts = new Map<number, number>();
+  let consecutiveStalls = 0;
   const allIncidents: NavIncident[] = [];
   const timingAccum = { steerMs: 0, planMs: 0, doorMs: 0, combatMs: 0, replans: 0, hotSwaps: 0 };
   const snapshotTiming = (): TraverseTiming => ({
     totalMs: Math.max(0, Date.now() - startedAt),
     ...timingAccum,
   });
+  const activeExcludedClearGuids = (now: number): Set<number> | undefined => {
+    let excluded: Set<number> | undefined;
+    for (const [guid, until] of unreachableClearGuids) {
+      if (until <= now) {
+        unreachableClearGuids.delete(guid);
+      } else {
+        if (!excluded) excluded = new Set<number>();
+        excluded.add(guid);
+      }
+    }
+    return excluded;
+  };
+  const fleeBeforeEscalate = async (): Promise<void> => {
+    await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false, survivalConfig }).catch((err) => {
+      if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
+    });
+  };
+  const escalateAndReturn = async (
+    nav: NavigateResult,
+    watchFailureOverride?: WatchFailure,
+  ): Promise<TraverseResult> => {
+    const payload = await buildAndEmitEscalation(
+      ctx,
+      nav,
+      options,
+      policy,
+      survivalConfig,
+      totalSteps,
+      allIncidents,
+      remainingDests,
+      watchFailureOverride,
+    );
+    return {
+      reached: false,
+      reason: "escalated",
+      steps: totalSteps,
+      kills: totalKills,
+      finalDistance: nav.finalDistance,
+      escalation: payload,
+      ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
+      timing: snapshotTiming(),
+    };
+  };
+  const handleCombatStall = async (
+    cleared: Awaited<ReturnType<typeof engageCombat>>,
+    fallbackGuid: number | null,
+    nav: NavigateResult,
+    forceEscalate = false,
+  ): Promise<TraverseResult | null> => {
+    const stallGuid = cleared.stallDetails?.targetGuid ?? fallbackGuid;
+    const stallCount = stallGuid !== null ? (stalledTargetCounts.get(stallGuid) ?? 0) + 1 : 1;
+    if (stallGuid !== null) {
+      stalledTargetCounts.set(stallGuid, stallCount);
+      unreachableClearGuids.set(stallGuid, Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS);
+    }
+    if (fallbackGuid !== null) {
+      unreachableClearGuids.set(fallbackGuid, Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS);
+    }
+    consecutiveStalls++;
+    clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
+    const shouldEscalate = forceEscalate || stallCount >= 2 || consecutiveStalls >= 2;
+    const stallLabel = stallGuid !== null ? formatHexId(stallGuid) : "unknown";
+    const errSuffix = cleared.stallDetails?.lastAttackError
+      ? ` (${cleared.stallDetails.lastAttackError})`
+      : "";
+    ctx.beat?.(
+      "nav",
+      `Route clear stalled on ${stallLabel}${errSuffix} (attempt #${stallCount}, consecutive #${consecutiveStalls}) — ${shouldEscalate ? "escalating" : "suppressing re-engage"}`,
+      {
+        targetGuid: stallGuid,
+        stallCount,
+        consecutiveStalls,
+        stallDetails: cleared.stallDetails ?? null,
+      },
+    );
+    if (!shouldEscalate) {
+      return null;
+    }
+    return await escalateAndReturn(nav, {
+      code: "stuck",
+      engineReason: formatCombatStallReason(stallGuid, cleared.stallDetails?.lastAttackError),
+    });
+  };
   const addNavTiming = (t?: NavTiming) => {
     if (!t) return;
     timingAccum.steerMs += t.steerMs;
@@ -621,27 +755,77 @@ export async function traverse(
     await ctx.checkpoint();
     await ensureHostileCombatStance(ctx);
 
-    // Under `clear` posture, proactively clear nearby same-floor hostiles before advancing.
-    if (policy.combat === "clear") {
+    // Under `clear`, proactively clear nearby same-floor hostiles before advancing.
+    // Under `defensive`, peel active same-floor attackers (`isTargetingSelf`) instead of
+    // silently dragging a multi-mob dungeon train into dead-end rooms.
+    if (policy.combat === "clear" || policy.combat === "defensive") {
       const self = await ctx.client.getSelf(ctx.signal);
       const monsters = await ctx.client
         .getEntities(
-          { category: "monster", maxDistance: 16, limit: 20, includeFacts: true, worldOnly: true },
+          {
+            category: "monster",
+            maxDistance: policy.combat === "clear" ? 16 : 12,
+            limit: 20,
+            includeFacts: true,
+            worldOnly: true,
+          },
           ctx.signal,
         )
         .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
-      if (hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)) {
+      const now = Date.now();
+      const excludeGuids = activeExcludedClearGuids(now);
+      const candidates = (
+        policy.combat === "clear"
+          ? monsters
+          : monsters.filter((m) => m.isTargetingSelf && !m.isDead && m.isHostile)
+      ).filter((m) => !excludeGuids?.has(m.guid));
+      if (hasSameFloorHostile(candidates, self.position?.coords.z ?? 0)) {
         const combatStart = Date.now();
         const cleared = await engageCombat(ctx, {
+          defensiveOnly: policy.combat === "defensive",
           maxRange: 18,
-          maxKills: 6,
+          maxKills: policy.combat === "clear" ? 6 : 3,
+          maxDurationMs: policy.combat === "clear" ? 30_000 : 20_000,
+          ...(excludeGuids ? { excludeGuids } : {}),
           survivalConfig,
-          hudPrefix: `Clearing route (${options.goalLabel})`,
+          hudPrefix:
+            policy.combat === "clear"
+              ? `Clearing route (${options.goalLabel})`
+              : `Peeling attackers (${options.goalLabel})`,
         });
         timingAccum.combatMs += Date.now() - combatStart;
         totalKills += cleared.kills;
-        if (cleared.kills > 0 && options.onCombatCleared) {
-          await options.onCombatCleared(cleared.kills);
+        if (cleared.kills > 0) {
+          consecutiveStalls = 0;
+          if (cleared.lastTargetGuid !== null) {
+            unreachableClearGuids.delete(cleared.lastTargetGuid);
+            stalledTargetCounts.delete(cleared.lastTargetGuid);
+          }
+          if (options.onCombatCleared) {
+            await options.onCombatCleared(cleared.kills);
+          }
+        }
+        if (cleared.reason === "stalled" && cleared.kills === 0) {
+          const escalated = await handleCombatStall(cleared, null, {
+            reached: false,
+            reason: "stuck",
+            steps: totalSteps,
+            completedDestinations: 0,
+            finalDistance: null,
+          });
+          if (escalated) {
+            return escalated;
+          }
+        }
+        if (cleared.reason === "flee-needed") {
+          await fleeBeforeEscalate();
+          return await escalateAndReturn({
+            reached: false,
+            reason: "overwhelmed",
+            steps: totalSteps,
+            completedDestinations: 0,
+            finalDistance: null,
+          });
         }
         if (cleared.kills > 0) {
           await restToRecoverVitals(ctx, {
@@ -686,24 +870,51 @@ export async function traverse(
 
     let watchFailure: WatchFailure | undefined;
     if (nav.reason === "spotted-target" && nav.spottedEntity && clearRoomWatch && !policy.watch) {
+      const spottedGuid = nav.spottedEntity.guid;
+      const skipUntil = unreachableClearGuids.get(spottedGuid) ?? 0;
+      if (Date.now() < skipUntil) {
+        clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
+        continue;
+      }
       // Under `clear` posture, spotting a hostile mid-route engages it inline and then resumes advancing!
+      const excludeGuids = activeExcludedClearGuids(Date.now());
       const combatStart = Date.now();
       const cleared = await engageCombat(ctx, {
         maxRange: 24,
         maxKills: 10,
+        ...(excludeGuids ? { excludeGuids } : {}),
         survivalConfig,
         hudPrefix: `Clearing route (${options.goalLabel})`,
       });
       timingAccum.combatMs += Date.now() - combatStart;
       totalKills += cleared.kills;
       if (cleared.kills > 0) {
+        consecutiveStalls = 0;
+        unreachableClearGuids.delete(spottedGuid);
+        stalledTargetCounts.delete(spottedGuid);
         if (options.onCombatCleared) {
           await options.onCombatCleared(cleared.kills);
         }
         continue;
       }
-      // Spotted mob had no LoS (e.g. behind floor/wall) — briefly suppress clear-watch so we keep advancing.
-      clearWatchSuppressUntil = Date.now() + 6_000;
+      if (cleared.reason === "flee-needed") {
+        await fleeBeforeEscalate();
+        return await escalateAndReturn({
+          ...nav,
+          reached: false,
+          reason: "overwhelmed",
+        });
+      }
+      if (cleared.reason === "stalled") {
+        const escalated = await handleCombatStall(cleared, spottedGuid, nav);
+        if (escalated) {
+          return escalated;
+        }
+        continue;
+      }
+      // Spotted mob had no LoS / sat behind a locked door — back off clear-watch & this target so we keep advancing.
+      unreachableClearGuids.set(spottedGuid, Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS);
+      clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
       continue;
     }
     if (nav.reason === "spotted-target" && nav.spottedEntity && policy.watch) {
@@ -734,6 +945,42 @@ export async function traverse(
       if (remainingDests.length > 0 && nav.reason !== "teleported") {
         continue;
       }
+      // Never silently drop out of `travel` into unguarded standby with active attackers dogpiling in melee.
+      if (nav.reason !== "teleported" && policy.combat !== "flee") {
+        const arriveSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+        const arriveMonsters = arriveSelf?.position
+          ? await ctx.client
+              .getEntities(
+                {
+                  category: "monster",
+                  maxDistance: 10,
+                  limit: 20,
+                  includeFacts: true,
+                  worldOnly: true,
+                },
+                ctx.signal,
+              )
+              .catch(() => [] as LiveApiSchemas["EntitySummary"][])
+          : [];
+        const activeAttackers = arriveSelf?.position
+          ? arriveMonsters.filter(
+              (m) =>
+                !m.isDead &&
+                m.isHostile &&
+                (m.isTargetingSelf || (m.distanceToSelf ?? Number.POSITIVE_INFINITY) <= 6) &&
+                hasSameFloorHostile([m], arriveSelf.position?.coords.z ?? 0),
+            )
+          : [];
+        if (activeAttackers.length >= 4) {
+          await fleeBeforeEscalate();
+          return await escalateAndReturn({
+            ...nav,
+            reached: false,
+            reason: "overwhelmed",
+            blockingGuids: activeAttackers.map((m) => toUint32(m.guid)),
+          });
+        }
+      }
       return {
         reached: true,
         reason: nav.reason === "teleported" ? "teleported" : "arrived",
@@ -748,9 +995,7 @@ export async function traverse(
     // Rapid HP burst or stamina collapse under fire -> break away to safety first so we don't
     // freeze in standby surrounded by mobs while the Brain decides whether to peel or retreat.
     if (nav.reason === "overwhelmed" && policy.combat !== "flee") {
-      await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false, survivalConfig }).catch((err) => {
-        if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
-      });
+      await fleeBeforeEscalate();
     }
 
     // Inline autonomous resolution of `blocked-by-hostiles` under policy budget (`flee` never stops to fight).
@@ -761,6 +1006,7 @@ export async function traverse(
     ) {
       combatInterrupts++;
       const blockerGuid = nav.blockingGuids?.[0] ?? null;
+      const excludeGuids = activeExcludedClearGuids(Date.now());
       const combatStart = Date.now();
       const combat =
         policy.combat === "rush"
@@ -780,17 +1026,37 @@ export async function traverse(
               maxKills: policy.combat === "defensive" ? 3 : 8,
               maxDurationMs: 30_000,
               maxRange: 18,
+              ...(excludeGuids ? { excludeGuids } : {}),
               survivalConfig,
               hudPrefix: "Clearing hostiles",
             });
       timingAccum.combatMs += Date.now() - combatStart;
       totalKills += combat.kills;
       if (combat.kills > 0) {
+        consecutiveStalls = 0;
+        if (blockerGuid !== null) {
+          unreachableClearGuids.delete(blockerGuid);
+          stalledTargetCounts.delete(blockerGuid);
+        }
         if (options.onCombatCleared) {
           await options.onCombatCleared(combat.kills);
         }
         // Blocker cleared — resume monotonically from the remaining destinations!
         continue;
+      }
+      if (combat.reason === "flee-needed") {
+        await fleeBeforeEscalate();
+        return await escalateAndReturn({
+          ...nav,
+          reached: false,
+          reason: "overwhelmed",
+        });
+      }
+      if (combat.reason === "stalled") {
+        const escalated = await handleCombatStall(combat, blockerGuid, nav, true);
+        if (escalated) {
+          return escalated;
+        }
       }
     }
 
@@ -838,28 +1104,7 @@ export async function traverse(
     }
 
     // Outside policy or policy budget exhausted -> emit structured escalation (+ optional safe-hold).
-    const payload = await buildAndEmitEscalation(
-      ctx,
-      nav,
-      options,
-      policy,
-      survivalConfig,
-      totalSteps,
-      allIncidents,
-      remainingDests,
-      watchFailure,
-    );
-
-    return {
-      reached: false,
-      reason: "escalated",
-      steps: totalSteps,
-      kills: totalKills,
-      finalDistance: nav.finalDistance,
-      escalation: payload,
-      ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
-      timing: snapshotTiming(),
-    };
+    return await escalateAndReturn(nav, watchFailure);
   }
 
   return {
@@ -1247,7 +1492,7 @@ export async function fleeToSafety(
           ignoreHostileBlockers: true,
           survivalConfig,
           maxSteps: 12,
-          doorPolicy: "open-only",
+          doorPolicy: "avoid",
         }).catch((err) => {
           if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
           return null;
@@ -1291,7 +1536,7 @@ export async function fleeToSafety(
         }
         candidates.sort((a, b) => b.score - a.score);
       }
-      const selected = candidates.slice(0, 3);
+      const selected = candidates.slice(0, 6);
       if (selected.length === 0 || !(await tryFleeTargets(selected, 2.0))) {
         break;
       }

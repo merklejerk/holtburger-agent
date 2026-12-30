@@ -1,4 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
+import { LiveApiError } from "./client.js";
 import {
   type BlockedDoorReason,
   checkWatchInPvs,
@@ -12,7 +13,7 @@ import {
   jumpOffDropLip,
   makePathGoal,
   type NavWatchSpec,
-  offsetOutdoorPosition,
+  offsetPosition,
   openNearbyClosedDoors,
   openOrPickDoor,
   resolveCellFloorPosition,
@@ -21,7 +22,7 @@ import {
   type SteerResult,
   type SteerTickDirective,
   trimLeadingWaypoints,
-  unpinchOutdoorStart,
+  unpinchStart,
 } from "./nav-primitives.js";
 import {
   formatOverwhelmedVerdict,
@@ -418,23 +419,30 @@ async function planLeg(
   let safeFrontier: LiveApiSchemas["WorldPosition"][] | null = null;
 
   for (const minSlopeNormalZ of slopeTiers) {
-    preview = await ctx.client.preview(
-      {
-        kind: "path",
-        from: null,
-        to: destination,
-        arrivalRadius,
-        allowWindowReach: params.allowWindowReach === true,
-        corridorCellIds: null,
-        avoidCellIds,
-        avoidPositions: avoidPositions.length > 0 ? [...avoidPositions] : null,
-        maxDropHeight: params.maxDropHeight,
-        minSlopeNormalZ,
-        includeDynamicDoors: true,
-        avoidPortals: true,
-      },
-      ctx.signal,
-    );
+    try {
+      preview = await ctx.client.preview(
+        {
+          kind: "path",
+          from: null,
+          to: destination,
+          arrivalRadius,
+          allowWindowReach: params.allowWindowReach === true,
+          corridorCellIds: null,
+          avoidCellIds,
+          avoidPositions: avoidPositions.length > 0 ? [...avoidPositions] : null,
+          maxDropHeight: params.maxDropHeight,
+          minSlopeNormalZ,
+          includeDynamicDoors: true,
+          avoidPortals: true,
+        },
+        ctx.signal,
+      );
+    } catch (err) {
+      if (err instanceof LiveApiError && /exceeds max macro range/i.test(err.message)) {
+        return { kind: "unreachable", reason: "no-path" };
+      }
+      throw err;
+    }
     if (
       preview.kind !== "path" ||
       preview.reachable ||
@@ -1509,9 +1517,10 @@ export async function navigateToPosition(
   }
 
   const indoor = isIndoorLandblock(destination.landblockId);
+  const needsTopology = indoor || isIndoorLandblock(initialSelf.position.landblockId);
   const state: NavRunState = {
     cfg: {
-      topology: indoor
+      topology: needsTopology
         ? await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null)
         : null,
       survivalConfig: options.survivalConfig ?? SPRINT_SURVIVAL_CONFIG,
@@ -1641,22 +1650,23 @@ export async function navigateToPosition(
     );
 
     if (leg.kind === "unreachable") {
-      // One-shot indoor recovery when standing on a ledge/edge-drop lip (`start-off-mesh`):
-      // nudge toward the current cell's walkable floor and retry planning once.
-      if (
-        state.route.indoor &&
-        leg.engineFailureReason === "start-off-mesh" &&
-        !state.runtime.offMeshRecoveryUsed &&
-        state.cfg.topology
-      ) {
-        const curCell = state.cfg.topology.cells.find(
-          (c) => toUint32(c.cellId) === toUint32(self.position?.landblockId ?? 0),
-        );
-        if (curCell) {
-          // If the current cell itself has no walkable floorPoint (e.g. strafed onto a
-          // floorless edge/ledge cell), nudge toward an adjacent cell that has a valid floor.
+      const selfOutdoor = !isIndoorLandblock(self.position.landblockId);
+      const curCell = !selfOutdoor
+        ? state.cfg.topology?.cells.find(
+            (c) => toUint32(c.cellId) === toUint32(self.position?.landblockId ?? 0),
+          )
+        : undefined;
+      const isGoalUnreachableWithoutFrontier =
+        leg.engineFailureReason === "goal-unreachable" && !leg.frontierApproach?.length;
+
+      // One-shot recovery when starting off-mesh (indoor ledge/edge-drop lip, outdoor steep slope,
+      // pinched pocket) or trapped on/inside a prop collider (`goal-unreachable` with no frontier).
+      // Key off `self.position` (not `state.route.indoor`) so indoor->outdoor and outdoor->indoor
+      // routes both recover cleanly, and require a reachable probe on `goal-unreachable`.
+      if (!state.runtime.offMeshRecoveryUsed) {
+        if (!selfOutdoor && leg.engineFailureReason === "start-off-mesh" && curCell) {
           let recoveryCell = curCell;
-          if (!curCell.floorPoint) {
+          if (!curCell.floorPoint && state.cfg.topology) {
             for (const portal of curCell.portals) {
               if (portal.otherCellId == null) continue;
               const targetId = toUint32(portal.otherCellId);
@@ -1670,7 +1680,7 @@ export async function navigateToPosition(
             }
           }
           state.runtime.offMeshRecoveryUsed = true;
-          await runSteer(
+          const recovery = await runSteer(
             ctx,
             {
               kind: "move-to",
@@ -1682,30 +1692,52 @@ export async function navigateToPosition(
             state.cfg.stuckTimeoutMs,
             6_000,
           );
-          continue;
-        }
-      }
-      // One-shot outdoor recovery when starting on an unwalkable steep slope or flat
-      // pinched pocket (`start-off-mesh`): hop downhill first, then try a short radial step.
-      if (
-        !state.route.indoor &&
-        leg.engineFailureReason === "start-off-mesh" &&
-        !state.runtime.offMeshRecoveryUsed
-      ) {
-        state.runtime.offMeshRecoveryUsed = true;
-        if (await escapeSteepSlopeDownhill(ctx, self.position)) {
+          if (recovery.outcome === "teleported") {
+            return teleportedResult(state);
+          }
           continue;
         }
         if (
-          await unpinchOutdoorStart(
+          (selfOutdoor && leg.engineFailureReason === "start-off-mesh") ||
+          isGoalUnreachableWithoutFrontier
+        ) {
+          state.runtime.offMeshRecoveryUsed = true;
+          if (
+            selfOutdoor &&
+            leg.engineFailureReason === "start-off-mesh" &&
+            (await escapeSteepSlopeDownhill(ctx, self.position))
+          ) {
+            continue;
+          }
+          const unpinchOutcome = await unpinchStart(
             ctx,
             self.position,
             state.route.destination,
             state.cfg.gait,
             state.cfg.stuckTimeoutMs,
-          )
-        ) {
-          continue;
+            {
+              requireReachable: isGoalUnreachableWithoutFrontier,
+              arrivalRadius: state.cfg.arrivalDistance,
+              allowWindowReach: state.cfg.allowWindowReach,
+              ...(!selfOutdoor
+                ? {
+                    indoor: true,
+                    ...(curCell?.floorPoint != null
+                      ? {
+                          indoorGroundZ: curCell.floorPoint.z,
+                          priorityCandidates: [resolveCellFloorPosition(curCell)],
+                        }
+                      : {}),
+                  }
+                : {}),
+            },
+          );
+          if (unpinchOutcome === "teleported") {
+            return teleportedResult(state);
+          }
+          if (unpinchOutcome === "moved") {
+            continue;
+          }
         }
       }
       // When `path` returns a closest-frontier approach prefix for an unreachable target
@@ -2051,20 +2083,12 @@ async function tryJumpOntoElevatedPortal(
 
   // Pressed against the vertical pedestal face: step back ~2.5m and retry once.
   const stepBack = 2.5;
-  const stepDx = (-dx / horizDist) * stepBack;
-  const stepDy = (-dy / horizDist) * stepBack;
-  const backPos = isIndoorLandblock(selfPos.landblockId)
-    ? {
-        landblockId: selfPos.landblockId,
-        coords: {
-          x: selfPos.coords.x + stepDx,
-          y: selfPos.coords.y + stepDy,
-          z: selfPos.coords.z,
-        },
-        rotation: selfPos.rotation,
-      }
-    : offsetOutdoorPosition(selfPos, stepDx, stepDy, selfPos.coords.z);
-  await runSteer(
+  const backPos = offsetPosition(
+    selfPos,
+    (-dx / horizDist) * stepBack,
+    (-dy / horizDist) * stepBack,
+  );
+  const backRes = await runSteer(
     ctx,
     {
       kind: "move-to",
@@ -2076,6 +2100,7 @@ async function tryJumpOntoElevatedPortal(
     1_500,
     3_000,
   );
+  if (backRes.outcome === "teleported") return "teleported";
   const retry = await attemptJump();
   return retry === "teleported" || retry === "landed" ? retry : "failed";
 }

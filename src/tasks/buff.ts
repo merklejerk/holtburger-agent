@@ -29,7 +29,7 @@ const BASIC_BUFF_PATTERNS = [
   /\bfocus\b/i,
   /\bwillpower\b/i,
   /\barmor\s+(self|other)\b/i,
-  /\baura of (defender|blood drinker|heartseeker|swift killer|hermetic link) self\b/i,
+  /\baura of (defender|blood drinker|heart\s*seeker|swift killer|hermetic link) self\b/i,
   /\bregeneration\b/i,
   /\brejuvenation\b/i,
   /\bmana renewal\b/i,
@@ -47,6 +47,42 @@ const FULL_BUFF_PATTERNS = [
   /\bsummoning mastery\b/i,
 ];
 
+/** Extract normalized keys of skills that are currently trained or specialized. */
+function extractTrainedSkillKeys(
+  sheet: Pick<LiveApiSchemas["CharacterSheetView"], "skills">,
+): Set<string> {
+  const trained = new Set<string>();
+  for (const entry of sheet.skills) {
+    if (entry.stat.training === "Trained" || entry.stat.training === "Specialized") {
+      trained.add(normalizeSchoolKey(entry.stat.skillType));
+    }
+  }
+  return trained;
+}
+
+/** Maximum retry attempts for a transient failed/timed-out buff cast. */
+export const MAX_BUFF_CAST_RETRIES = 2;
+
+const MASTERY_PREFIX_RE = /^(?:incantation of|aura of)\s+/i;
+const MASTERY_BUFF_RE = /^(.+?)\s+mastery\b/i;
+
+const MASTERY_SKILL_ALIASES: Readonly<Record<string, string>> = {
+  twohandedweapon: "twohandedcombat",
+  heavyweapon: "heavyweapons",
+  lightweapon: "lightweapons",
+  finesseweapon: "finesseweapons",
+  missileweapon: "missileweapons",
+};
+
+/** Extract the normalized AC skill key for a `<Skill> Mastery` buff spell, or `null` if not a mastery buff. */
+function extractMasterySkillKey(spellName: string): string | null {
+  const stripped = spellName.trim().replace(MASTERY_PREFIX_RE, "");
+  const match = MASTERY_BUFF_RE.exec(stripped);
+  if (!match?.[1]) return null;
+  const key = normalizeSchoolKey(match[1]);
+  return MASTERY_SKILL_ALIASES[key] ?? key;
+}
+
 export function selectCandidateBuffs(
   knownSpells: LiveApiSchemas["SpellDefinitionView"][],
   options: {
@@ -54,6 +90,7 @@ export function selectCandidateBuffs(
     profile: string;
     explicitTerms: string[];
     skillLevels?: ReadonlyMap<string, number>;
+    trainedSkills?: ReadonlySet<string>;
   },
 ): LiveApiSchemas["SpellDefinitionView"][] {
   const beneficial = knownSpells.filter((s) => {
@@ -83,7 +120,18 @@ export function selectCandidateBuffs(
       return false;
     }
     const patterns = options.profile === "full" ? FULL_BUFF_PATTERNS : BASIC_BUFF_PATTERNS;
-    return patterns.some((pat) => pat.test(spell.name));
+    if (!patterns.some((pat) => pat.test(spell.name))) {
+      return false;
+    }
+    // Skip self `<Skill> Mastery` buffs for untrained/unspecialized skills so we don't waste
+    // components or mana on obsolete buffs after a respec (e.g. Summoning Mastery after dropping it).
+    if (!options.isOtherTarget && options.trainedSkills) {
+      const masteryKey = extractMasterySkillKey(spell.name);
+      if (masteryKey !== null && !options.trainedSkills.has(masteryKey)) {
+        return false;
+      }
+    }
+    return true;
   });
 
   // Prefer self-target versions when buffing self, highest castable power per spell category.
@@ -122,6 +170,7 @@ export default defineTask({
         ctx.client.getSelfSheet(ctx.signal).catch(() => null),
       ]);
     const skillLevels = sheet ? extractSkillLevels(sheet) : undefined;
+    const trainedSkills = sheet ? extractTrainedSkillKeys(sheet) : undefined;
 
     let targetGuid = self.guid;
     let isOtherTarget = false;
@@ -147,6 +196,7 @@ export default defineTask({
       profile,
       explicitTerms,
       ...(skillLevels ? { skillLevels } : {}),
+      ...(trainedSkills ? { trainedSkills } : {}),
     });
 
     const queue = isOtherTarget
@@ -240,6 +290,7 @@ export default defineTask({
     };
 
     try {
+      const retries = new Map<number, number>();
       for (let i = 0; i < queue.length; i++) {
         await ctx.checkpoint();
         const spell = queue[i];
@@ -343,6 +394,14 @@ export default defineTask({
           const castFailed = res.outcome?.kind === "busy" && !res.outcome.succeeded;
           if (res.accepted && !res.timedOut && !castFailed) {
             castCount++;
+          } else if (res.accepted) {
+            const usedRetries = retries.get(spell.id) ?? 0;
+            if (usedRetries < MAX_BUFF_CAST_RETRIES) {
+              retries.set(spell.id, usedRetries + 1);
+              i--;
+            } else {
+              failedCount++;
+            }
           } else {
             failedCount++;
           }

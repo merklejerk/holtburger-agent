@@ -21,7 +21,7 @@ Always-loaded survival cheat-sheet of **silent, irreversible, or instant-death**
 - **Buffs Are Make-or-Break:** Full buffs (`Impenetrability`, `Banes`, `Melee Defense`, `Blood Drinker`, attributes) represent ~30–50+ effective levels of survivability. Unbuffed solo characters cannot blindly run nominal-level dungeons designed around buffed players.
 - **Edge Guard Requires `jump-to`:** Walking/running cannot cross drops `>= 1.2m` (`normal.z < 0.664`); never retry forward run/drive pulses on `edge-drop`.
 - **Vitae Death Spiral & Sunk-Cost Corpse Runs:** Death stacks Vitae up to **-40% to all attributes & skills**, silently breaking wield/cast checks. Work off heavy Vitae (`>= 10%`) on safe content before re-entering lethal dungeons—never throw body after body at a mob-packed corpse.
-- **Zero-Mana Gear Turns Off Silently:** Enchanted armor/cantrips stop working at `0` mana—recharge worn gear periodically with a `Mana Stone`.
+- **Zero-Mana Gear & Mana Stone Trap:** Enchanted armor/cantrips stop working silently at `0` mana. **Never** use a rechargeable `Mana Stone` directly on a kept item (`stone → item` **destroys** it to drain mana); use **`stone → self`** to recharge equipped gear (only single-use `Mana Charges` target a kept item).
 - **`Attuned` Disposal:** `Attuned` items cannot be dropped or traded; dispose of unsellable ones via a `Town Crier` or `Mana Stone` drain.
 
 ---

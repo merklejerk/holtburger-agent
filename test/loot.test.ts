@@ -1,12 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
-import { healingKitTierRank } from "../src/sdk/reflex.js";
+import { LiveApiError } from "../src/sdk/client.js";
 import lootTask, {
-  DEFAULT_MIN_VALUE_PER_BURDEN,
-  evaluateValuableLootCandidate,
   findNearbyCorpses,
   isQuestTimerRejectionError,
   openAndLootWorldContainer,
+  POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS,
 } from "../src/tasks/loot.js";
 import { makeEntity, makeInventoryItem, makeSelfView, makeTaskContext } from "./helpers.js";
 
@@ -85,145 +84,7 @@ describe("loot findNearbyCorpses", () => {
   });
 });
 
-describe("loot evaluateValuableLootCandidate", () => {
-  const opts = {
-    minValuePerBurden: DEFAULT_MIN_VALUE_PER_BURDEN,
-    bestCarriedKitRank: healingKitTierRank("Adept Healing Kit"),
-  };
-
-  it("fast-paths rares, currency, and healing kit upgrades without appraisal", () => {
-    const pyreal = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 101, name: "Pyreal", category: "money" }),
-      null,
-      opts,
-    );
-    expect(pyreal).toMatchObject({ action: "keep", weightless: true });
-
-    const note = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 102, name: "Trade Note (10,000)", category: "item" }),
-      null,
-      opts,
-    );
-    expect(note).toMatchObject({ action: "keep", weightless: true });
-
-    const upgrade = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 103, name: "Treated Healing Kit", category: "healing_kit" }),
-      null,
-      opts,
-    );
-    expect(upgrade).toMatchObject({ action: "keep", weightless: false });
-
-    const inferior = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 104, name: "Handy Healing Kit", category: "healing_kit" }),
-      null,
-      opts,
-    );
-    expect(inferior.action).toBe("skip");
-
-    const gem = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 105, name: "Ruby", category: "gem" }),
-      null,
-      opts,
-    );
-    expect(gem.action).toBe("appraise");
-  });
-
-  it("keeps high value-per-burden items and cantrip gear while skipping heavy low-value junk", () => {
-    const gem = makeInventoryItem({ guid: 201, name: "Ruby", category: "gem" });
-    const gemDetail = {
-      properties: {
-        ints: { Value: 500, EncumbranceVal: 10 },
-        bools: {},
-        dids: {},
-        floats: {},
-        iids: {},
-        int64s: {},
-        strings: {},
-      },
-    } as unknown as LiveApiSchemas["EntityDetail"];
-    expect(evaluateValuableLootCandidate(gem, gemDetail, opts).action).toBe("keep");
-
-    const junk = makeInventoryItem({
-      guid: 202,
-      name: "Chainmail Breastplate",
-      category: "apparel",
-    });
-    const junkDetail = {
-      properties: {
-        ints: { Value: 800, EncumbranceVal: 900 },
-        bools: {},
-        dids: {},
-        floats: {},
-        iids: {},
-        int64s: {},
-        strings: {},
-      },
-    } as unknown as LiveApiSchemas["EntityDetail"];
-    expect(evaluateValuableLootCandidate(junk, junkDetail, opts).action).toBe("skip");
-
-    const cantrip = makeInventoryItem({ guid: 203, name: "Leather Bracers", category: "apparel" });
-    const cantripDetail = {
-      properties: {
-        ints: { Value: 400, EncumbranceVal: 200 },
-        bools: {},
-        dids: {},
-        floats: {},
-        iids: {},
-        int64s: {},
-        strings: {},
-      },
-      inspection: {
-        guid: 1,
-        kind: "item",
-        name: "Leather Bracers",
-        details: { spells: [{ name: "Major Coordination" }] },
-      },
-    } as unknown as LiveApiSchemas["EntityDetail"];
-    const cantripRes = evaluateValuableLootCandidate(cantrip, cantripDetail, opts);
-    expect(cantripRes).toMatchObject({ action: "keep", isCantrip: true, weightless: false });
-  });
-
-  it("fast-paths cloaks, Encapsulated Spirits, summoning essences, and declarative keep/skip patterns", () => {
-    const spirit = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 301, name: "Encapsulated Spirit", category: "item" }),
-      null,
-      opts,
-    );
-    expect(spirit).toMatchObject({
-      action: "keep",
-      reason: "encapsulated-spirit",
-      weightless: true,
-    });
-
-    const essence = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 302, name: "Essence (80)", category: "gem" }),
-      null,
-      opts,
-    );
-    expect(essence).toMatchObject({ action: "keep", reason: "summon-essence", weightless: false });
-
-    const cloak = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 303, name: "Silken Cloak", category: "apparel" }),
-      null,
-      opts,
-    );
-    expect(cloak).toMatchObject({ action: "keep", reason: "cloak", weightless: false });
-
-    const keptByRule = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 304, name: "Workmanship 6 Salvage", category: "item" }),
-      null,
-      { ...opts, rules: { keepPatterns: ["salvage"] } },
-    );
-    expect(keptByRule).toMatchObject({ action: "keep", reason: "rule-keep" });
-
-    const skippedByRule = evaluateValuableLootCandidate(
-      makeInventoryItem({ guid: 305, name: "Cursed Cloak", category: "apparel" }),
-      null,
-      { ...opts, rules: { skipPatterns: ["cursed"] } },
-    );
-    expect(skippedByRule).toMatchObject({ action: "skip", reason: "rule-skip" });
-  });
-
+describe("loot helpers", () => {
   it("identifies quest-timer pickup rejection errors cleanly", () => {
     expect(isQuestTimerRejectionError("You have solved this quest too recently!")).toBe(true);
     expect(isQuestTimerRejectionError("You have solved this quest too many times!")).toBe(true);
@@ -263,7 +124,6 @@ describe("loot fast corpse recovery", () => {
 
     const result = await lootTask.run(ctx, { own: true });
     expect(result.data).toMatchObject({ corpsesLooted: 1, itemsLooted: 8 });
-    // Only the initial getSelf + pre-open getSelf (zero per-item getSelf spam on healthy fast grabs).
     expect(getSelf.mock.calls.length).toBeLessThanOrEqual(2);
   });
 
@@ -297,5 +157,341 @@ describe("loot fast corpse recovery", () => {
     const res = await openAndLootWorldContainer(ctx, 0x80000900, "Corpse of +Chonk");
     expect(res).toEqual({ opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] });
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("rejects combining --rares and --valuable instead of silently hiding non-rare loot", async () => {
+    const ctx = makeTaskContext();
+    await expect(lootTask.run(ctx, { rares: true, valuable: true })).rejects.toThrow(
+      /--rares.*--valuable/i,
+    );
+  });
+
+  it("retries opening a corpse on transient YoureTooBusy responses before skipping", async () => {
+    const corpse = {
+      ...makeCorpse(0x80000910, "Corpse of Tumerok Commander"),
+      distanceToSelf: 1.5,
+    };
+    let openCalls = 0;
+    let isOpen = false;
+    const command = vi.fn(async (cmd: { kind: string }) => {
+      if (cmd.kind === "use-entity") {
+        openCalls++;
+        if (openCalls === 1) {
+          return {
+            accepted: true,
+            outcome: {
+              kind: "busy",
+              operation: "use",
+              succeeded: false,
+              error: "You're too busy!",
+              weenieError: "YoureTooBusy",
+              timedOut: false,
+              openedContainer: false,
+            },
+          };
+        }
+        isOpen = true;
+        return {
+          accepted: true,
+          outcome: {
+            kind: "busy",
+            operation: "use",
+            succeeded: true,
+            error: null,
+            weenieError: null,
+            timedOut: false,
+            openedContainer: true,
+          },
+        };
+      }
+      return { accepted: true, outcome: null };
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ name: "+Chonk", combatMode: "peace", health: 200, healthMax: 200 }),
+        ),
+        getEntities: vi.fn(async () => [corpse]),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: isOpen ? corpse.guid : null,
+          containers: isOpen
+            ? [
+                {
+                  guid: corpse.guid,
+                  name: corpse.name,
+                  items: [
+                    makeInventoryItem({ guid: 9101, name: "Falcon Crest", category: "item" }),
+                  ],
+                },
+              ]
+            : [],
+          mainPack: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        command,
+      },
+    });
+    ctx.sayLocal = vi.fn(async () => {});
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const result = await lootTask.run(ctx, { match: "falcon crest" });
+    expect(openCalls).toBe(2);
+    expect(result.data).toMatchObject({ corpsesLooted: 1, itemsLooted: 1 });
+  });
+
+  it("waits out the post-pickup busy cooldown before opening the next adjacent corpse", async () => {
+    const corpse1 = { ...makeCorpse(0x80000920, "Corpse of Tumerok Major"), distanceToSelf: 1.5 };
+    const corpse2 = {
+      ...makeCorpse(0x80000921, "Corpse of Tumerok Lieutenant"),
+      distanceToSelf: 1.8,
+    };
+    const itemsByCorpse = new Map<number, LiveApiSchemas["InventoryItemView"][]>([
+      [corpse1.guid, [makeInventoryItem({ guid: 9201, name: "Pyreal", category: "item" })]],
+      [corpse2.guid, [makeInventoryItem({ guid: 9202, name: "Tourmaline", category: "item" })]],
+    ]);
+    let openGuid: number | null = null;
+    const events: string[] = [];
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+        if (cmd.kind === "use-entity") {
+          events.push(`open:${cmd.guid}`);
+          openGuid = cmd.guid;
+          return {
+            accepted: true,
+            outcome: {
+              kind: "busy" as const,
+              operation: "use" as const,
+              succeeded: true,
+              error: null,
+              weenieError: null,
+              timedOut: false,
+              openedContainer: true,
+            },
+          };
+        }
+        if (cmd.kind === "close-container") {
+          events.push(`close:${cmd.guid}`);
+          openGuid = null;
+        }
+        if (cmd.kind === "inventory") {
+          events.push(`pickup:${cmd.item}`);
+        }
+        return { accepted: true, outcome: null };
+      });
+      const ctx = makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () =>
+            makeSelfView({ name: "+Chonk", combatMode: "peace", health: 200, healthMax: 200 }),
+          ),
+          getEntities: vi.fn(async () => [corpse1, corpse2]),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: openGuid,
+            containers: openGuid
+              ? [{ guid: openGuid, name: "Corpse", items: itemsByCorpse.get(openGuid) ?? [] }]
+              : [],
+            mainPack: [],
+          })),
+          getSpells: vi.fn(async () => []),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelfSheet: vi.fn(async () => null),
+          command,
+        },
+      });
+      ctx.sayLocal = vi.fn(async () => {});
+      const sleepSpy = vi.spyOn(ctx, "sleep").mockImplementation(async (ms) => {
+        events.push(`sleep:${ms}`);
+      });
+
+      const result = await lootTask.run(ctx, {});
+      expect(result.data).toMatchObject({ corpsesLooted: 2, itemsLooted: 2 });
+      const secondOpenIdx = events.indexOf(`open:${corpse2.guid}`);
+      expect(events[secondOpenIdx - 1]).toBe(`sleep:${POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS}`);
+      expect(sleepSpy).toHaveBeenCalledWith(POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("does not sleep for post-pickup cooldown when the prior corpse yielded no pickups", async () => {
+    const corpse1 = { ...makeCorpse(0x80000930, "Corpse of Tumerok Major"), distanceToSelf: 1.5 };
+    const corpse2 = {
+      ...makeCorpse(0x80000931, "Corpse of Tumerok Lieutenant"),
+      distanceToSelf: 1.8,
+    };
+    let openGuid: number | null = null;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(2_000_000);
+    try {
+      const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+        if (cmd.kind === "use-entity") {
+          openGuid = cmd.guid;
+          return {
+            accepted: true,
+            outcome: {
+              kind: "busy" as const,
+              operation: "use" as const,
+              succeeded: true,
+              error: null,
+              weenieError: null,
+              timedOut: false,
+              openedContainer: true,
+            },
+          };
+        }
+        if (cmd.kind === "close-container") {
+          openGuid = null;
+        }
+        return { accepted: true, outcome: null };
+      });
+      const ctx = makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () =>
+            makeSelfView({ name: "+Chonk", combatMode: "peace", health: 200, healthMax: 200 }),
+          ),
+          getEntities: vi.fn(async () => [corpse1, corpse2]),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: openGuid,
+            containers: openGuid
+              ? [
+                  {
+                    guid: openGuid,
+                    name: "Corpse",
+                    items: [makeInventoryItem({ guid: 9301, name: "Mug", category: "item" })],
+                  },
+                ]
+              : [],
+            mainPack: [],
+          })),
+          getSpells: vi.fn(async () => []),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelfSheet: vi.fn(async () => null),
+          command,
+        },
+      });
+      ctx.sayLocal = vi.fn(async () => {});
+      const sleepSpy = vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+      await lootTask.run(ctx, { match: "nonexistent-drop" });
+      expect(sleepSpy).not.toHaveBeenCalledWith(POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("evaluates --valuable appraisals end-to-end and skips low-ratio junk while keeping cantrips", async () => {
+    const corpse = { ...makeCorpse(0x80000940, "Corpse of Olthoi"), distanceToSelf: 1.5 };
+    const items = [
+      makeInventoryItem({ guid: 9401, name: "Pyreal", category: "money" }),
+      makeInventoryItem({ guid: 9402, name: "Ring", category: "jewelry" }),
+      makeInventoryItem({ guid: 9403, name: "Heavy Junk", category: "item" }),
+    ];
+    const pickedGuids: number[] = [];
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "inventory") pickedGuids.push(cmd.item);
+      return { accepted: true, outcome: null };
+    });
+    const appraiseEntityProperties = vi.fn(async (guid: number) => {
+      if (guid === 9402) {
+        return {
+          properties: { ints: { Value: 50, EncumbranceVal: 15 } },
+          inspection: { details: { spells: [{ name: "Major Coordination" }] } },
+        };
+      }
+      return {
+        properties: { ints: { Value: 10, EncumbranceVal: 500 } },
+        inspection: { details: {} },
+      };
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ name: "+Chonk", combatMode: "peace", health: 200, healthMax: 200 }),
+        ),
+        getEntities: vi.fn(async () => [corpse]),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: corpse.guid,
+          containers: [{ guid: corpse.guid, name: corpse.name, items }],
+          mainPack: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => ({
+          attributes: [{ attrType: "StrengthAttr", current: 100 }],
+          skills: [],
+        })),
+        appraiseEntityProperties,
+        command,
+      },
+    });
+    ctx.sayLocal = vi.fn(async () => {});
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const result = await lootTask.run(ctx, { valuable: true });
+    expect(result.data).toMatchObject({ corpsesLooted: 1, itemsLooted: 2 });
+    expect(pickedGuids).toEqual([9401, 9402]);
+    // Pyreal took the fast path; only Ring + Heavy Junk were appraised.
+    expect(appraiseEntityProperties).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts the outer corpse loop immediately on 409 player-lost during pickup", async () => {
+    const corpse1 = { ...makeCorpse(0x80000950, "Corpse A"), distanceToSelf: 1.5 };
+    const corpse2 = { ...makeCorpse(0x80000951, "Corpse B"), distanceToSelf: 1.5 };
+    const openedGuids: number[] = [];
+    let openGuid: number | null = null;
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "use-entity") {
+        openedGuids.push(cmd.guid);
+        openGuid = cmd.guid;
+        return {
+          accepted: true,
+          outcome: {
+            kind: "busy" as const,
+            operation: "use" as const,
+            succeeded: true,
+            error: null,
+            weenieError: null,
+            timedOut: false,
+            openedContainer: true,
+          },
+        };
+      }
+      if (cmd.kind === "inventory") {
+        throw new LiveApiError(409, "not_in_world", "Character not in world");
+      }
+      return { accepted: true, outcome: null };
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ name: "+Chonk", combatMode: "peace", health: 200, healthMax: 200 }),
+        ),
+        getEntities: vi.fn(async () => [corpse1, corpse2]),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: openGuid,
+          containers: openGuid
+            ? [
+                {
+                  guid: openGuid,
+                  name: "Corpse",
+                  items: [makeInventoryItem({ guid: 9501, name: "Pyreal", category: "money" })],
+                },
+              ]
+            : [],
+          mainPack: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        command,
+      },
+    });
+    ctx.sayLocal = vi.fn(async () => {});
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const result = await lootTask.run(ctx, {});
+    expect(openedGuids).toEqual([corpse1.guid]);
+    expect(result.data).toMatchObject({ corpsesLooted: 0, itemsLooted: 0 });
   });
 });

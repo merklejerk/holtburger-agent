@@ -29,7 +29,9 @@ import {
   chooseFleeDestination,
   escalateWithPayload,
   fleeToSafety,
+  formatNearbyPois,
   restToRecoverVitals,
+  SAME_FLOOR_POI_MAX_DZ,
   survivalConfigForPosture,
   traverse,
 } from "../src/sdk/traverse.js";
@@ -778,5 +780,229 @@ describe("traverse policy coordinator", () => {
     expect(mockNavigateToPosition).toHaveBeenCalledTimes(2);
     expect(mockNavigateToPosition.mock.calls[0]?.[1]?.landblockId).toBe(0x019e0110);
     expect(mockNavigateToPosition.mock.calls[1]?.[1]?.landblockId).toBe(0x019e0120);
+  });
+
+  it("peels active same-floor attackers under defensive posture instead of dragging them", async () => {
+    const attacker = makeEntity({
+      guid: 901,
+      name: "Olthoi Eviscerator",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 4,
+      position: makeWorldPos(0x027d0110, 10),
+    });
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 1,
+      finalDistance: 0.5,
+    });
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 1,
+      style: "melee",
+      reason: "cleared",
+      lastTargetGuid: 901,
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn().mockResolvedValue(makeSelfView({ position: makeWorldPos(0x027d0100, 0) })),
+        getEntities: vi.fn().mockResolvedValueOnce([attacker]).mockResolvedValueOnce([]),
+        getWorldCells: vi.fn().mockResolvedValue({ cells: [] }),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const res = await traverse(ctx, [makeWorldPos(0x027d0110, 20)], {
+      goalLabel: "LVL -6",
+      policy: {
+        combat: "defensive",
+        doors: "open-only",
+        survival: "balanced",
+        holdOnEscalate: false,
+      },
+    });
+
+    expect(res.reached).toBe(true);
+    expect(res.kills).toBe(1);
+    expect(mockEngageCombat).toHaveBeenCalledWith(
+      ctx,
+      expect.objectContaining({ defensiveOnly: true, maxKills: 3 }),
+    );
+  });
+
+  it("escalates overwhelmed and flees instead of returning reached when arriving surrounded", async () => {
+    const attackers = [1, 2, 3, 4].map((i) =>
+      makeEntity({
+        guid: 910 + i,
+        name: "Olthoi Eviscerator",
+        isHostile: true,
+        isTargetingSelf: true,
+        distanceToSelf: 2 + i * 0.2,
+        position: makeWorldPos(0x027d0110, 20 + i),
+      }),
+    );
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 1,
+      finalDistance: 0.5,
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi
+          .fn()
+          .mockResolvedValue(makeSelfView({ position: makeWorldPos(0x027d0110, 20) })),
+        getEntities: vi.fn().mockResolvedValue(attackers),
+        getWorldCells: vi.fn().mockResolvedValue({ cells: [] }),
+        getInventory: vi.fn().mockResolvedValue({ containers: [] }),
+        getEquipment: vi.fn().mockResolvedValue({ items: [] }),
+        getSelfSheet: vi.fn().mockResolvedValue(null),
+        getSpells: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const res = await traverse(ctx, [makeWorldPos(0x027d0110, 20)], {
+      goalLabel: "LVL -6",
+      policy: { combat: "rush", doors: "open-only", survival: "balanced", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.reason).toBe("escalated");
+    expect(res.escalation?.code).toBe("overwhelmed");
+    expect(ctx.escalate).toHaveBeenCalledTimes(1);
+  });
+
+  it("escalates after two consecutive stalled clears across pre-leg and clear-watch even on different targets", async () => {
+    const mobA = makeEntity({
+      guid: 0x80007d82,
+      name: "Tusker Guard",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 2.0,
+      position: makeWorldPos(0x5a4801d8, 2, 0, 0),
+    });
+    const mobB = makeEntity({
+      guid: 0x80008495,
+      name: "Tusker Guard",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 2.4,
+      position: makeWorldPos(0x5a4801d8, 2.4, 0, 0),
+    });
+
+    // After pre-leg suppresses mobA, leg 1 makes no destination progress yet; iteration 2
+    // re-enters pre-leg with mobA suppressed and mobB still eligible.
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 0,
+      finalDistance: 10,
+    });
+    // First stall in pre-leg clear (mobA), second stall in pre-leg clear (mobB) -> must escalate.
+    mockEngageCombat
+      .mockResolvedValueOnce({
+        kills: 0,
+        style: "melee",
+        reason: "stalled",
+        lastTargetGuid: mobA.guid,
+        stallDetails: {
+          targetGuid: mobA.guid,
+          targetName: mobA.name,
+          distanceM: 2.0,
+          deltaZ: 0,
+          combatMode: "melee",
+          lastTargetHp: 1,
+          noProgressMs: 4200,
+          actionCancelledCount: 6,
+          lastAttackError: "ActionCancelled",
+        },
+      })
+      .mockResolvedValueOnce({
+        kills: 0,
+        style: "melee",
+        reason: "stalled",
+        lastTargetGuid: mobB.guid,
+        stallDetails: {
+          targetGuid: mobB.guid,
+          targetName: mobB.name,
+          distanceM: 2.4,
+          deltaZ: 0,
+          combatMode: "melee",
+          lastTargetHp: 1,
+          noProgressMs: 4300,
+          actionCancelledCount: 6,
+          lastAttackError: "ActionCancelled",
+        },
+      });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ combatMode: "melee", position: makeWorldPos(0x5a4801d8, 0, 0, 0) }),
+        ),
+        getEntities: vi.fn(async () => [mobA, mobB]),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+
+    const res = await traverse(ctx, [makeWorldPos(0x5a4801d6, 10, 0, 0)], {
+      goalLabel: "indoor cell 0x5A4801D6",
+      policy: {
+        combat: "clear",
+        doors: "open-and-pick",
+        survival: "balanced",
+        holdOnEscalate: false,
+      },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.reason).toBe("escalated");
+    expect(res.escalation?.code).toBe("stuck");
+    expect(res.escalation?.engineReason).toBe("combat-stalled:ActionCancelled:0x80008495");
+    expect(mockEngageCombat).toHaveBeenCalledTimes(2);
+    expect(ctx.escalate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("formatNearbyPois", () => {
+  it("annotates cellId/deltaZ/sameFloor and sorts same-floor POIs ahead of ceiling doors", () => {
+    const selfPos = makeWorldPos(0xb96b0106, 89, 183, 4.8);
+    const upperDoor = makeEntity({
+      guid: 0x7b96b002,
+      name: "Sliding Door",
+      category: "door",
+      distanceToSelf: 3.7,
+      position: makeWorldPos(0xb96b010b, 88.9, 183.05, 4.8 + SAME_FLOOR_POI_MAX_DZ + 1.2),
+    });
+    const sameFloorNpc = makeEntity({
+      guid: 0x80001a6e,
+      name: "Te Ven",
+      category: "npc",
+      distanceToSelf: 9.1,
+      position: makeWorldPos(0xb96b0106, 80.6, 187.0, 4.8),
+    });
+
+    const pois = formatNearbyPois([upperDoor, sameFloorNpc], selfPos);
+    expect(pois[0]).toMatchObject({
+      guid: 0x80001a6e,
+      cellId: "0xB96B0106",
+      deltaZ: 0,
+      sameFloor: true,
+    });
+    expect(pois[1]).toMatchObject({
+      guid: 0x7b96b002,
+      cellId: "0xB96B010B",
+      deltaZ: Number((SAME_FLOOR_POI_MAX_DZ + 1.2).toFixed(2)),
+      sameFloor: false,
+    });
   });
 });

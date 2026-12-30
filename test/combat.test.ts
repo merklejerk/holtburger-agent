@@ -1,17 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
+  ACTION_CANCELLED_FAILED_MIN_COUNT,
+  ACTION_CANCELLED_STALL_COUNT,
   buildCurvedOrbitArc,
   checkTargetsLineOfSight,
   chooseClearStrafeDirection,
   collectIndoorSafeCandidates,
+  computeAttackerCentroid,
   DEFAULT_FLEE_ATTACKER_THRESHOLD,
   engageCombat,
+  evaluateMeleeCornerRays,
   findLoSCoverDestination,
   hasSameFloorHostile,
   inferCombatStyle,
   KITE_ANCHOR_SOFT_LEASH_M,
+  MELEE_CORNER_MAX_WALL_DIST_M,
+  OVERWHELMED_HP_THRESHOLD,
   rankHostileCandidates,
+  reduceCombatActionCancelledStreak,
   resolveCombatTactic,
   selectOffensiveSpell,
   shouldCastVulnAfterOpeningHit,
@@ -729,6 +736,139 @@ describe("dynamic combat positioning", () => {
     expect(command.mock.calls.filter(([cmd]) => cmd.kind === "begin-combat")).toHaveLength(1);
   });
 
+  it("tracks consecutive ActionCancelled attack-done events and aborts stalled melee early", async () => {
+    const t0 = 10_000;
+    const cancelEvent = (
+      seq: number,
+      ts: number,
+      outcome: "interrupted" | "failed" = "interrupted",
+    ): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq,
+      timestampMs: ts,
+      topic: "combat",
+      event: {
+        kind: "combat-feedback",
+        detail: { kind: "attack-done", outcome, error: "ActionCancelled", ok: false },
+      },
+    });
+    const commencedEvent = (seq: number, ts: number): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq,
+      timestampMs: ts,
+      topic: "combat",
+      event: {
+        kind: "combat-feedback",
+        detail: { kind: "attack-commenced" },
+      },
+    });
+
+    // Stale events before sinceTs are ignored.
+    expect(
+      reduceCombatActionCancelledStreak(
+        Array.from({ length: ACTION_CANCELLED_STALL_COUNT }, (_, i) => cancelEvent(i + 1, t0 - 1)),
+        t0,
+        0,
+        false,
+      ),
+    ).toEqual({ streak: 0, failed: false, lastError: null, triggered: false });
+
+    // Commenced swing resets streak.
+    expect(
+      reduceCombatActionCancelledStreak(
+        [
+          cancelEvent(1, t0 + 10),
+          cancelEvent(2, t0 + 20),
+          commencedEvent(3, t0 + 30),
+          cancelEvent(4, t0 + 40),
+        ],
+        t0,
+        0,
+        false,
+      ),
+    ).toEqual({ streak: 1, failed: false, lastError: "ActionCancelled", triggered: false });
+
+    // `outcome: "failed"` trips early at ACTION_CANCELLED_FAILED_MIN_COUNT.
+    const failedBurst = reduceCombatActionCancelledStreak(
+      Array.from({ length: ACTION_CANCELLED_FAILED_MIN_COUNT }, (_, i) =>
+        cancelEvent(
+          i + 1,
+          t0 + i * 100,
+          i === ACTION_CANCELLED_FAILED_MIN_COUNT - 1 ? "failed" : "interrupted",
+        ),
+      ),
+      t0,
+      0,
+      false,
+    );
+    expect(failedBurst.triggered).toBe(true);
+    expect(failedBurst.failed).toBe(true);
+    expect(failedBurst.streak).toBe(ACTION_CANCELLED_FAILED_MIN_COUNT);
+
+    // End-to-end inside engageCombat: aborts before noProgressTimeoutMs expires.
+    const mob = makeEntity({
+      guid: 0x80007d05,
+      wcid: 888,
+      name: "Tusker Guard",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 2.0,
+      healthFraction: 1.0,
+      position: makeWorldPos(0x5a4801d8, 2, 0, 0),
+    });
+    const now = Date.now();
+    const getEvents = vi
+      .fn()
+      .mockResolvedValueOnce({ events: [], nextSeq: 100, droppedBefore: null })
+      .mockResolvedValueOnce({
+        events: Array.from({ length: ACTION_CANCELLED_STALL_COUNT }, (_, i) =>
+          cancelEvent(101 + i, now + 10 + i * 100),
+        ),
+        nextSeq: 100 + ACTION_CANCELLED_STALL_COUNT,
+        droppedBefore: null,
+      });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ combatMode: "melee", position: makeWorldPos(0x5a4801d8, 0, 0, 0) }),
+        ),
+        getCombat: vi.fn(async () => ({
+          combatMode: "melee" as const,
+          state: "active" as const,
+          target: mob.guid,
+          profile: null,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({
+          containers: [],
+          mainPack: [],
+          openWorldContainer: null,
+        })),
+        getSpells: vi.fn(async () => []),
+        getSelfSheet: vi.fn(async () => null),
+        getSelection: vi.fn(async () => ({ guid: mob.guid })),
+        getEntityDetail: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({
+          landblockId: 0x5a480000,
+          isOutdoor: false,
+          cells: [],
+        })),
+        getEvents,
+        preview: vi.fn(async () => ({ kind: "raycast" as const, results: [{ hit: false }] })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+
+    const res = await engageCombat(ctx, {
+      targetGuid: mob.guid,
+      singleOnly: true,
+      noProgressTimeoutMs: 60_000,
+    });
+    expect(res.reason).toBe("stalled");
+    expect(res.stallDetails?.actionCancelledCount).toBe(ACTION_CANCELLED_STALL_COUNT);
+    expect(res.stallDetails?.lastAttackError).toBe("ActionCancelled");
+  });
+
   it("steers circle-strafing away from unaggroed add bubbles and bends back toward anchor past soft leash", async () => {
     const clearCtx = makeTaskContext({
       client: {
@@ -784,10 +924,11 @@ describe("dynamic combat positioning", () => {
         false,
       ),
     ).toBeNull();
-    // 5+ attackers while HP < 70% -> overwhelmed.
+    // 5+ attackers while HP < OVERWHELMED_HP_THRESHOLD -> overwhelmed.
+    const overwhelmedHp = Math.floor(240 * OVERWHELMED_HP_THRESHOLD) - 4;
     expect(
       shouldFleeCombat(
-        { health: 140, healthMax: 240, stamina: 200, staminaMax: 375 },
+        { health: overwhelmedHp, healthMax: 240, stamina: 200, staminaMax: 375 },
         DEFAULT_FLEE_ATTACKER_THRESHOLD,
         true,
       ),
@@ -856,5 +997,160 @@ describe("dynamic combat positioning", () => {
     expect(secondCall?.rays).toHaveLength(1);
     expect(secondCall?.rays[0]?.from?.coords.z).toBeCloseTo(5.55, 2);
     expect(secondCall?.rays[0]?.to?.coords.z).toBeCloseTo(1.95, 2);
+  });
+});
+
+describe("computeAttackerCentroid", () => {
+  it("averages same-cell attacker XY coordinates and ignores other cells", () => {
+    const selfPos = makeWorldPos(0x027c0161, 10, 10, -6);
+    const centroid = computeAttackerCentroid(selfPos, [
+      makeEntity({ guid: 1, name: "Olthoi A", position: makeWorldPos(0x027c0161, 14, 12, -6) }),
+      makeEntity({ guid: 2, name: "Olthoi B", position: makeWorldPos(0x027c0161, 18, 16, -6) }),
+      makeEntity({ guid: 3, name: "Other Cell", position: makeWorldPos(0x027c015c, 99, 99, -6) }),
+    ]);
+    expect(centroid).toEqual({ x: 16, y: 14 });
+  });
+
+  it("returns null when no attackers share the player's cell", () => {
+    const selfPos = makeWorldPos(0x027c0161, 10, 10, -6);
+    expect(
+      computeAttackerCentroid(selfPos, [
+        makeEntity({ guid: 3, name: "Other Cell", position: makeWorldPos(0x027c015c, 20, 20, -6) }),
+      ]),
+    ).toBeNull();
+  });
+});
+
+describe("evaluateMeleeCornerRays", () => {
+  it("detects a pinned orthogonal corner (E+N) and faces outward (SW)", () => {
+    // [E, NE, N, NW, W, SW, S, SE]
+    const corner = evaluateMeleeCornerRays([1.1, 1.4, 1.2, null, null, null, null, null]);
+    expect(corner?.pinned).toBe(true);
+    expect(corner?.faceAngleRad).toBeCloseTo((5 * Math.PI) / 4, 4);
+    expect(corner?.backAngleRad).toBeCloseTo(Math.PI / 4, 4);
+  });
+
+  it("rejects a flat wall with open flanks (never mistakes a flat wall for a corner)", () => {
+    const flatWall = evaluateMeleeCornerRays([1.0, null, null, null, null, null, null, null]);
+    expect(flatWall).toBeNull();
+  });
+
+  it("detects a 45-degree rotated corner (NE+NW) and backs into it facing South", () => {
+    const corner = evaluateMeleeCornerRays([null, 3.2, 2.4, 3.0, null, null, null, null]);
+    expect(corner?.pinned).toBe(false);
+    expect(corner?.backAngleRad).toBeCloseTo(Math.PI / 2, 4);
+    expect(corner?.faceAngleRad).toBeCloseTo((3 * Math.PI) / 2, 4);
+  });
+
+  it("rejects a narrow corridor where opposite walls leave no open room", () => {
+    const corridor = evaluateMeleeCornerRays([1.0, 1.2, 1.0, 1.2, 1.0, 1.2, 1.0, 1.2]);
+    expect(corridor).toBeNull();
+  });
+
+  it("rejects distant room walls beyond MELEE_CORNER_MAX_WALL_DIST_M", () => {
+    const far = MELEE_CORNER_MAX_WALL_DIST_M + 1.5;
+    expect(evaluateMeleeCornerRays([far, far, far, null, null, null, null, null])).toBeNull();
+  });
+
+  it("prefers a corner away from the attacker direction", () => {
+    // NE corner slightly closer (5m, 5m) but SW is directly away from NE attackers.
+    const evalRes = evaluateMeleeCornerRays(
+      [5.0, 6.0, 5.0, null, 6.0, 7.0, 6.0, null],
+      (5 * Math.PI) / 4,
+    );
+    expect(evalRes?.pinned).toBe(false);
+    expect(evalRes?.backAngleRad).toBeCloseTo((5 * Math.PI) / 4, 4);
+    expect(evalRes?.faceAngleRad).toBeCloseTo(Math.PI / 4, 4);
+  });
+
+  it("does not interrupt an active/charging indoor melee attack with a corner-back pulse", async () => {
+    const mob1 = makeEntity({
+      guid: 951,
+      name: "Tumerok Major",
+      distanceToSelf: 1.8,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x57770269, 12, 10, 0),
+    });
+    const mob2 = makeEntity({
+      guid: 952,
+      name: "Tumerok Lieutenant",
+      distanceToSelf: 2.2,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x57770269, 10, 12, 0),
+    });
+    const runScenario = async (
+      combatStateName: "idle" | "charging",
+    ): Promise<LiveApiSchemas["ApiCommand"][]> => {
+      const sent: LiveApiSchemas["ApiCommand"][] = [];
+      let ticks = 0;
+      const ctx = makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () =>
+            makeSelfView({
+              combatMode: "melee",
+              busy: null,
+              position: makeWorldPos(0x57770269, 10, 10, 0),
+            }),
+          ),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelection: vi.fn(async () => ({ guid: mob1.guid })),
+          getCombat: vi.fn(async () => ({
+            state: combatStateName,
+            target: mob1.guid,
+            recentAttackers: [mob1.guid, mob2.guid],
+          })),
+          getEntities: vi.fn(async () => {
+            ticks++;
+            if (ticks >= 2) {
+              return [
+                { ...mob1, isDead: true },
+                { ...mob2, isDead: true },
+              ];
+            }
+            return [mob1, mob2];
+          }),
+          getEntityDetail: vi.fn(async () => null),
+          getSelfSheet: vi.fn(async () => ({ skills: [] })),
+          getWorldCells: vi.fn(async () => null),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: null,
+            projectileSupply: { kind: "not-applicable" },
+            containers: [],
+          })),
+          getSpells: vi.fn(async () => []),
+          preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+            if (req.kind === "raycast") {
+              // Open NE/N/NW corner to back into (`[E, NE, N, NW, W, SW, S, SE]`).
+              const dists = [3.2, 2.4, 3.0, null, null, null, null, null];
+              return {
+                kind: "raycast" as const,
+                results: req.rays.map((_, i) => ({
+                  hit: dists[i] !== null,
+                  distance: dists[i],
+                  position: null,
+                  normal: null,
+                })),
+              };
+            }
+            return { kind: "raycast" as const, results: [] };
+          }),
+          command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+            sent.push(cmd);
+            return { accepted: true, outcome: null };
+          }),
+        },
+      });
+      vi.spyOn(ctx, "sleep").mockResolvedValue();
+      await engageCombat(ctx, { explicitMode: "melee", maxKills: 2, disableLoadoutSwap: true });
+      return sent;
+    };
+
+    const chargingCmds = await runScenario("charging");
+    expect(chargingCmds.some((c) => c.kind === "drive-pulse")).toBe(false);
+    expect(chargingCmds.some((c) => c.kind === "snap-facing")).toBe(false);
+
+    const idleCmds = await runScenario("idle");
+    expect(idleCmds.some((c) => c.kind === "drive-pulse")).toBe(true);
+    expect(idleCmds.some((c) => c.kind === "snap-facing")).toBe(true);
   });
 });

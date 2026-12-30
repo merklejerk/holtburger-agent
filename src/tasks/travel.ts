@@ -10,13 +10,16 @@ import {
   formatEntityTag,
   formatHexId,
   formatOutdoorCoords,
+  hasAnyPortalTie,
   isIndoorLandblock,
   landblockBlock,
+  loadPortalTies,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
   navigateToEntity,
   PausedInterruptedError,
+  type PortalTiesDocument,
   parseNumberArg,
   parseUint32Id,
   resolveCellFloorPosition,
@@ -24,6 +27,7 @@ import {
   resolveOutdoorCoords,
   runSteer,
   type SurvivalPosture,
+  selectMatchingPortalRecall,
   type TaskContext,
   type TaskResult,
   TOWN_NETWORK_BLOCK,
@@ -35,7 +39,53 @@ import {
   traverse,
   worldDistance,
 } from "../sdk/index.js";
-import { lootOwnCorpsesNearby, openAndLootWorldContainer } from "./loot.js";
+import {
+  lootOwnCorpsesNearby,
+  lootValuableCorpsesNearby,
+  openAndLootWorldContainer,
+} from "./loot.js";
+
+/**
+ * Resolve an explicit `--cells` target to its walkable floor point, rejecting upper-air/ceiling
+ * cells (`floorPoint == null`) loudly instead of falling back to an off-mesh cell origin.
+ */
+export function resolveIndoorCellDestination(
+  cell: LiveApiSchemas["CellTopologyView"],
+  blockCells: readonly LiveApiSchemas["CellTopologyView"][],
+):
+  | { ok: true; position: LiveApiSchemas["WorldPosition"] }
+  | { ok: false; reason: string; walkableNeighbors: string[] } {
+  if (cell.floorPoint != null) {
+    return { ok: true, position: resolveCellFloorPosition(cell) };
+  }
+  const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
+  for (const entry of blockCells) {
+    byId.set(toUint32(entry.cellId), entry);
+  }
+  const walkableNeighbors: string[] = [];
+  const seen = new Set<number>();
+  for (const portal of cell.portals) {
+    if (portal.otherCellId == null) continue;
+    if (portal.walkable === false || portal.traversal === "none") continue;
+    const neighborId = toUint32(portal.otherCellId);
+    if (seen.has(neighborId)) continue;
+    const neighbor = byId.get(neighborId);
+    if (neighbor?.floorPoint != null) {
+      seen.add(neighborId);
+      walkableNeighbors.push(formatHexId(neighborId));
+      if (walkableNeighbors.length >= 6) break;
+    }
+  }
+  const neighborHint =
+    walkableNeighbors.length > 0
+      ? ` Walkable neighbors: ${walkableNeighbors.join(", ")}.`
+      : " No walkable neighbors found in cell portals.";
+  return {
+    ok: false,
+    walkableNeighbors,
+    reason: `Indoor cell ${formatHexId(cell.cellId)} has no walkable floor (floorPoint is null — likely an upper-air/ceiling cell).${neighborHint}`,
+  };
+}
 
 /**
  * Pick up to 4 reachable cardinal wing-tip floor positions inside Town Network (`0x0007`) so
@@ -268,10 +318,21 @@ async function runTraverseAndFinalize(
   ctx: TaskContext,
   destinations: readonly LiveApiSchemas["WorldPosition"][],
   options: TraverseOptions,
-  successLabel = options.goalLabel,
-  thenArg = "",
+  successLabel: string,
+  thenArg: string,
+  autoLoot: boolean,
 ): Promise<TaskResult> {
-  const res = await traverse(ctx, destinations, options);
+  const visitedCorpseGuids = autoLoot && !options.onCombatCleared ? new Set<number>() : undefined;
+  const effectiveOptions: TraverseOptions =
+    autoLoot && !options.onCombatCleared
+      ? {
+          ...options,
+          onCombatCleared: async () => {
+            await lootValuableCorpsesNearby(ctx, 18, visitedCorpseGuids).catch(() => {});
+          },
+        }
+      : options;
+  const res = await traverse(ctx, destinations, effectiveOptions);
   await ctx.hud.clearMarkers();
   if (res.reached && res.reason !== "teleported" && thenArg === "loot-own") {
     return await finalizeLootOwn(ctx, options.goalLabel, successLabel, res);
@@ -403,10 +464,62 @@ export async function resolveTravelEntityTarget(
   return { ok: true, entity: target };
 }
 
+/**
+ * Attempt to cast a matching Item Enchantment portal recall spell from `ties`, aborting
+ * immediately on fizzle/rejection instead of stalling, and verifying an actual landblock change.
+ */
+export async function tryCastPortalRecall(
+  ctx: TaskContext,
+  curSelf: LiveApiSchemas["SelfView"],
+  ties: PortalTiesDocument | null,
+  matchQuery: string,
+  knownIds: ReadonlySet<number>,
+): Promise<{ recalled: boolean; label?: string; where?: string; landblockId?: number }> {
+  const match = selectMatchingPortalRecall(ties, matchQuery, knownIds);
+  if (!match) return { recalled: false };
+  const startBlock = curSelf.position ? landblockBlock(curSelf.position.landblockId) : null;
+  ctx.hud.setProgress([
+    `- [ ] Casting **${match.slot}** portal recall to **${match.entry.label}**...`,
+  ]);
+  await ensureCombatMode(ctx, curSelf.combatMode, "magic", 3_000).catch(() => {});
+  const castRes = await ctx.client
+    .command(
+      { kind: "cast-spell", spellId: match.spellId, aim: { kind: "untargeted" } },
+      { until: "settled", timeoutMs: 12_000 },
+      ctx.signal,
+    )
+    .catch(() => null);
+  if (!castRes?.accepted || castRes.timedOut) return { recalled: false };
+  if (castRes.outcome?.kind === "busy" && !castRes.outcome.succeeded) {
+    return { recalled: false };
+  }
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline && !ctx.signal.aborted) {
+    await ctx.sleep(300);
+    const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+    if (
+      afterSelf?.position &&
+      startBlock !== null &&
+      landblockBlock(afterSelf.position.landblockId) !== startBlock
+    ) {
+      const where = afterSelf.outdoorCoords
+        ? formatOutdoorCoords(afterSelf.outdoorCoords)
+        : formatHexId(afterSelf.position.landblockId);
+      return {
+        recalled: true,
+        label: match.entry.label,
+        where,
+        landblockId: toUint32(afterSelf.position.landblockId),
+      };
+    }
+  }
+  return { recalled: false };
+}
+
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
@@ -432,6 +545,7 @@ export default defineTask({
     const thenArg = typeof args.then === "string" ? args.then.trim().toLowerCase() : "";
 
     const combat = fleeMode ? "flee" : parseCombatPosture(args.combat);
+    const noLoot = args["no-loot"] === true;
     const doors = parseDoorPolicy(args.doors);
     const survival = parseSurvivalPosture(args.survival, combat);
     const watch = parseWatchPolicy(args);
@@ -574,7 +688,15 @@ export default defineTask({
               );
               return { summary: `Cell ${formatHexId(id)} not found` };
             }
-            destinations.push(resolveCellFloorPosition(cell));
+            const resolvedDest = resolveIndoorCellDestination(cell, topology.cells);
+            if (!resolvedDest.ok) {
+              ctx.escalate(resolvedDest.reason, {
+                cellId: formatHexId(id),
+                walkableNeighbors: resolvedDest.walkableNeighbors,
+              });
+              return { summary: `Cell ${formatHexId(id)} has no walkable floor` };
+            }
+            destinations.push(resolvedDest.position);
           }
           const lastCellId = cellIds[cellIds.length - 1];
           const label =
@@ -592,6 +714,7 @@ export default defineTask({
             },
             label,
             thenArg,
+            combat === "clear" && !noLoot,
           );
         }
 
@@ -621,6 +744,7 @@ export default defineTask({
             },
             coordLabel,
             thenArg,
+            combat === "clear" && !noLoot,
           );
           await ctx.hud.setWaypoint?.(null);
           return result;
@@ -750,31 +874,77 @@ export default defineTask({
           return { summary: `Entered ${portal.name} → ${entered.where}` };
         }
 
-        // 4. Town-to-town travel via direct portal or Town Network hop (including PVS wing sweep
-        //    when already inside Town Network `0x0007` and the target wing isn't yet in PVS).
+        // 4. Town-to-town travel via direct portal, tied Item Enchantment recall, or Town Network hop
+        //    (including PVS wing sweep when already inside Town Network `0x0007` and the target wing
+        //    isn't yet in PVS).
         let destPortal = await findNearbyPortal(ctx, toTown);
         if (!destPortal) {
           const curSelf = await ctx.client.getSelf(ctx.signal);
-          const inTownNetwork =
+          const startedInTownNetwork =
             curSelf.position != null &&
             landblockBlock(curSelf.position.landblockId) === TOWN_NETWORK_BLOCK;
+          let inTownNetwork = startedInTownNetwork;
 
           if (!inTownNetwork) {
-            const tnPortal = await findNearbyPortal(ctx, "town network");
-            if (!tnPortal) {
-              ctx.escalate(
-                `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
-              );
-              return { summary: `No route to "${toTown}" from here` };
+            const ties = loadPortalTies(ctx.state);
+            const usableKnownIds = hasAnyPortalTie(ties)
+              ? new Set(
+                  (
+                    await ctx.client
+                      .getSpells({ known: true, hasComponents: true }, ctx.signal)
+                      .catch(() => [])
+                  ).map((s) => s.id),
+                )
+              : new Set<number>();
+
+            // Fast path: if a portal tie points straight at the target town, recall directly!
+            const directRecall = await tryCastPortalRecall(
+              ctx,
+              curSelf,
+              ties,
+              toTown,
+              usableKnownIds,
+            );
+            if (directRecall.recalled) {
+              ctx.hud.setProgress([
+                `- [x] Recalled to **${toTown}** (${directRecall.where ?? directRecall.label})`,
+              ]);
+              return {
+                summary: `Recalled to ${toTown} (${directRecall.where}) via tied portal "${directRecall.label}".`,
+              };
             }
 
-            ctx.hud.setProgress([
-              `- [ ] Hop 1: Enter **${tnPortal.name}**`,
-              `- [ ] Hop 2: Take **${toTown}** portal in Town Network`,
-            ]);
-            const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
-            if (!hop1.entered) return hop1.failure;
-
+            const tnPortal = await findNearbyPortal(ctx, "town network");
+            if (!tnPortal) {
+              // Fallback before escalating: recall to a tied Town Network anchor if available.
+              const tnRecall = await tryCastPortalRecall(
+                ctx,
+                curSelf,
+                ties,
+                "town network",
+                usableKnownIds,
+              );
+              if (
+                tnRecall.recalled &&
+                tnRecall.landblockId !== undefined &&
+                landblockBlock(tnRecall.landblockId) === TOWN_NETWORK_BLOCK
+              ) {
+                inTownNetwork = true;
+              } else {
+                ctx.escalate(
+                  `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
+                );
+                return { summary: `No route to "${toTown}" from here` };
+              }
+            } else {
+              ctx.hud.setProgress([
+                `- [ ] Hop 1: Enter **${tnPortal.name}**`,
+                `- [ ] Hop 2: Take **${toTown}** portal in Town Network`,
+              ]);
+              const hop1 = await tryEnterPortal(ctx, tnPortal, portalOpts);
+              if (!hop1.entered) return hop1.failure;
+              inTownNetwork = true;
+            }
             // Newly entered Town Network cells replicate destination portals briefly after in-world.
             destPortal = await findNearbyPortal(ctx, toTown, 2_500);
           }
@@ -783,7 +953,7 @@ export default defineTask({
             // Town Network's 4 wings (Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S) are PVS-isolated:
             // sweep the wing tips with `seek-portal` so out-of-PVS town portals (e.g. Sanamar in
             // Annex wing) spawn and are entered automatically.
-            const tnSelf = inTownNetwork ? curSelf : await ctx.client.getSelf(ctx.signal);
+            const tnSelf = startedInTownNetwork ? curSelf : await ctx.client.getSelf(ctx.signal);
             const tnCells = await ctx.client
               .getWorldCells({ landblock: TOWN_NETWORK_BLOCK }, ctx.signal)
               .catch(() => null);

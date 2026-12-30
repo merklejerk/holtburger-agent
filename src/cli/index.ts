@@ -31,6 +31,13 @@ import {
   upsertLoadoutItem,
   whitelistEquippedLoadout,
 } from "../sdk/loadout.js";
+import {
+  loadLootRules,
+  parseLootRulesDocument,
+  removeLootRule,
+  saveLootRules,
+  upsertLootRule,
+} from "../sdk/loot-rules.js";
 import { hasInteractionLineOfSight, MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../sdk/nav.js";
 import {
   formatHexId,
@@ -39,6 +46,14 @@ import {
   parseUint32Id,
   toUint32,
 } from "../sdk/spatial.js";
+import {
+  applySreWorktreePatch,
+  getSreWorktreeStatus,
+  loadH3dRepros,
+  parseH3dReproEntry,
+  syncSreWorktree,
+  upsertH3dRepro,
+} from "../sdk/sre.js";
 import {
   createStateStore,
   resolveStateIdentity,
@@ -49,10 +64,8 @@ import {
   executeBuildXpSpend,
   loadBuildDocument,
   parseBuildDocument,
-  parseLootRulesDocument,
   parseStrategyDocument,
   saveBuildDocument,
-  saveLootRules,
   saveStrategyDocument,
 } from "../sdk/strategy.js";
 import { parseNumberArg, TASK_ROOTS } from "../sdk/task-runtime.js";
@@ -585,6 +598,8 @@ function printHelp(): void {
       "  state <list|get|set|delete|path> [ns] [json] [--scope character|world|global] Read/write durable JSON state",
       "  escalate-strategist <reason> [--goal <text>] [--notes <text>] Log struggle & emit canonical Strategist brief",
       "  strategist <brief|context|appraise|set> ...             Canonical brief, context/gear appraisal, or validated directive write",
+      "  escalate-sre <reason> [--since <ts>]                    Log urgent bug, sync .bot/sre-worktree, emit SRE brief",
+      "  sre <brief|context|status|sync|apply|repros|add-repro>  SRE digest, reusable worktree lifecycle, or h3d repro ledger",
       "  spend-xp [--dry-run] [--max-steps <n>]                  Deterministically spend XP per character/build.json + maxRanks",
       "",
     ].join("\n"),
@@ -1582,6 +1597,76 @@ async function main(): Promise<void> {
       await cmdLoadout(rootDir, positional, flags);
       return;
 
+    case "escalate-sre": {
+      const reason = positional.join(" ").trim();
+      if (!reason) {
+        throw new Error('Usage: ./bot escalate-sre "<reason>" [--since <ts>]');
+      }
+      const since =
+        typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+          ? Number(flags.since)
+          : undefined;
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/escalate-sre", {
+        reason,
+        ...(since !== undefined ? { since } : {}),
+      });
+      return;
+    }
+
+    case "sre": {
+      const action = (positional[0] ?? "status").toLowerCase();
+      if (action === "status") {
+        printJson(getSreWorktreeStatus(rootDir));
+        return;
+      }
+      if (action === "sync") {
+        printJson(syncSreWorktree(rootDir));
+        return;
+      }
+      if (action === "apply") {
+        printJson(applySreWorktreePatch(rootDir));
+        return;
+      }
+      if (action === "repros") {
+        printJson({ repros: loadH3dRepros(rootDir) });
+        return;
+      }
+      if (action === "add-repro") {
+        const rawJson = positional.slice(1).join(" ").trim();
+        if (!rawJson) {
+          throw new Error("Usage: ./bot sre add-repro '<JSON>'");
+        }
+        const entry = parseH3dReproEntry(JSON.parse(rawJson));
+        printJson({ ok: true, repros: upsertH3dRepro(rootDir, entry) });
+        return;
+      }
+      if (action === "brief") {
+        const reason = typeof flags.reason === "string" ? flags.reason.trim() : undefined;
+        const detail = typeof flags.detail === "string" ? flags.detail.trim() : undefined;
+        const since =
+          typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+            ? Number(flags.since)
+            : undefined;
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/sre-brief", {
+          ...(reason ? { reason } : {}),
+          ...(detail ? { detail } : {}),
+          ...(since !== undefined ? { since } : {}),
+        });
+        return;
+      }
+      if (action === "context") {
+        const since =
+          typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+            ? `?since=${Number(flags.since)}`
+            : "";
+        await callDaemonAndPrint(rootDir, "GET", `/daemon/sre-context${since}`);
+        return;
+      }
+      throw new Error(
+        `Unknown sre action "${action}". Expected: brief, context, status, sync, apply, repros, or add-repro.`,
+      );
+    }
+
     case "escalate-strategist": {
       const reason = positional.join(" ").trim();
       if (!reason) {
@@ -1698,6 +1783,39 @@ async function main(): Promise<void> {
       throw new Error(
         "Usage: ./bot strategist <brief [--reason <r>] [--goal <g>] [--notes <n>] | context [--since <ts>] [--tail <n>] | appraise <guid...> | set <strategy|build|loot-rules> '<JSON>'>",
       );
+    }
+
+    case "loot-rule": {
+      const action = positional[0]?.toLowerCase();
+      const { client } = await requireCliClient(rootDir, flags);
+      const identity = await resolveStateIdentity(client);
+      const store = createStateStore({ identity });
+      const current = loadLootRules(store);
+      if (action === "list") {
+        printJson(current);
+        return;
+      }
+      if (action === "upsert") {
+        const rawJson = positional.slice(1).join(" ").trim();
+        if (!rawJson) {
+          throw new Error("Usage: ./bot loot-rule upsert '<rule JSON>'");
+        }
+        const next = upsertLootRule(current, JSON.parse(rawJson) as unknown);
+        saveLootRules(store, next);
+        printJson({ ok: true, count: next.rules.length, value: next });
+        return;
+      }
+      if (action === "remove") {
+        const id = positional[1]?.trim();
+        if (!id) {
+          throw new Error("Usage: ./bot loot-rule remove <id>");
+        }
+        const { doc: next, removed } = removeLootRule(current, id);
+        saveLootRules(store, next);
+        printJson({ ok: true, removed, count: next.rules.length, value: next });
+        return;
+      }
+      throw new Error("Usage: ./bot loot-rule <list | upsert '<rule JSON>' | remove <id>>");
     }
 
     case "spend-xp": {

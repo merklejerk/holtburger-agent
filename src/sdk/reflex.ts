@@ -19,7 +19,7 @@ export interface SurvivalConfig {
 }
 
 export const DEFAULT_SURVIVAL_CONFIG: SurvivalConfig = {
-  healThreshold: 0.78,
+  healThreshold: 0.65,
   manaThreshold: 0.25,
   staminaThreshold: 0.35,
   safeHealthForManaConversion: 0.8,
@@ -56,7 +56,7 @@ export interface VitalVelocityConfig {
   stamCollapseFloorFrac: number;
   /** Minimum concurrent HP drop inside `windowMs` confirming stamina drain is under attack (default `0.10`). */
   stamCollapseMinHpDropFrac: number;
-  /** Maximum current HP fraction for stamina collapse so full-HP casters using Stamina-to-Mana don't false-trigger (default `0.75`). */
+  /** Maximum current HP fraction for stamina collapse so healthy fighters aren't bounced by melee stamina dips (default `0.55`). */
   stamCollapseHpCeilingFrac: number;
 }
 
@@ -67,7 +67,7 @@ export const DEFAULT_VITAL_VELOCITY_CONFIG: VitalVelocityConfig = {
   stamCollapseDropFrac: 0.25,
   stamCollapseFloorFrac: 0.15,
   stamCollapseMinHpDropFrac: 0.1,
-  stamCollapseHpCeilingFrac: 0.75,
+  stamCollapseHpCeilingFrac: 0.55,
 };
 
 export interface OverwhelmedVerdict {
@@ -284,6 +284,12 @@ function isConsumableBackedOff(
 
 /** Fraction of max stamina at or below which we drink stamina / cast Revitalize before burning another healing kit (prevents draining straight to 0 stamina where MeleeD drops to 0). */
 export const STAMINA_BEFORE_KIT_FRACTION = 0.25;
+/** Critical HP fraction below which guaranteed health potions override RNG healing kits. */
+export const CRITICAL_HP_POTION_FRACTION = 0.3;
+/** Mid-low HP fraction below which low stamina prefers a guaranteed health potion over a kit. */
+export const LOW_STAMINA_POTION_HP_FRACTION = 0.45;
+/** Critical HP fraction below which stamina food is skipped unless it unblocks a healing kit. */
+export const CRITICAL_HP_SKIP_STAMINA_FRACTION = 0.35;
 
 /**
  * Pure survival preemption decision evaluated at the top of real-time task ticks.
@@ -338,18 +344,23 @@ export function evaluateSurvivalReflex(
     if (healSpell) {
       return { kind: "cast-self-spell", spell: healSpell, reason: "heal" };
     }
-    // At critical HP with low stamina, prefer zero-stamina health potions before burning our
-    // remaining Melee Defense stamina on a healing kit.
+    // At critical HP (or low stamina under pressure), prefer guaranteed zero-fail health potions
+    // over RNG healing kits so sustained damage doesn't kill us during a kit-fail streak.
     const healthPotionReady =
       resources.healthPotion !== null &&
       !isConsumableBackedOff(resources, "heal", resources.healthPotion, nowMs);
     const stamLow = self.staminaMax > 0 && stamFrac <= STAMINA_BEFORE_KIT_FRACTION;
-    if (stamLow && hpFrac < 0.45 && healthPotionReady && resources.healthPotion) {
+    if (
+      (hpFrac <= CRITICAL_HP_POTION_FRACTION ||
+        (stamLow && hpFrac < LOW_STAMINA_POTION_HP_FRACTION)) &&
+      healthPotionReady &&
+      resources.healthPotion
+    ) {
       return { kind: "use-consumable", item: resources.healthPotion, reason: "heal" };
     }
     // When HP is not immediately fatal but stamina is collapsing, recover stamina before the next
     // stamina-draining healing kit so sustained HP pressure doesn't starve MeleeD down to 0.
-    if (stamLow && hpFrac >= 0.45) {
+    if (stamLow && hpFrac >= LOW_STAMINA_POTION_HP_FRACTION) {
       const stamAction = pickStaminaAction();
       if (stamAction) return stamAction;
     }
@@ -370,7 +381,7 @@ export function evaluateSurvivalReflex(
     const stamUnblocksKit =
       resources.healingKit !== null && self.stamina < MIN_STAMINA_FOR_HEALING_KIT;
     // At critical HP with no heal available, don't preempt fighting/fleeing to eat stamina food.
-    const criticalWithoutHeal = hpFrac < 0.35 && !stamUnblocksKit;
+    const criticalWithoutHeal = hpFrac < CRITICAL_HP_SKIP_STAMINA_FRACTION && !stamUnblocksKit;
     if (!criticalWithoutHeal) {
       const stamAction = pickStaminaAction();
       if (stamAction) return stamAction;

@@ -780,9 +780,9 @@ export function selectBestWhitelistedSummon(
     if (!options.availableGuids.has(guid) || options.failedGuids?.has(guid)) {
       continue;
     }
+    // Enforce Summoning skill requirement, including untrained characters (`current === 0`).
     if (
       options.characterSummoningSkill !== undefined &&
-      options.characterSummoningSkill > 0 &&
       summon.requiredSkill > options.characterSummoningSkill
     ) {
       continue;
@@ -1179,6 +1179,27 @@ async function readEssenceRemainingCharges(
   return typeof appraisedStructure === "number" ? appraisedStructure : null;
 }
 
+/** Return true when a settled `use-item` / `use-entity` command succeeded without protocol refusal. */
+function isItemUseCompletedOk(
+  res: LiveApiSchemas["CommandResponse"] | null | undefined,
+  rejectMessageRe?: RegExp,
+): boolean {
+  if (!res?.accepted) return false;
+  const outcome = res.outcome;
+  if (outcome?.kind === "busy" && !outcome.succeeded) return false;
+  if (outcome?.kind === "item-use") {
+    if (outcome.completion.kind !== "completed" || outcome.completion.weenieError) {
+      return false;
+    }
+    if (rejectMessageRe && outcome.messages.some((m) => rejectMessageRe.test(m))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const SUMMON_REJECT_MSG_RE = /must have .+ trained|cannot use|too low/i;
+
 async function rechargeEssenceWithSpirit(
   ctx: TaskContext,
   self: LiveApiSchemas["SelfView"],
@@ -1194,10 +1215,7 @@ async function rechargeEssenceWithSpirit(
         ctx.signal,
       )
       .catch(() => null);
-    return Boolean(
-      res?.accepted &&
-        (res.outcome?.kind !== "item-use" || res.outcome.completion.kind === "completed"),
-    );
+    return isItemUseCompletedOk(res);
   };
 
   if (await tryRecharge()) {
@@ -1230,6 +1248,10 @@ export async function ensureActiveCombatSummon(
   characterSummoningSkill?: number,
 ): Promise<{ summoned: boolean; name?: string; recharged?: boolean }> {
   if (session.loadout.summons.length === 0) {
+    return { summoned: false };
+  }
+  // Summoning is an unusable skill when untrained (`current <= 0`); skip inventory/use calls completely.
+  if (characterSummoningSkill !== undefined && characterSummoningSkill <= 0) {
     return { summoned: false };
   }
   const now = Date.now();
@@ -1327,10 +1349,7 @@ export async function ensureActiveCombatSummon(
         ctx.signal,
       )
       .catch(() => null);
-    const succeeded = Boolean(
-      useRes?.accepted && (useRes.outcome?.kind !== "busy" || useRes.outcome.succeeded),
-    );
-    if (succeeded) {
+    if (isItemUseCompletedOk(useRes, SUMMON_REJECT_MSG_RE)) {
       session.nextSummonReadyAt = Date.now() + best.cooldownSeconds * 1_000;
       return { summoned: true, name: best.name, ...(recharged ? { recharged: true } : {}) };
     }

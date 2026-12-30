@@ -3,25 +3,27 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import {
+  DEFAULT_LOOT_RULES,
+  loadLootRules,
+  parseLootRulesDocument,
+  saveLootRules,
+} from "../src/sdk/loot-rules.js";
 import { createStateStore } from "../src/sdk/state.js";
 import {
   buildStrategistBrief,
-  DEFAULT_LOOT_RULES,
   DEFAULT_STRATEGIST_CADENCE_MS,
   detectEquipmentSkillWarnings,
   executeBuildXpSpend,
   loadBuildDocument,
-  loadLootRules,
   loadStrategyDocument,
   MIN_BUFF_REMAINING_SECONDS,
   parseBuildDocument,
-  parseLootRulesDocument,
   parseStrategyDocument,
   planNextXpSpendStep,
   projectStrategistGearDetail,
   resolveStrategistCadenceMs,
   saveBuildDocument,
-  saveLootRules,
   saveStrategyDocument,
 } from "../src/sdk/strategy.js";
 
@@ -186,7 +188,7 @@ describe("strategy durable documents", () => {
     const store = makeTempStore();
     expect(loadStrategyDocument(store)).toBeNull();
     expect(loadBuildDocument(store)).toBeNull();
-    expect(loadLootRules(store).keepCloaks).toBe(DEFAULT_LOOT_RULES.keepCloaks);
+    expect(loadLootRules(store).rules.length).toBe(DEFAULT_LOOT_RULES.rules.length);
 
     const strategy = parseStrategyDocument({
       activeGoal: "Level 40-50 in Tusker Barracks",
@@ -209,16 +211,23 @@ describe("strategy durable documents", () => {
     expect(loadBuildDocument(store)?.targets).toHaveLength(2);
 
     const rules = parseLootRulesDocument({
+      version: 2,
       minValuePerBurden: 25,
-      keepPatterns: ["Mana Stone", "Salvage"],
-      skipPatterns: ["Mukkir"],
+      rules: [
+        {
+          id: "keep-mana",
+          action: "keep",
+          reason: "mana items",
+          match: { nameIncludes: ["Mana Stone", "Salvage"] },
+        },
+        { id: "skip-mukkir", action: "skip", reason: "junk", match: { nameIncludes: ["Mukkir"] } },
+      ],
     });
     saveLootRules(store, rules);
     const loadedRules = loadLootRules(store);
+    expect(loadedRules.version).toBe(2);
     expect(loadedRules.minValuePerBurden).toBe(25);
-    expect(loadedRules.keepCloaks).toBe(true);
-    expect(loadedRules.keepPatterns).toEqual(["Mana Stone", "Salvage"]);
-    expect(loadedRules.skipPatterns).toEqual(["Mukkir"]);
+    expect(loadedRules.rules.map((r) => r.id)).toEqual(["keep-mana", "skip-mukkir"]);
   });
 
   it("rejects invalid strategy and build documents loudly", () => {
@@ -338,7 +347,7 @@ describe("planNextXpSpendStep & executeBuildXpSpend", () => {
     );
     expect(prompt).toContain("Independence mandate:");
     expect(prompt).toContain("`knownSpells`, `warnings`");
-    expect(prompt).toContain("6-pillar scorecard");
+    expect(prompt).toContain("5-pillar scorecard");
     expect(prompt).toContain("/tmp/session.jsonl");
     expect(prompt).toContain("ts >= 1735350000000");
     expect(prompt).toContain("./bot strategist appraise");
@@ -532,9 +541,23 @@ describe("detectEquipmentSkillWarnings", () => {
     expect(expiringWarn).toHaveLength(1);
     expect(expiringWarn[0]).toContain("Active buff expiring in");
 
-    // Fresh cast buff >= MIN_BUFF_REMAINING_SECONDS emits zero warnings.
+    // Fresh cast buff >= MIN_BUFF_REMAINING_SECONDS emits zero warnings, even when an
+    // overridden lower-layer echo in the same spellCategory is nearly expired.
     const fresh = {
-      instances: [{ kind: "beneficial", remainingSeconds: MIN_BUFF_REMAINING_SECONDS + 600 }],
+      instances: [
+        {
+          kind: "beneficial",
+          spellCategory: 42,
+          key: { spellId: 10, layer: 1 },
+          remainingSeconds: 15,
+        },
+        {
+          kind: "beneficial",
+          spellCategory: 42,
+          key: { spellId: 11, layer: 1 },
+          remainingSeconds: MIN_BUFF_REMAINING_SECONDS + 600,
+        },
+      ],
     } as unknown as LiveApiSchemas["ResolvedEnchantments"];
     expect(detectEquipmentSkillWarnings(sheet, equip, new Map(), timedBuffSpells, fresh)).toEqual(
       [],

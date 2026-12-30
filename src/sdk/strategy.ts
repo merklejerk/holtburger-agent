@@ -1,4 +1,9 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
+import {
+  EXPIRING_BUFF_THRESHOLD_SEC,
+  getActiveCastBuffsByCategory,
+  normalizeIdentifierKey,
+} from "./audit.js";
 import type { LiveApiClient } from "./client.js";
 import type { StateStore } from "./state.js";
 
@@ -6,8 +11,6 @@ import type { StateStore } from "./state.js";
 export const STRATEGY_NAMESPACE = "strategy";
 /** Character-scope state namespace for declarative attribute/vital/skill XP targets. */
 export const BUILD_NAMESPACE = "build";
-/** Character-scope state namespace for declarative corpse looting policy. */
-export const LOOT_RULES_NAMESPACE = "loot-rules";
 
 /** Multi-session campaign milestone tracker persisted inside `character/strategy.json`. */
 export interface StrategyMilestones {
@@ -61,45 +64,6 @@ export interface BuildDocument {
   /** Optional future skill-credit training/specialization plan for Strategist continuity. */
   skillCreditPlan?: string[];
   notes?: string;
-}
-
-/** Durable declarative corpse looting rules enforced deterministically by Spine (`tasks/loot.ts`). */
-export interface LootRulesDocument {
-  version: 1;
-  updatedAt: string;
-  /** Minimum pyreal value per burden point for appraised items. */
-  minValuePerBurden: number;
-  /** Maximum player burden fraction (`0.2..1.0`) above which non-weightless pickups are skipped. */
-  maxBurden: number;
-  /** Always keep cloaks (zero-appraisal fast path). */
-  keepCloaks: boolean;
-  /** Always keep `Encapsulated Spirit` and summoning essences (zero-appraisal fast path). */
-  keepSummonGear: boolean;
-  /** Always keep cantrip-enchanted items after appraisal. */
-  keepCantrips: boolean;
-  /** Case-insensitive item name substrings to always keep. */
-  keepPatterns: string[];
-  /** Case-insensitive item name substrings to always skip. */
-  skipPatterns: string[];
-}
-
-/** Baseline Spine loot defaults used when no `character/loot-rules.json` override is saved. */
-export const DEFAULT_LOOT_RULES: Readonly<Omit<LootRulesDocument, "updatedAt">> = {
-  version: 1,
-  minValuePerBurden: 10,
-  maxBurden: 0.9,
-  keepCloaks: true,
-  keepSummonGear: true,
-  keepCantrips: true,
-  keepPatterns: [],
-  skipPatterns: [],
-};
-
-function normalizeStatKey(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
 }
 
 function asStringArray(value: unknown, field: string): string[] {
@@ -207,41 +171,6 @@ export function parseBuildDocument(raw: unknown, nowIso?: string): BuildDocument
   };
 }
 
-/** Validate and normalize a raw JSON object into a canonical `LootRulesDocument`. */
-export function parseLootRulesDocument(raw: unknown, nowIso?: string): LootRulesDocument {
-  const obj = expectPlainObject(raw, "Loot rules document");
-  const minValuePerBurden =
-    typeof obj.minValuePerBurden === "number" &&
-    Number.isFinite(obj.minValuePerBurden) &&
-    obj.minValuePerBurden >= 1
-      ? obj.minValuePerBurden
-      : DEFAULT_LOOT_RULES.minValuePerBurden;
-  const maxBurden =
-    typeof obj.maxBurden === "number" &&
-    Number.isFinite(obj.maxBurden) &&
-    obj.maxBurden >= 0.2 &&
-    obj.maxBurden <= 1.0
-      ? obj.maxBurden
-      : DEFAULT_LOOT_RULES.maxBurden;
-
-  return {
-    version: 1,
-    updatedAt: resolveUpdatedAt(obj, nowIso),
-    minValuePerBurden,
-    maxBurden,
-    keepCloaks:
-      typeof obj.keepCloaks === "boolean" ? obj.keepCloaks : DEFAULT_LOOT_RULES.keepCloaks,
-    keepSummonGear:
-      typeof obj.keepSummonGear === "boolean"
-        ? obj.keepSummonGear
-        : DEFAULT_LOOT_RULES.keepSummonGear,
-    keepCantrips:
-      typeof obj.keepCantrips === "boolean" ? obj.keepCantrips : DEFAULT_LOOT_RULES.keepCantrips,
-    keepPatterns: asStringArray(obj.keepPatterns, "keepPatterns"),
-    skipPatterns: asStringArray(obj.skipPatterns, "skipPatterns"),
-  };
-}
-
 export function loadStrategyDocument(store: StateStore): StrategyDocument | null {
   if (!store.hasScope("character")) return null;
   const raw = store.get("character", STRATEGY_NAMESPACE);
@@ -280,39 +209,6 @@ export function saveBuildDocument(store: StateStore, doc: BuildDocument): void {
   store.set("character", BUILD_NAMESPACE, doc);
 }
 
-export function loadLootRules(store: StateStore): LootRulesDocument {
-  if (store.hasScope("character")) {
-    const raw = store.get("character", LOOT_RULES_NAMESPACE);
-    if (raw) {
-      return parseLootRulesDocument(raw);
-    }
-  }
-  return {
-    ...DEFAULT_LOOT_RULES,
-    keepPatterns: [...DEFAULT_LOOT_RULES.keepPatterns],
-    skipPatterns: [...DEFAULT_LOOT_RULES.skipPatterns],
-    updatedAt: new Date(0).toISOString(),
-  };
-}
-
-/** Load `character/loot-rules.json` defensively, returning defaults if malformed. */
-export function tryLoadLootRules(store: StateStore): LootRulesDocument {
-  try {
-    return loadLootRules(store);
-  } catch {
-    return {
-      ...DEFAULT_LOOT_RULES,
-      keepPatterns: [...DEFAULT_LOOT_RULES.keepPatterns],
-      skipPatterns: [...DEFAULT_LOOT_RULES.skipPatterns],
-      updatedAt: new Date(0).toISOString(),
-    };
-  }
-}
-
-export function saveLootRules(store: StateStore, doc: LootRulesDocument): void {
-  store.set("character", LOOT_RULES_NAMESPACE, doc);
-}
-
 /** One single-rank XP spend action chosen deterministically from `character/build.json` and `/v1/self/sheet`. */
 export interface PlannedXpSpendStep {
   kind: "attribute" | "vital" | "skill";
@@ -347,11 +243,11 @@ const VITAL_ALIAS_MAP: Readonly<Record<string, LiveApiSchemas["VitalType"]>> = {
 };
 
 function resolveAttributeType(name: string): LiveApiSchemas["AttributeType"] | null {
-  return ATTRIBUTE_ALIAS_MAP[normalizeStatKey(name)] ?? null;
+  return ATTRIBUTE_ALIAS_MAP[normalizeIdentifierKey(name)] ?? null;
 }
 
 function resolveVitalType(name: string): LiveApiSchemas["VitalType"] | null {
-  return VITAL_ALIAS_MAP[normalizeStatKey(name)] ?? null;
+  return VITAL_ALIAS_MAP[normalizeIdentifierKey(name)] ?? null;
 }
 
 function parseUnspentXp(sheet: LiveApiSchemas["CharacterSheetView"]): number {
@@ -412,8 +308,8 @@ function resolveBuildTargetStat(
         }
       : null;
   }
-  const needle = normalizeStatKey(target.name);
-  const stat = sheet.skills.find((s) => normalizeStatKey(s.stat.skillType) === needle)?.stat;
+  const needle = normalizeIdentifierKey(target.name);
+  const stat = sheet.skills.find((s) => normalizeIdentifierKey(s.stat.skillType) === needle)?.stat;
   if (!stat || (stat.training !== "Trained" && stat.training !== "Specialized")) {
     return null;
   }
@@ -480,7 +376,14 @@ export interface ExecuteXpSpendResult {
   error?: string;
 }
 
-export const STRATEGIST_TRIGGER_REASONS = ["cold-start", "cadence", "death", "escalated"] as const;
+export const STRATEGIST_TRIGGER_REASONS = [
+  "cold-start",
+  "cadence",
+  "death",
+  "escalated",
+  "level-up",
+  "town-return",
+] as const;
 export type StrategistTriggerReason = (typeof STRATEGIST_TRIGGER_REASONS)[number];
 
 export function isStrategistTriggerReason(value: string): value is StrategistTriggerReason {
@@ -510,9 +413,7 @@ const WEAPON_COMBAT_SKILLS = new Set<string>([
 const BUFF_MAGIC_SCHOOLS = new Set<string>(["creatureenchantment", "itemenchantment", "lifemagic"]);
 
 /** Warn when cast self-buffs drop below this remaining duration (seconds). */
-export const MIN_BUFF_REMAINING_SECONDS = 600;
-/** Upper bound (seconds) separating normal cast buffs from multi-hour/permanent buff gems (e.g. Blackmoor's Favor). */
-const MAX_CAST_BUFF_DURATION_SECONDS = 6 * 3_600;
+export const MIN_BUFF_REMAINING_SECONDS = EXPIRING_BUFF_THRESHOLD_SEC;
 
 /**
  * Inspect equipped weapons/shields, active Vitae, trained magic buff schools, and active buff
@@ -538,13 +439,13 @@ export function detectEquipmentSkillWarnings(
   }
 
   const skillByKey = new Map(
-    sheet.skills.map((s) => [normalizeStatKey(s.stat.skillType), s.stat] as const),
+    sheet.skills.map((s) => [normalizeIdentifierKey(s.stat.skillType), s.stat] as const),
   );
   const trainedWeaponSkills = sheet.skills
     .map((s) => s.stat)
     .filter(
       (st) =>
-        WEAPON_COMBAT_SKILLS.has(normalizeStatKey(st.skillType)) &&
+        WEAPON_COMBAT_SKILLS.has(normalizeIdentifierKey(st.skillType)) &&
         (st.training === "Trained" || st.training === "Specialized"),
     )
     .sort((a, b) => b.current - a.current);
@@ -556,7 +457,7 @@ export function detectEquipmentSkillWarnings(
     const detail = detailsByGuid.get(item.guid >>> 0);
     const skillName = detail?.weaponProfile?.weaponSkillName ?? (isShield ? "Shield" : null);
     if (!skillName) continue;
-    const stat = skillByKey.get(normalizeStatKey(skillName));
+    const stat = skillByKey.get(normalizeIdentifierKey(skillName));
     if (!stat || stat.training === "Trained" || stat.training === "Specialized") continue;
     const primaryHint =
       !isShield && bestTrained
@@ -568,11 +469,11 @@ export function detectEquipmentSkillWarnings(
   }
 
   if (knownSpells) {
-    const knownSchoolKeys = new Set(knownSpells.map((sp) => normalizeStatKey(sp.school)));
+    const knownSchoolKeys = new Set(knownSpells.map((sp) => normalizeIdentifierKey(sp.school)));
     for (const s of sheet.skills) {
       const st = s.stat;
       if (st.training !== "Trained" && st.training !== "Specialized") continue;
-      const key = normalizeStatKey(st.skillType);
+      const key = normalizeIdentifierKey(st.skillType);
       if (!BUFF_MAGIC_SCHOOLS.has(key)) continue;
       if (!knownSchoolKeys.has(key)) {
         warnings.push(
@@ -585,26 +486,16 @@ export function detectEquipmentSkillWarnings(
         sp.isBeneficial &&
         typeof sp.duration === "number" &&
         sp.duration >= 60 &&
-        BUFF_MAGIC_SCHOOLS.has(normalizeStatKey(sp.school)),
+        BUFF_MAGIC_SCHOOLS.has(normalizeIdentifierKey(sp.school)),
     );
     if (enchantments && knowsBuffSpell) {
-      // Exclude permanent/long-duration buff gems (>= 6h remaining, e.g. Blackmoor's Favor) and
-      // 0s item-bound passive enchantments so we accurately track cast buff timers.
-      const castBuffDurations = enchantments.instances.flatMap((inst) => {
-        const rem = inst.remainingSeconds;
-        return inst.kind === "beneficial" &&
-          typeof rem === "number" &&
-          rem > 0 &&
-          rem < MAX_CAST_BUFF_DURATION_SECONDS
-          ? [rem]
-          : [];
-      });
-      if (castBuffDurations.length === 0) {
+      const activeCastBuffs = getActiveCastBuffsByCategory(enchantments);
+      if (activeCastBuffs.length === 0) {
         warnings.push(
           "No active cast buffs despite known buff spells — run ./bot run buff before entering dangerous zones or hostile villages.",
         );
       } else {
-        const soonestSec = Math.min(...castBuffDurations);
+        const soonestSec = Math.min(...activeCastBuffs.map((b) => b.remainingSeconds));
         if (soonestSec < MIN_BUFF_REMAINING_SECONDS) {
           warnings.push(
             `Active buff expiring in ${Math.max(1, Math.round(soonestSec / 60))}m — refresh buffs before entering dangerous zones or hostile villages.`,
@@ -617,21 +508,25 @@ export function detectEquipmentSkillWarnings(
   return warnings;
 }
 
-/** Default passive Strategist cadence when `HOLTBURGER_STRATEGIST_CADENCE_MS` is unset (10 min). */
-export const DEFAULT_STRATEGIST_CADENCE_MS = 10 * 60_000;
+/** Default passive Strategist fallback cadence when `HOLTBURGER_STRATEGIST_CADENCE_MS` is unset (25 min). */
+export const DEFAULT_STRATEGIST_CADENCE_MS = 25 * 60_000;
 
 /**
- * Parse `HOLTBURGER_STRATEGIST_CADENCE_MS`, treating unset/blank strings as the default cadence
- * (avoiding JS `Number("") === 0` accidentally disabling the timer) while preserving explicit `0`
- * as opt-out.
+ * Parse a cadence millisecond env var, treating unset/blank strings as `defaultMs`
+ * (avoiding JS `Number("") === 0` accidentally disabling timers) while preserving explicit `0` as opt-out.
  */
-export function resolveStrategistCadenceMs(raw: string | undefined): number {
+export function parseCadenceEnvMs(raw: string | undefined, defaultMs: number): number {
   const trimmed = raw?.trim() ?? "";
   if (trimmed === "") {
-    return DEFAULT_STRATEGIST_CADENCE_MS;
+    return defaultMs;
   }
   const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_STRATEGIST_CADENCE_MS;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultMs;
+}
+
+/** Parse `HOLTBURGER_STRATEGIST_CADENCE_MS` (default 25 min; explicit `0` disables). */
+export function resolveStrategistCadenceMs(raw: string | undefined): number {
+  return parseCadenceEnvMs(raw, DEFAULT_STRATEGIST_CADENCE_MS);
 }
 
 /**
@@ -640,9 +535,9 @@ export function resolveStrategistCadenceMs(raw: string | undefined): number {
  */
 export function buildStrategistBrief(input: StrategistBriefInput): string {
   const lines: string[] = [
-    "You are the async, read-only Strategist subagent for holtburger-agent (Topology A).",
+    "You are the async, read-only Strategist subagent for holtburger-agent (3-Brain Topology).",
     "STRICT BOUNDARY: Read-only toward the live game. NEVER run `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, or `./bot server-cmd`.",
-    "Allowed writes: ONLY `./bot strategist set <strategy|build|loot-rules> '<JSON>'`.",
+    "Allowed writes: ONLY `./bot strategist set <strategy|build|loot-rules> '<JSON>'` and `./bot loot-rule <upsert|remove> ...`.",
     "",
     `Trigger: ${input.reason}${input.detail ? ` — ${input.detail}` : ""}`,
   ];
@@ -658,17 +553,17 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
     `Session JSONL: ${input.sessionFile ?? "(none open yet)"} (review events with ts >= ${input.lastReviewedTs})`,
     `Existing durable state: strategy=${input.hasStrategy ? "present" : "missing"}, build=${input.hasBuild ? "present" : "missing"}`,
     "",
-    "Independence mandate: Stay meta across ALL 6 pillars on EVERY run (do not fixate only on the trigger or corroborate Tactical's current obsession). Treat the existing `activeGoal` and Tactical observations as hypotheses to falsify.",
+    "Independence mandate: Stay meta across ALL 5 gameplay pillars on EVERY run (do not fixate only on the trigger or corroborate Tactical's current obsession). Treat the existing `activeGoal` and Tactical observations as hypotheses to falsify.",
     "",
     "Required steps:",
     "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
-    "2. Run `./bot strategist context` to inspect live sheet (`maxRanks`, `unspentXp`, `unspentSkillPoints`), `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, active `quests` (`quest-*` journals), `worldNotes`, and `recentSessionFiles`.",
-    "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only, non-intrusive) so you compare real stats—never judge upgrades from item names alone. Remember equipped-item appraisals include active item buffs; normalize them out before comparing against unbuffed backpack loot.",
-    "4. Inspect raw JSONL events in `sessionFile` (and prior files in `recentSessionFiles` if `lastReviewedTs` predates today's session) since `lastReviewedTs` directly to audit combat performance, survivability, preflight gaps, nav/command friction, supply drag, and XP/cash pace.",
-    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, XP level caps, and gear/economy facts—never guess from memory.",
-    "6. Audit all 6 pillars (Combat & Survivability; Build & Progression; Equipment, Spells & Consumables; Resource & Time Efficiency; Preflight & Ops Discipline; Strategic Alternatives comparing 2–3 distinct options and red-teaming Tactical's current `activeGoal`).",
-    "7. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot strategist set loot-rules '<JSON>'` (if needed).",
-    "8. Return the compact 6-pillar scorecard (`[OK|WARN|CRITICAL]` per pillar) plus directive changes, harness bugs, and owner alerts.",
+    "2. Run `./bot strategist context` to inspect `loadoutDigest` (normalized unbuffed AL deltas, dead jewelry slots, missing resistances, expiring buffs, Arcane Lore Vitae margin), `sessionDigest.gameplay` (kills/hr, TTK by creature, deaths, overwhelmed aborts), `sheet`, `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, `quests`, and `worldNotes`.",
+    "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only) so you compare real stats—never judge upgrades from item names alone.",
+    "4. Focus strictly on AC **gameplay meta** (build/respec/XP/credits, gear & economy, buffs/spells/foci, `loot-rules`, quest EV, and red-teaming Tactical's `activeGoal`). Leave harness/nav/API bug hunting and raw error-log scraping to the SRE subagent (simply mention any `sessionDigest.shouldTriggerSre` flag briefly if present).",
+    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, mob stats, XP level caps, and gear/economy facts—never truncate item/quest wiki pages and never guess from memory.",
+    "6. Audit all 5 gameplay pillars (Combat & Survivability; Build & Progression; Equipment, Spells & Consumables; Resource & Time Efficiency; Strategic Alternatives comparing 2–3 distinct options and red-teaming Tactical's current `activeGoal`).",
+    "7. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot loot-rule upsert '<rule JSON>'` / `remove <id>` (or `./bot strategist set loot-rules '<v2 JSON>'` for full rewrites).",
+    "8. Return the compact 5-pillar scorecard (`[OK|WARN|CRITICAL]` per pillar) plus directive changes and owner alerts.",
   );
   return lines.join("\n");
 }

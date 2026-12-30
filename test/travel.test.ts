@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
-import { resolveTravelEntityTarget, selectTownNetworkWingAnchors } from "../src/tasks/travel.js";
-import { makeEntity, makeTaskContext } from "./helpers.js";
+import { PORTAL_RECALL_SPELL_IDS, type PortalTiesDocument } from "../src/sdk/portal-ties.js";
+import {
+  resolveIndoorCellDestination,
+  resolveTravelEntityTarget,
+  selectTownNetworkWingAnchors,
+  tryCastPortalRecall,
+} from "../src/tasks/travel.js";
+import { makeEntity, makeSelfView, makeTaskContext, makeWorldPos } from "./helpers.js";
 
 describe("travel resolveTravelEntityTarget", () => {
   it("resolves numeric GUIDs directly via getEntityDetail without crowded-town truncation", async () => {
@@ -95,5 +101,151 @@ describe("selectTownNetworkWingAnchors", () => {
     // Arrival wing (North) is deferred to the end so unexplored wings are swept first.
     expect(anchors[anchors.length - 1]?.landblockId).toBe(0x00070156);
     expect(anchors.map((a) => a.landblockId)).toContain(0x00070110);
+  });
+});
+
+describe("resolveIndoorCellDestination", () => {
+  it("rejects upper-air/ceiling cells with null floorPoint and suggests walkable neighbors", () => {
+    const ceilingCell = {
+      cellId: 0x0165013b,
+      origin: { x: 10, y: 10, z: -6 },
+      floorPoint: null,
+      portals: [
+        { otherCellId: 0x0165011f, walkable: true, traversal: "walk" },
+        { otherCellId: 0x0165013c, walkable: true, traversal: "walk" },
+        { otherCellId: 0x01650199, walkable: false, traversal: "none" },
+      ],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const floorCell = {
+      cellId: 0x0165011f,
+      origin: { x: 10, y: 10, z: -12 },
+      floorPoint: { x: 10, y: 10, z: -12 },
+      portals: [],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const nonWalkableFloorCell = {
+      cellId: 0x01650199,
+      origin: { x: 20, y: 10, z: -12 },
+      floorPoint: { x: 20, y: 10, z: -12 },
+      portals: [],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const alsoCeiling = {
+      cellId: 0x0165013c,
+      origin: { x: 10, y: 20, z: -6 },
+      floorPoint: null,
+      portals: [],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+
+    const res = resolveIndoorCellDestination(ceilingCell, [
+      ceilingCell,
+      floorCell,
+      nonWalkableFloorCell,
+      alsoCeiling,
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.walkableNeighbors).toEqual(["0x0165011F"]);
+      expect(res.reason).toContain("floorPoint is null");
+      expect(res.reason).toContain("0x0165011F");
+    }
+
+    const okRes = resolveIndoorCellDestination(floorCell, [ceilingCell, floorCell]);
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.position.landblockId).toBe(0x0165011f);
+      expect(okRes.position.coords).toEqual({ x: 10, y: 10, z: -12 });
+    }
+  });
+});
+
+describe("tryCastPortalRecall", () => {
+  const ties: PortalTiesDocument = {
+    version: 1,
+    primary: {
+      label: "Portal to Town Network",
+      landblockId: "0x00070156",
+      outdoorCoords: null,
+      recordedAt: Date.parse("2026-12-29T22:00:00Z"),
+      source: "spell",
+    },
+    secondary: null,
+    lifestone: null,
+    lastRecallablePortal: null,
+  };
+
+  it("aborts immediately on fizzle without sleeping 8 seconds", async () => {
+    const startSelf = makeSelfView({
+      combatMode: "magic",
+      position: makeWorldPos(0xa9b4001e, 10, 10, 0),
+    });
+    const sleepSpy = vi.fn(async () => {});
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => startSelf),
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          outcome: {
+            kind: "busy",
+            operation: "cast-spell",
+            succeeded: false,
+            error: "Fizzled",
+            timedOut: false,
+          },
+        })),
+      },
+    });
+    ctx.sleep = sleepSpy;
+
+    const res = await tryCastPortalRecall(
+      ctx,
+      startSelf,
+      ties,
+      "town network",
+      new Set([PORTAL_RECALL_SPELL_IDS.primary]),
+    );
+    expect(res).toEqual({ recalled: false });
+    expect(sleepSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns recalled with target landblockId once in-world in a different landblock", async () => {
+    const startSelf = makeSelfView({
+      combatMode: "magic",
+      position: makeWorldPos(0xa9b4001e, 10, 10, 0),
+    });
+    const arrivedSelf = makeSelfView({
+      combatMode: "magic",
+      position: makeWorldPos(0x00070156, 1, 2, 0),
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => arrivedSelf),
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          outcome: {
+            kind: "busy",
+            operation: "cast-spell",
+            succeeded: true,
+            error: null,
+            timedOut: false,
+          },
+        })),
+      },
+    });
+
+    const res = await tryCastPortalRecall(
+      ctx,
+      startSelf,
+      ties,
+      "town network",
+      new Set([PORTAL_RECALL_SPELL_IDS.primary]),
+    );
+    expect(res).toMatchObject({
+      recalled: true,
+      label: "Portal to Town Network",
+      landblockId: 0x00070156,
+    });
   });
 });

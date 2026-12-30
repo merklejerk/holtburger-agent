@@ -634,6 +634,12 @@ describe("whitelisted loadout manager", () => {
       characterSummoningSkill: 720,
     });
     expect(pickedUndead?.guid).toBe(3001);
+    // Untrained Summoning (`0`) must filter out essences with a positive skill requirement.
+    const pickedUntrained = selectBestWhitelistedSummon(loadout, olthoi, {
+      availableGuids: new Set([3001, 3002, 3003]),
+      characterSummoningSkill: 0,
+    });
+    expect(pickedUntrained).toBeNull();
   });
 
   it("includes h3d action-bar essences and gear by default via resolveEffectiveCombatLoadout and caches inspections", async () => {

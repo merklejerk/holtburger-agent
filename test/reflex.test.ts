@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { BotPausedError, LiveApiError } from "../src/sdk/client.js";
 import {
+  CRITICAL_HP_POTION_FRACTION,
   DEFAULT_SURVIVAL_CONFIG,
+  DEFAULT_VITAL_VELOCITY_CONFIG,
   evaluateSurvivalReflex,
   healingKitTierRank,
   loadSurvivalResources,
@@ -48,6 +50,20 @@ describe("evaluateSurvivalReflex", () => {
       expect(decision.reason).toBe("heal");
       expect(decision.spell.id).toBe(101);
     }
+  });
+
+  it("prefers guaranteed health potions over RNG healing kits at critical HP", () => {
+    const meleeResources: SurvivalResources = {
+      ...baseResources,
+      hasCasterEquipped: false,
+    };
+    const healthMax = 206;
+    const criticalHp = Math.floor(healthMax * CRITICAL_HP_POTION_FRACTION) - 5;
+    const decision = evaluateSurvivalReflex(
+      { health: criticalHp, healthMax, stamina: 200, staminaMax: 206, mana: 100, manaMax: 200 },
+      meleeResources,
+    );
+    expect(decision).toMatchObject({ kind: "use-consumable", reason: "heal", item: { guid: 502 } });
   });
 
   it("falls back to health potion or healing kit when no caster is equipped", () => {
@@ -348,13 +364,27 @@ describe("VitalVelocityTracker", () => {
       tracker.record({ health: 170, healthMax: 200, stamina: 20, staminaMax: 200 }, 7_000),
     ).toBeNull();
 
-    // Stamina collapse under attack (HP drops to 70% [-20%], Stamina plunges from 50% to 10% in 2s).
+    // Stamina collapse under attack does NOT trigger above the HP ceiling (healthy fighters can kit-heal).
     tracker.reset();
+    const healthMax = 200;
+    const stamMax = 200;
+    const aboveCeilingHp = Math.ceil(
+      healthMax * (DEFAULT_VITAL_VELOCITY_CONFIG.stamCollapseHpCeilingFrac + 0.1),
+    );
+    const belowCeilingHp = Math.floor(
+      healthMax * DEFAULT_VITAL_VELOCITY_CONFIG.stamCollapseHpCeilingFrac,
+    );
     expect(
-      tracker.record({ health: 180, healthMax: 200, stamina: 100, staminaMax: 200 }, 10_000),
+      tracker.record({ health: 180, healthMax, stamina: 100, staminaMax: stamMax }, 10_000),
+    ).toBeNull();
+    expect(
+      tracker.record(
+        { health: aboveCeilingHp, healthMax, stamina: 20, staminaMax: stamMax },
+        11_000,
+      ),
     ).toBeNull();
     const collapse = tracker.record(
-      { health: 140, healthMax: 200, stamina: 20, staminaMax: 200 },
+      { health: belowCeilingHp, healthMax, stamina: 20, staminaMax: stamMax },
       12_000,
     );
     expect(collapse?.reason).toBe("stamina-collapse");

@@ -1,5 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import type { LiveApiClient } from "./client.js";
+import { type LiveApiClient, LiveApiError } from "./client.js";
 import {
   formatHexId,
   isIndoorLandblock,
@@ -125,6 +125,27 @@ export function offsetOutdoorPosition(
     coords: { x: localX, y: localY, z },
     rotation: IDENTITY_ROTATION,
   };
+}
+
+/**
+ * Apply an `(dx, dy)` meter offset to either an indoor EnvCell position (keeping `landblockId`
+ * unsigned and fixed) or an outdoor landblock position (updating outdoor cell/block indices).
+ */
+export function offsetPosition(
+  pos: LiveApiSchemas["WorldPosition"],
+  dx: number,
+  dy: number,
+  z = pos.coords.z,
+): LiveApiSchemas["WorldPosition"] {
+  const lb = toUint32(pos.landblockId);
+  if (isIndoorLandblock(lb)) {
+    return {
+      landblockId: lb,
+      coords: { x: pos.coords.x + dx, y: pos.coords.y + dy, z },
+      rotation: pos.rotation,
+    };
+  }
+  return offsetOutdoorPosition(pos, dx, dy, z);
 }
 
 /**
@@ -386,12 +407,21 @@ export function makePathGoal(
   };
 }
 
+function isNotInWorldError(err: unknown): boolean {
+  return (
+    err instanceof LiveApiError &&
+    err.status === 409 &&
+    /not currently in the world/i.test(err.message)
+  );
+}
+
 /**
  * Execute a steering goal non-blockingly (`until: "accepted"`) and watch `navigation-finished`
  * events over `/v1/events`. Supports walks longer than 30s without RPC timeouts, fast pause/stop
  * response, in-flight `hot-swap` goal replacement (cleanly ignoring `superseded` on replaced IDs),
- * and concurrent in-stride actions (auto-resuming `steer` if a concurrent cast emits
- * `interrupted-by-server`).
+ * portal-space races (treating 409 `"not currently in the world"` as `"teleported"` only when
+ * `lifecycle === "portal-space"`), and concurrent in-stride actions (auto-resuming `steer` if a
+ * concurrent cast emits `interrupted-by-server`).
  */
 export async function runSteer(
   ctx: TaskContext,
@@ -404,19 +434,36 @@ export async function runSteer(
   let currentGoal = goal;
   let deadlineMs = startMs + maxDurationMs + 5_000;
 
-  const submitSteer = async (steerGoal: LiveApiSchemas["LocalSteeringGoal"], remainingMs: number) =>
-    ctx.client.command(
-      {
-        kind: "steer",
-        goal: steerGoal,
-        maxDurationMs: Math.max(1_000, remainingMs),
-        stuckTimeoutMs,
-      },
-      { until: "accepted" },
-      ctx.signal,
-    );
+  const submitSteerOrTeleport = async (
+    steerGoal: LiveApiSchemas["LocalSteeringGoal"],
+    remainingMs: number,
+  ): Promise<LiveApiSchemas["CommandResponse"] | "teleported"> => {
+    try {
+      return await ctx.client.command(
+        {
+          kind: "steer",
+          goal: steerGoal,
+          maxDurationMs: Math.max(1_000, remainingMs),
+          stuckTimeoutMs,
+        },
+        { until: "accepted" },
+        ctx.signal,
+      );
+    } catch (err) {
+      if (isNotInWorldError(err)) {
+        const info = await ctx.client.getInfo(ctx.signal).catch(() => null);
+        if (info?.lifecycle === "portal-space") {
+          return "teleported";
+        }
+      }
+      throw err;
+    }
+  };
 
-  let initial = await submitSteer(currentGoal, maxDurationMs);
+  let initial = await submitSteerOrTeleport(currentGoal, maxDurationMs);
+  if (initial === "teleported") {
+    return { outcome: "teleported" };
+  }
   if (!initial.accepted || initial.correlationId === null || initial.correlationId === undefined) {
     return { outcome: "stuck" };
   }
@@ -473,7 +520,10 @@ export async function runSteer(
             resumes++;
             await ctx.sleep(IN_STRIDE_RESUME_DELAY_MS);
             const remaining = Math.max(1_000, deadlineMs - Date.now() - 5_000);
-            initial = await submitSteer(currentGoal, remaining);
+            initial = await submitSteerOrTeleport(currentGoal, remaining);
+            if (initial === "teleported") {
+              return { outcome: "teleported" };
+            }
             if (
               !initial.accepted ||
               initial.correlationId === null ||
@@ -512,7 +562,10 @@ export async function runSteer(
           return { outcome: "cancelled" };
         } else if (directive.kind === "hot-swap") {
           const nextMaxMs = directive.maxDurationMs ?? maxDurationMs;
-          const swapped = await submitSteer(directive.goal, nextMaxMs);
+          const swapped = await submitSteerOrTeleport(directive.goal, nextMaxMs);
+          if (swapped === "teleported") {
+            return { outcome: "teleported" };
+          }
           if (
             swapped.accepted &&
             swapped.correlationId !== null &&
@@ -1014,12 +1067,7 @@ export async function escapeEdgeDrop(
     const ux = dx / len;
     const uy = dy / len;
     const probes = [3.5, 6.0].map((dist): LiveApiSchemas["WorldPosition"] =>
-      indoor
-        ? {
-            ...pos,
-            coords: { x: pos.coords.x + ux * dist, y: pos.coords.y + uy * dist, z: pos.coords.z },
-          }
-        : offsetOutdoorPosition(pos, ux * dist, uy * dist, pos.coords.z),
+      offsetPosition(pos, ux * dist, uy * dist, pos.coords.z),
     );
     // Indoors on narrow descending ramps (e.g. Hunter's Leap 0x01C60104), also probe laterally
     // offset centerline points so we can step clear of a side edge-drop guard.
@@ -1210,25 +1258,57 @@ export async function escapeSteepSlopeDownhill(
   return false;
 }
 
+export interface UnpinchStartOptions {
+  /** Only step when a probe unlocks a reachable path or door (ignore partial frontiers). */
+  requireReachable?: boolean;
+  arrivalRadius?: number | null;
+  allowWindowReach?: boolean;
+  /** Keep `landblockId` fixed for indoor EnvCells (never convert via outdoor block math). */
+  indoor?: boolean;
+  /** Ground elevation to probe when perched on an indoor prop collider (e.g. a tavern table). */
+  indoorGroundZ?: number;
+  /** Priority floor candidates tested before the radial ring (e.g. `curCell.floorPoint`). */
+  priorityCandidates?: readonly LiveApiSchemas["WorldPosition"][];
+}
+
 /**
- * Step a few meters radially away from a wall, pillar, or tight town archway when
- * unified `path` reports `start-off-mesh` from the player's pinched start position.
+ * Step a few meters away from a wall, pillar, tight town archway, or prop collider
+ * (e.g. an outdoor Life Stone or an indoor tavern table) when unified `path` reports
+ * `start-off-mesh` or `goal-unreachable` without a frontier prefix.
  */
-export async function unpinchOutdoorStart(
+export async function unpinchStart(
   ctx: TaskContext,
   pos: LiveApiSchemas["WorldPosition"],
   destination: LiveApiSchemas["WorldPosition"],
   gait: LiveApiSchemas["Gait"],
   stuckTimeoutMs: number,
-): Promise<boolean> {
-  const probeDist = 3.5;
-  const candidates = Array.from({ length: 8 }, (_, i) => {
+  options?: UnpinchStartOptions,
+): Promise<"moved" | "teleported" | "none"> {
+  const isIndoor = options?.indoor === true;
+  const probeDist = isIndoor ? 2.5 : 3.5;
+  const probeZ =
+    isIndoor && options?.indoorGroundZ !== undefined ? options.indoorGroundZ : pos.coords.z;
+  const arrivalRadius =
+    options?.arrivalRadius !== undefined &&
+    options.arrivalRadius !== null &&
+    options.arrivalRadius > 0
+      ? Math.min(8, options.arrivalRadius)
+      : null;
+
+  const priority = (options?.priorityCandidates ?? [])
+    .filter((cand) => {
+      const horiz = Math.hypot(cand.coords.x - pos.coords.x, cand.coords.y - pos.coords.y);
+      return !isIndoor || toUint32(cand.landblockId) !== toUint32(pos.landblockId) || horiz >= 0.8;
+    })
+    .map((cand) => ({ pos: cand }));
+
+  const radial = Array.from({ length: 8 }, (_, i) => {
     const angle = (i * Math.PI) / 4;
-    const cand = offsetOutdoorPosition(
+    const cand = offsetPosition(
       pos,
       Math.cos(angle) * probeDist,
       Math.sin(angle) * probeDist,
-      pos.coords.z,
+      probeZ,
     );
     return {
       pos: cand,
@@ -1236,14 +1316,17 @@ export async function unpinchOutdoorStart(
     };
   });
 
+  // Cast rays slightly above the current stance (`+0.9m`) so tabletop/bench props do not block
+  // line-of-sight checks toward open floor while walls and closed doors still reject candidates.
+  const allCandidates = [...priority, ...radial];
   const raycast = await ctx.client
     .preview(
       {
         kind: "raycast",
         includeDynamicDoors: true,
-        rays: candidates.map((c) => ({
+        rays: allCandidates.map((c) => ({
           from: { ...pos, coords: { ...pos.coords, z: pos.coords.z + 0.9 } },
-          to: { ...c.pos, coords: { ...c.pos.coords, z: c.pos.coords.z + 0.9 } },
+          to: { ...c.pos, coords: { ...c.pos.coords, z: pos.coords.z + 0.9 } },
         })),
       },
       ctx.signal,
@@ -1251,10 +1334,12 @@ export async function unpinchOutdoorStart(
     .catch(() => null);
   const results = raycast?.kind === "raycast" ? raycast.results : [];
 
-  const clear = candidates
-    .filter((_, i) => !results[i]?.hit)
+  const clearPriority = priority.filter((_, i) => !results[i]?.hit);
+  const clearRadial = radial
+    .filter((_, i) => !results[priority.length + i]?.hit)
     .sort((a, b) => a.distToGoal - b.distToGoal)
     .slice(0, 4);
+  const clear = [...clearPriority, ...clearRadial];
 
   for (const cand of clear) {
     const probe = await ctx.client
@@ -1263,8 +1348,8 @@ export async function unpinchOutdoorStart(
           kind: "path",
           from: cand.pos,
           to: destination,
-          arrivalRadius: null,
-          allowWindowReach: false,
+          arrivalRadius,
+          allowWindowReach: options?.allowWindowReach === true,
           corridorCellIds: null,
           avoidCellIds: null,
           avoidPortals: true,
@@ -1276,20 +1361,23 @@ export async function unpinchOutdoorStart(
         ctx.signal,
       )
       .catch(() => null);
-    if (
+    const unlocked =
       probe?.kind === "path" &&
-      (probe.reachable || probe.blockedByDoor != null || probe.waypoints.length > 0)
-    ) {
-      await runSteer(
+      (probe.reachable ||
+        probe.blockedByDoor != null ||
+        (!options?.requireReachable && probe.waypoints.length > 0));
+    if (unlocked) {
+      const moveRes = await runSteer(
         ctx,
         { kind: "move-to", destination: cand.pos, arrivalDistance: 0.8, finalHeading: null, gait },
         stuckTimeoutMs,
         6_000,
       );
-      return true;
+      if (moveRes.outcome === "teleported") return "teleported";
+      return moveRes.outcome === "arrived" ? "moved" : "none";
     }
   }
-  return false;
+  return "none";
 }
 
 /** Torso/counter-window height offset (meters) above feet elevation for interaction line-of-sight rays. */

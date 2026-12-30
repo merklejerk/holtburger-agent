@@ -7,6 +7,7 @@ import type {
   PauseReason,
   TaskBeatCategory,
 } from "../protocol/types.js";
+import { DEATH_DEDUPE_MS } from "../sdk/audit.js";
 import { formatHexId, landblockBlock } from "../sdk/spatial.js";
 
 /** Allowed categories for behind-the-scenes Brain notes logged to the session timeline. */
@@ -341,8 +342,6 @@ export function computeCompactFileDiff(
   };
 }
 
-/** Window after a kill during which AC's queued-swing `ActionCancelled` notice is suppressed as benign. */
-export const POST_KILL_CANCEL_SUPPRESS_MS = 1_500;
 /** Minimum fraction of max HP lost in a single hit/spell to emit a `combat-beat` (`heavy-hit`). */
 const HEAVY_HIT_HP_FRACTION = 0.2;
 
@@ -350,7 +349,7 @@ const HEAVY_HIT_HP_FRACTION = 0.2;
 function classifyProgressionMessage(
   text: string,
 ): "xp" | "level-up" | "luminance" | "skill" | null {
-  if (/^You have reached level \d+/i.test(text)) return "level-up";
+  if (/^You (?:have reached|are now) level \d+/i.test(text)) return "level-up";
   if (/^You have earned .+ Luminance/i.test(text)) return "luminance";
   if (/^Your base .+ is now \d+/i.test(text)) return "skill";
   if (/^You have gained .+ experience/i.test(text) || /^You receive .+ experience/i.test(text)) {
@@ -401,6 +400,7 @@ export class SessionRecorder {
   private inLowHpDip = false;
   private lastErrorKey = "";
   private lastErrorAt = 0;
+  private lastDeathAt: number | null = null;
 
   constructor(options: SessionRecorderOptions) {
     this.rootDir = options.rootDir;
@@ -1000,6 +1000,15 @@ export class SessionRecorder {
             message: d.deathMessage,
           });
         } else if (d.kind === "victim-notification" || d.kind === "player-killed") {
+          // `player-killed` is a world broadcast for any nearby player death; only log self deaths.
+          if (d.kind === "player-killed" && (!self || d.victimId >>> 0 !== self.guid >>> 0)) {
+            return;
+          }
+          const ts = this.now();
+          if (this.lastDeathAt !== null && ts - this.lastDeathAt < DEATH_DEDUPE_MS) {
+            return;
+          }
+          this.lastDeathAt = ts;
           this.append({
             ...this.stamp(),
             kind: "struggle",

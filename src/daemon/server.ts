@@ -8,9 +8,31 @@ import type {
   RunTaskRequest,
   WaitResponse,
 } from "../protocol/types.js";
+import {
+  buildLoadoutDigest,
+  buildSessionDigest,
+  findMissingArmorCoverage,
+  readSessionJsonlEvents,
+} from "../sdk/audit.js";
 import type { LiveApiClient } from "../sdk/client.js";
 import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
+import { tryLoadLootRules } from "../sdk/loot-rules.js";
+import {
+  hasAnyPortalTie,
+  loadPortalTies,
+  PORTAL_TIE_SPELL_SLOTS,
+  recordPortalTie,
+} from "../sdk/portal-ties.js";
 import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
+import {
+  buildSreBrief,
+  checkDaemonStaleness,
+  getSreWorktreeStatus,
+  isSreTriggerReason,
+  loadH3dRepros,
+  type SreTriggerReason,
+  syncSreWorktree,
+} from "../sdk/sre.js";
 import { createStateStore, type StateIdentity } from "../sdk/state.js";
 import {
   buildStrategistBrief,
@@ -20,7 +42,6 @@ import {
   type StrategistGearDetail,
   type StrategistTriggerReason,
   tryLoadBuildDocument,
-  tryLoadLootRules,
   tryLoadStrategyDocument,
 } from "../sdk/strategy.js";
 import { lookupWeaknessByWcid, summarizeCreatureIntel } from "../sdk/weaknesses.js";
@@ -62,6 +83,7 @@ interface DaemonServerDeps {
   sessionLog?: SessionRecorder;
   onRecallDispatched?: () => void;
   onStrategistTriggered?: (atMs: number) => void;
+  onSreTriggered?: (atMs: number) => void;
   onShutdown: () => Promise<void>;
 }
 
@@ -155,6 +177,7 @@ function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
     inboxCursor: deps.inbox.cursor,
     pendingInboxCount: deps.inbox.pendingCount,
     activeWaiterCount: deps.inbox.activeWaiterCount,
+    ...(deps.rootDir ? { staleness: checkDaemonStaleness(deps.rootDir, deps.startedAt) } : {}),
     selfSummary: deps.bridge.getSelfSummary(),
   };
 }
@@ -209,16 +232,25 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     deps.client.getSpells({ known: true }).catch(() => null),
   ]);
 
-  // Check cached details for equipped weapons (usually 1 item; shields never carry weaponProfile
-  // and map directly to "Shield" via slots) to flag untrained-skill mismatches without appraisals.
-  const weaponItems = (equipment?.items ?? []).filter((item) =>
-    item.slots.some((s) => /weapon|two-handed/i.test(s)),
-  );
+  // Fetch cached details for equipped items (only ~12-15 items) so snapshot warnings catch both
+  // untrained weapon/shield mismatches and uncovered core armor slots without live appraisals.
   const weaponDetails = new Map<number, LiveApiSchemas["EntityDetail"]>();
+  const equipmentDetails: StrategistGearDetail[] = [];
   await Promise.all(
-    weaponItems.map(async (item) => {
-      const detail = await deps.client.getEntityDetail(item.guid).catch(() => null);
-      if (detail) weaponDetails.set(item.guid >>> 0, detail);
+    (equipment?.items ?? []).map(async (item) => {
+      const detail = await deps.client
+        .getEntityDetail(item.guid, { properties: true })
+        .catch(() => null);
+      if (!detail) return;
+      if (item.slots.some((s) => /weapon|two-handed/i.test(s))) {
+        weaponDetails.set(item.guid >>> 0, detail);
+      }
+      equipmentDetails.push(
+        projectStrategistGearDetail(detail, {
+          location: "equipped",
+          slots: item.slots,
+        }),
+      );
     }),
   );
   const warnings = detectEquipmentSkillWarnings(
@@ -228,6 +260,12 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     knownSpells,
     enchantments,
   );
+  const missingCoverage = findMissingArmorCoverage(equipmentDetails);
+  if (missingCoverage.length > 0) {
+    warnings.push(
+      `Uncovered armor slot(s): ${missingCoverage.join(", ")} — equip armor before fighting lethal mobs.`,
+    );
+  }
 
   const selfGuid = self?.guid ?? null;
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
@@ -265,6 +303,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
   });
   const activeStrategy = tryLoadStrategyDocument(stateStore);
   const activeBuild = tryLoadBuildDocument(stateStore);
+  const portalTies = loadPortalTies(stateStore);
   const savedCharNamespaces = stateStore.hasScope("character") ? stateStore.list("character") : [];
   const savedWorldNamespaces = stateStore.hasScope("world") ? stateStore.list("world") : [];
 
@@ -289,6 +328,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
           },
         }
       : {}),
+    ...(hasAnyPortalTie(portalTies) ? { portalTies } : {}),
     ...(savedCharNamespaces.length > 0 || savedWorldNamespaces.length > 0
       ? {
           savedState: {
@@ -943,6 +983,19 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           }
         }
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+        const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
+        const sessionDigest = buildSessionDigest(
+          readSessionJsonlEvents(recentSessionFiles, lastReviewedTs),
+          lastReviewedTs,
+        );
+        const loadoutDigest = buildLoadoutDigest({
+          self,
+          sheet,
+          equipmentDetails,
+          backpackGearDetails,
+          enchantments,
+          knownSpells,
+        });
         const warnings = detectEquipmentSkillWarnings(
           sheet,
           equipment,
@@ -956,12 +1009,14 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           sessionFile,
           recentSessionFiles,
           traceFile,
-          lastReviewedTs: strategy?.lastReviewedTs ?? 0,
+          lastReviewedTs,
           strategy,
           build,
           lootRules,
           quests,
           worldNotes,
+          loadoutDigest,
+          sessionDigest,
           self,
           sheet,
           equipment,
@@ -981,6 +1036,84 @@ export function createDaemonServer(deps: DaemonServerDeps): {
             : null,
           warnings,
           inventory,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/sre-context" && method === "GET") {
+        const sinceRaw = Number(parsedUrl.searchParams.get("since") ?? "0");
+        const sinceTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+        const sessionDigest = buildSessionDigest(
+          readSessionJsonlEvents(recentSessionFiles, sinceTs),
+          sinceTs,
+        );
+        const rootDir = deps.rootDir ?? process.cwd();
+        sendJson(res, 200, {
+          sessionFile,
+          recentSessionFiles,
+          sessionDigest,
+          worktree: getSreWorktreeStatus(rootDir),
+          staleness: checkDaemonStaleness(rootDir, deps.startedAt),
+          h3dRepros: loadH3dRepros(rootDir),
+        });
+        return;
+      }
+
+      if (
+        (pathname === "/daemon/sre-brief" || pathname === "/daemon/escalate-sre") &&
+        method === "POST"
+      ) {
+        const body = await readJsonBody<{
+          reason?: unknown;
+          detail?: unknown;
+          since?: unknown;
+        }>(req, res);
+        if (!body) return;
+        const rootDir = deps.rootDir ?? process.cwd();
+        const isEscalate = pathname === "/daemon/escalate-sre";
+        const rawReason = typeof body.reason === "string" ? body.reason.trim() : "";
+        const reason: SreTriggerReason = isEscalate
+          ? "urgent"
+          : isSreTriggerReason(rawReason)
+            ? rawReason
+            : "cadence";
+        const detail = isEscalate
+          ? rawReason || "Urgent stop-the-line harness bug"
+          : typeof body.detail === "string"
+            ? body.detail.trim()
+            : "";
+        if (isEscalate) {
+          deps.sessionLog?.recordTaskEscalate("sre", detail, { reason: "urgent" });
+        }
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+        const sinceRaw = typeof body.since === "number" ? body.since : 0;
+        const lastReviewedTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+        const digest = buildSessionDigest(
+          readSessionJsonlEvents(recentSessionFiles, lastReviewedTs),
+          lastReviewedTs,
+        );
+        const synced = syncSreWorktree(rootDir);
+        const now = Date.now();
+        deps.onSreTriggered?.(now);
+        const prompt = buildSreBrief({
+          reason,
+          detail,
+          sessionFile,
+          worktreePath: synced.worktreePath,
+          lastReviewedTs,
+          sreReasons: digest.sreReasons,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          reason,
+          detail,
+          sessionFile,
+          worktree: synced,
+          sreReasons: digest.sreReasons,
+          prompt,
         });
         return;
       }
@@ -1021,6 +1154,72 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       });
     },
   };
+}
+
+/** Extract targeted entity GUID from a `cast-spell` command (`aim.selection` or legacy `target`). */
+function extractCastSpellTargetGuid(cmd: Record<string, unknown>): number | null {
+  const aim = cmd.aim && typeof cmd.aim === "object" ? (cmd.aim as Record<string, unknown>) : null;
+  if (typeof aim?.selection === "number") return aim.selection >>> 0;
+  if (typeof cmd.target === "number") return cmd.target >>> 0;
+  return null;
+}
+
+/** Mirror API-driven Tie spell casts and portal/lifestone interactions into `character/portal-ties`. */
+async function trackPortalTieFromCommand(
+  deps: DaemonServerDeps,
+  commandKind: string,
+  cmd: Record<string, unknown>,
+): Promise<void> {
+  if (commandKind !== "cast-spell" && commandKind !== "use-entity") return;
+  const spellId =
+    commandKind === "cast-spell" && typeof cmd.spellId === "number" ? cmd.spellId : null;
+  const spellSlot = spellId !== null ? (PORTAL_TIE_SPELL_SLOTS[spellId] ?? null) : null;
+  if (commandKind === "cast-spell" && spellSlot === null) return;
+
+  const targetGuid =
+    commandKind === "cast-spell"
+      ? extractCastSpellTargetGuid(cmd)
+      : typeof cmd.guid === "number"
+        ? cmd.guid >>> 0
+        : null;
+  if (targetGuid === null) return;
+
+  const [detail, self] = await Promise.all([
+    deps.client.getEntityDetail(targetGuid).catch(() => null),
+    deps.client.getSelf().catch(() => null),
+  ]);
+  const info = deps.bridge.info;
+  if (!info || !detail) return;
+
+  const store = createStateStore({ identity: resolveDaemonIdentity(info, null, self) });
+  const landblockId = detail.position?.landblockId ?? self?.position?.landblockId ?? 0;
+  const outdoorCoords = self?.outdoorCoords ?? null;
+
+  if (spellSlot !== null) {
+    recordPortalTie(store, spellSlot, {
+      label: detail.name,
+      landblockId,
+      outdoorCoords,
+      source: "spell",
+    });
+    return;
+  }
+
+  if (detail.category === "lifestone") {
+    recordPortalTie(store, "lifestone", {
+      label: detail.name,
+      landblockId,
+      outdoorCoords,
+      source: "portal",
+    });
+  } else if (detail.category === "portal") {
+    recordPortalTie(store, "lastRecallablePortal", {
+      label: detail.name,
+      landblockId,
+      outdoorCoords,
+      source: "portal",
+    });
+  }
 }
 
 /** Summarize a direct CLI `/v1/command` invocation for the session timeline. */
@@ -1240,6 +1439,10 @@ async function proxyToLiveApi(
     }
     const outcome = parsedRes?.outcome as Record<string, unknown> | undefined;
     const completion = outcome?.completion as Record<string, unknown> | undefined;
+    const isSpellNonCompleted =
+      completion !== undefined &&
+      typeof completion.kind === "string" &&
+      completion.kind !== "completed";
     const isRejectedOutcome =
       outcome?.settledBy === "rejected" ||
       completion?.kind === "rejected" ||
@@ -1249,6 +1452,14 @@ async function proxyToLiveApi(
       parsedRes?.accepted === false ||
       parsedRes?.timedOut === true ||
       isRejectedOutcome;
+    const isSettledSuccess = !isFailure && parsedRes?.settled === true && !isSpellNonCompleted;
+    if (
+      isSettledSuccess &&
+      (commandKind === "cast-spell" || commandKind === "use-entity") &&
+      parsedCmd
+    ) {
+      void trackPortalTieFromCommand(deps, commandKind, parsedCmd).catch(() => {});
+    }
     if (callerRole === "cli" || isFailure) {
       const errMsg =
         typeof parsedRes?.message === "string"

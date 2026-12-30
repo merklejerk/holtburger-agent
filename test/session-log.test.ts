@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import { formatHudStatus } from "../src/daemon/hud.js";
 import {
   computeCompactFileDiff,
-  POST_KILL_CANCEL_SUPPRESS_MS,
   type SessionEvent,
   SessionRecorder,
   slugifyLabel,
@@ -239,7 +238,7 @@ describe("session-log", () => {
     expect(res.content).toMatch(/- \[x\] Foundry\n- \[ \] Keep\n---\n\*\*Running:\*\* travel/);
   });
 
-  it("suppresses benign post-kill ActionCancelled noise while keeping genuine combat failures", () => {
+  it("ignores clean ok:true attack-done events while logging ok:false combat failures", () => {
     const rootDir = createTempDir();
     let clock = 1_700_000_000_000;
     const rec = new SessionRecorder({
@@ -249,7 +248,7 @@ describe("session-log", () => {
     });
     const started = rec.startRecording({ label: "Combat Noise", keyframes: false });
 
-    // 1. Kill followed immediately by AC's queued-swing ActionCancelled -> suppressed.
+    // 1. Clean sequence-ended after a kill (`ok: true`) is NOT logged as a struggle.
     rec.recordLiveApiEvent(
       {
         seq: 1,
@@ -262,8 +261,7 @@ describe("session-log", () => {
       },
       null,
     );
-    clock += Math.floor(POST_KILL_CANCEL_SUPPRESS_MS / 2);
-    // 1. Clean sequence-ended after a kill (`ok: true`) is NOT logged as a struggle.
+    clock += 500;
     rec.recordLiveApiEvent(
       {
         seq: 2,
@@ -292,7 +290,7 @@ describe("session-log", () => {
     );
 
     // 3. Genuine interrupted attack -> logged with outcome & error!
-    clock += POST_KILL_CANCEL_SUPPRESS_MS + 100;
+    clock += 1_000;
     rec.recordLiveApiEvent(
       {
         seq: 4,
@@ -609,5 +607,92 @@ describe("session-log", () => {
       outcome: { kind: "inventory", settledBy: "rejected" },
       error: "You have solved this quest too recently!",
     });
+  });
+
+  it("dedupes paired self death notifications and ignores nearby player-killed broadcasts", () => {
+    const rootDir = createTempDir();
+    let clock = 1_700_000_000_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "+Chonk",
+      now: () => clock,
+    });
+    const started = rec.startRecording({ label: "Deaths", keyframes: false });
+    const selfSummary = {
+      guid: 0x50000001,
+      name: "+Chonk",
+      lifecycle: "in-world",
+      health: 0,
+      healthMax: 300,
+      stamina: 100,
+      staminaMax: 300,
+      mana: 100,
+      manaMax: 300,
+      combatMode: "melee",
+      outdoorCoords: null,
+      landblockId: "0xA9B40019",
+      burden: 0.4,
+    };
+
+    rec.recordLiveApiEvent(
+      {
+        seq: 1,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "victim-notification",
+            deathMessage: "You died!",
+          },
+        },
+      },
+      selfSummary,
+    );
+    clock += 1;
+    rec.recordLiveApiEvent(
+      {
+        seq: 2,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "player-killed",
+            killerId: 0x80001234,
+            victimId: 0x50000001,
+            deathMessage: "+Chonk died!",
+          },
+        },
+      },
+      selfSummary,
+    );
+    clock += 5_000;
+    // Different player dying nearby must not count as our death.
+    rec.recordLiveApiEvent(
+      {
+        seq: 3,
+        timestampMs: clock,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "player-killed",
+            killerId: 0x80001234,
+            victimId: 0x50009999,
+            deathMessage: "Stranger died!",
+          },
+        },
+      },
+      selfSummary,
+    );
+
+    const ended = rec.stopRecording();
+    expect(ended.struggleCount).toBe(1);
+    const deaths = readJsonl(started.filePath).filter(
+      (e) => e.kind === "struggle" && e.category === "death",
+    );
+    expect(deaths).toHaveLength(1);
+    expect(deaths[0]?.kind === "struggle" ? deaths[0].summary : "").toBe("You died!");
   });
 });

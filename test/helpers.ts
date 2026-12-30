@@ -199,6 +199,7 @@ export function makeTaskContext(options?: {
       getSelf: vi.fn(async () => makeSelfView()),
       getEntities: vi.fn(async () => []),
       getEquipment: vi.fn(async () => ({ items: [] })),
+      getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
       command: vi.fn(async () => ({ accepted: true })),
       ...options?.client,
     },

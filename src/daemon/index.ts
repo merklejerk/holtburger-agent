@@ -2,8 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
+import { buildSessionDigest, DEATH_DEDUPE_MS, readSessionJsonlEvents } from "../sdk/audit.js";
 import { LiveApiClient } from "../sdk/client.js";
 import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
+import { isIndoorLandblock, landblockBlock } from "../sdk/spatial.js";
+import {
+  buildSreBrief,
+  getSreWorktreePath,
+  resolveSreCadenceMs,
+  type SreTriggerReason,
+} from "../sdk/sre.js";
 import { createStateStore } from "../sdk/state.js";
 import {
   buildStrategistBrief,
@@ -151,6 +159,15 @@ async function main(): Promise<void> {
     lastNudgeAt: 0,
   };
   let activeCharacterGuid: number | null = null;
+  let lastStrategistCheckinAt = startedAt;
+  let coldStartNudged = false;
+  let lastSreCheckinAt = startedAt;
+  let lastSreReviewedTs = startedAt;
+  let lastSreLogSig: string | null = null;
+  const strategistBeats: StrategistBeatState = {
+    sawNonHubDungeon: false,
+    lastTownReturnAt: 0,
+  };
 
   const resetCharacterSessionTrackers = (nextGuid: number | null): void => {
     if (nextGuid === activeCharacterGuid) return;
@@ -163,6 +180,8 @@ async function main(): Promise<void> {
     standbyDefense.suppressUntil = 0;
     standbyDefense.consecutiveStalls = 0;
     coldStartNudged = false;
+    strategistBeats.sawNonHubDungeon = false;
+    strategistBeats.lastTownReturnAt = 0;
   };
 
   const pushStrategistCheckin = (
@@ -201,6 +220,35 @@ async function main(): Promise<void> {
     });
   };
 
+  const pushSreCheckin = (
+    reason: SreTriggerReason,
+    detail: string,
+    now: number,
+    sreReasons: string[] = [],
+  ): void => {
+    const sessionFile = sessionLog.getStatus().filePath;
+    const worktreePath = getSreWorktreePath(rootDir);
+    lastSreCheckinAt = now;
+    inbox.push({
+      kind: "sre-checkin-due",
+      source: { kind: "system" },
+      reason,
+      detail,
+      lastReviewedTs: lastSreReviewedTs,
+      sessionFile,
+      worktreePath,
+      ...(sreReasons.length > 0 ? { sreReasons } : {}),
+      prompt: buildSreBrief({
+        reason,
+        detail,
+        sessionFile,
+        worktreePath,
+        lastReviewedTs: lastSreReviewedTs,
+        sreReasons,
+      }),
+    });
+  };
+
   const liveBridge = new LiveApiBridge(apiUrl, client, {
     onConnected: (info) => {
       resetCharacterSessionTrackers(info.characterGuid ?? null);
@@ -235,6 +283,7 @@ async function main(): Promise<void> {
         hud,
         standbyDefense,
         deathTracker,
+        strategistBeats,
         sessionLog,
         pushStrategistCheckin,
         resetCharacterSessionTrackers,
@@ -242,9 +291,6 @@ async function main(): Promise<void> {
     },
   });
   bridge = liveBridge;
-
-  let lastStrategistCheckinAt = startedAt;
-  let coldStartNudged = false;
 
   const { server, listen } = createDaemonServer({
     rootDir,
@@ -264,19 +310,24 @@ async function main(): Promise<void> {
       deathTracker.lastNudgeAt = Math.max(deathTracker.lastNudgeAt, atMs);
       coldStartNudged = true;
     },
+    onSreTriggered: (atMs: number) => {
+      lastSreCheckinAt = Math.max(lastSreCheckinAt, atMs);
+      lastSreReviewedTs = Math.max(lastSreReviewedTs, atMs);
+    },
     onShutdown: async () => {
       await shutdown();
     },
   });
 
-  // Passive Strategist cadence timer (default 10 min; death/Vitae escalations are handled
-  // separately on `combat-feedback` death events). Emits a single cold-start nudge after 60s
-  // if no strategy/build exists yet and Tactical hasn't already initiated a Strategist review.
+  // Passive Strategist fallback cadence timer (default 25 min; primary triggers are game beats:
+  // level-up, debounced town-return, death/Vitae, cold-start, and escalation).
+  // Also hosts the low-cadence / anomaly-spike SRE check-in (default 35 min).
   const strategistCadenceMs = resolveStrategistCadenceMs(
     process.env.HOLTBURGER_STRATEGIST_CADENCE_MS,
   );
+  const sreCadenceMs = resolveSreCadenceMs(process.env.HOLTBURGER_SRE_CADENCE_MS);
   const strategistTimer =
-    strategistCadenceMs > 0
+    strategistCadenceMs > 0 || sreCadenceMs > 0
       ? setInterval(() => {
           if (
             shuttingDown ||
@@ -298,24 +349,70 @@ async function main(): Promise<void> {
           const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
           const now = Date.now();
 
-          if (!coldStartNudged && strategy === null && build === null) {
-            pushStrategistCheckin(
-              "cold-start",
-              "No strategy or build roadmap saved yet for this character; run initial meta review",
-              now,
-            );
-            return;
+          if (strategistCadenceMs > 0) {
+            if (!coldStartNudged && strategy === null && build === null) {
+              pushStrategistCheckin(
+                "cold-start",
+                "No strategy or build roadmap saved yet for this character; run initial meta review",
+                now,
+              );
+            } else {
+              const baseline = Math.max(lastStrategistCheckinAt, lastReviewedTs);
+              if (now - baseline >= strategistCadenceMs) {
+                pushStrategistCheckin(
+                  "cadence",
+                  `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic fallback check-in due`,
+                  now,
+                );
+              }
+            }
           }
 
-          const baseline = Math.max(lastStrategistCheckinAt, lastReviewedTs);
-          if (now - baseline < strategistCadenceMs) {
-            return;
+          if (sreCadenceMs > 0) {
+            const sessionFile = sessionLog.getStatus().filePath;
+            if (sessionFile) {
+              const sinceLastSre = now - lastSreCheckinAt;
+              const cadenceDue = sinceLastSre >= sreCadenceMs;
+              let fileSig: string | null = null;
+              try {
+                const st = fs.statSync(sessionFile);
+                fileSig = `${sessionFile}:${st.size}:${st.mtimeMs}`;
+              } catch {
+                fileSig = null;
+              }
+              const logChanged = fileSig !== null && fileSig !== lastSreLogSig;
+              if (logChanged || cadenceDue) {
+                lastSreLogSig = fileSig;
+                const digest = buildSessionDigest(
+                  readSessionJsonlEvents([sessionFile], lastSreReviewedTs),
+                  lastSreReviewedTs,
+                );
+                // Advance strictly past `latestTs` (`+ 1`) because `readSessionJsonlEvents` uses
+                // inclusive `parsed.ts >= sinceTs`; otherwise a single spike event re-triggers forever.
+                const nextReviewedTs =
+                  digest.window.latestTs > 0
+                    ? Math.max(lastSreReviewedTs, digest.window.latestTs + 1)
+                    : Math.max(lastSreReviewedTs, now);
+                if (digest.shouldTriggerSre && sinceLastSre >= SRE_SPIKE_COOLDOWN_MS) {
+                  lastSreReviewedTs = nextReviewedTs;
+                  pushSreCheckin(
+                    "anomaly-spike",
+                    `Detected repeated harness/API anomalies: ${digest.sreReasons.join("; ")}`,
+                    now,
+                    digest.sreReasons,
+                  );
+                } else if (cadenceDue) {
+                  lastSreReviewedTs = nextReviewedTs;
+                  pushSreCheckin(
+                    "cadence",
+                    `Periodic ${Math.round(sreCadenceMs / 60_000)}m SRE health & repro ledger check-in due`,
+                    now,
+                    digest.sreReasons,
+                  );
+                }
+              }
+            }
           }
-          pushStrategistCheckin(
-            "cadence",
-            `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic check-in due`,
-            now,
-          );
         }, 60_000)
       : null;
   strategistTimer?.unref();
@@ -371,9 +468,17 @@ interface DeathEscalationState {
   lastNudgeAt: number;
 }
 
-const DEATH_DEDUPE_MS = 3_000;
 const DEATH_WINDOW_MS = 15 * 60_000;
 const DEATH_NUDGE_COOLDOWN_MS = 3 * 60_000;
+const TOWN_RETURN_DEBOUNCE_MS = 8 * 60_000;
+const SRE_SPIKE_COOLDOWN_MS = 10 * 60_000;
+const TOWN_NETWORK_BLOCK = 0x00070000;
+const FACILITY_HUB_BLOCK = 0x8a020000;
+
+interface StrategistBeatState {
+  sawNonHubDungeon: boolean;
+  lastTownReturnAt: number;
+}
 
 async function handleLiveApiEvent(
   envelope: LiveApiSchemas["ApiEventEnvelope"],
@@ -384,6 +489,7 @@ async function handleLiveApiEvent(
   hud: HudController,
   standbyDefense: StandbyDefenseState,
   deathTracker: DeathEscalationState,
+  strategistBeats: StrategistBeatState,
   sessionLog: SessionRecorder,
   pushStrategistCheckin: (reason: StrategistTriggerReason, detail: string, now: number) => void,
   resetCharacterSessionTrackers: (nextGuid: number | null) => void,
@@ -584,17 +690,25 @@ async function handleLiveApiEvent(
       const sheet = await client.getSelfSheet().catch(() => null);
       const vitaePct =
         sheet && Number.isFinite(sheet.vitae) ? Math.round((1 - sheet.vitae) * 100) : 0;
-      // Trigger Strategist on repeat deaths (2+ within 15m) or significant Vitae (>= 10%) so
-      // Tactical cannot rationalize away a death spiral without meta re-evaluation.
-      if (deathTracker.recentCount < 2 && vitaePct < 10) {
-        return;
-      }
+      // Trigger Strategist on every self death (deduped via DEATH_DEDUPE_MS and throttled by
+      // DEATH_NUDGE_COOLDOWN_MS) so Tactical cannot rationalize away a death without meta review.
       deathTracker.lastNudgeAt = now;
       pushStrategistCheckin(
         "death",
         `Character died (${deathTracker.recentCount} recent death(s), Vitae -${vitaePct}%): ${detail.deathMessage}. Re-evaluate effective buffed survivability, Vitae burn-off, and whether to step down content or postpone corpse recovery.`,
         now,
       );
+      return;
+    }
+
+    case "chat": {
+      if (/^You (?:have reached|are now) level \d+/i.test(event.message.trim())) {
+        pushStrategistCheckin(
+          "level-up",
+          `Character leveled up: ${event.message.trim()} — review unspent XP/credits, gear band, and next hunting zone.`,
+          Date.now(),
+        );
+      }
       return;
     }
 
@@ -607,10 +721,34 @@ async function handleLiveApiEvent(
         resetCharacterSessionTrackers(null);
       } else if (event.lifecycle.kind === "in-world") {
         resetCharacterSessionTrackers(bridge.self?.guid ?? bridge.info?.characterGuid ?? null);
-      }
-      if (event.lifecycle.kind === "in-world" && hud.hasStickyMarkers()) {
         await bridge.refreshSelf();
-        await hud.syncStickyMarkersForLocation(bridge.self?.position?.landblockId ?? null);
+        const lb = bridge.self?.position?.landblockId ?? null;
+        if (lb !== null && lb !== undefined) {
+          const block = landblockBlock(lb);
+          if (block === TOWN_NETWORK_BLOCK) {
+            // Pass-through hub — never emit noisy town-return wakeups mid-hop.
+          } else if (isIndoorLandblock(lb) && block !== FACILITY_HUB_BLOCK) {
+            strategistBeats.sawNonHubDungeon = true;
+          } else if (
+            strategistBeats.sawNonHubDungeon &&
+            (block === FACILITY_HUB_BLOCK || !isIndoorLandblock(lb))
+          ) {
+            const now = Date.now();
+            strategistBeats.sawNonHubDungeon = false;
+            if (now - strategistBeats.lastTownReturnAt >= TOWN_RETURN_DEBOUNCE_MS) {
+              strategistBeats.lastTownReturnAt = now;
+              const where = block === FACILITY_HUB_BLOCK ? "Facility Hub" : "town/overworld";
+              pushStrategistCheckin(
+                "town-return",
+                `Returned to ${where} after a dungeon run — review fresh loot, XP, buffs, and choose the next optimal outing.`,
+                now,
+              );
+            }
+          }
+        }
+        if (hud.hasStickyMarkers()) {
+          await hud.syncStickyMarkersForLocation(lb);
+        }
       }
       inbox.push({
         kind: "lifecycle-changed",
