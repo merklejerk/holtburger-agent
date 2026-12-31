@@ -522,6 +522,124 @@ describe("traverse policy coordinator", () => {
     expect(thirdWatch?.excludeGuids).toBeUndefined();
   });
 
+  it("suppresses unreachable PVS-spotted seek-entity divert targets while preserving caller excludeGuids", async () => {
+    const callerExcludedGuid = 0x75d47001;
+    const lowerTarget = makeEntity({
+      guid: 0x75d473ea,
+      name: "Inner Sanctum",
+      category: "portal",
+      distanceToSelf: 18.2,
+      position: makeWorldPos(0x5d470103, 50, -50, 0),
+    });
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "spotted-target",
+        steps: 0,
+        completedDestinations: 0,
+        finalDistance: 18.2,
+        spottedEntity: lowerTarget,
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 1.0,
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 1.0,
+      });
+    mockNavigateToEntity.mockResolvedValueOnce({
+      reached: false,
+      reason: "no-path",
+      engineFailureReason: "goal-unreachable",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: 18.2,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(
+      ctx,
+      [makeWorldPos(0x5d47011c, 40, -63, 6), makeWorldPos(0x5d470102, 50, -50, 0)],
+      {
+        goalLabel: "indoor cell 0x5D470102",
+        policy: {
+          holdOnEscalate: false,
+          watch: {
+            kind: "seek-entity",
+            query: "Inner Sanctum",
+            excludeGuids: new Set([callerExcludedGuid]),
+            onSpot: "divert",
+          },
+        },
+      },
+    );
+
+    expect(res.reached).toBe(true);
+    expect(mockNavigateToEntity).toHaveBeenCalledTimes(1);
+    const secondWatch = mockNavigateToPosition.mock.calls[1]?.[2]?.watch;
+    expect(secondWatch?.excludeGuids?.has(callerExcludedGuid)).toBe(true);
+    expect(secondWatch?.excludeGuids?.has(lowerTarget.guid)).toBe(true);
+    const thirdWatch = mockNavigateToPosition.mock.calls[2]?.[2]?.watch;
+    expect(thirdWatch?.excludeGuids?.has(callerExcludedGuid)).toBe(true);
+    expect(thirdWatch?.excludeGuids?.has(lowerTarget.guid)).toBe(false);
+  });
+
+  it("suppresses far seek-entity kill target when approach returns no-path without invoking combat", async () => {
+    const distantBoss = makeEntity({
+      guid: 0x81aa0001,
+      name: "Sanctum Warden",
+      category: "monster",
+      distanceToSelf: 28,
+      position: makeWorldPos(0x5d470103, 50, -50, 0),
+    });
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "spotted-target",
+        steps: 0,
+        completedDestinations: 0,
+        finalDistance: 28,
+        spottedEntity: distantBoss,
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 1.0,
+      });
+    mockNavigateToEntity.mockResolvedValueOnce({
+      reached: false,
+      reason: "no-path",
+      engineFailureReason: "goal-unreachable",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: 28,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x5d470102, 50, -50, 0)], {
+      goalLabel: "indoor cell 0x5D470102",
+      policy: {
+        holdOnEscalate: false,
+        watch: { kind: "seek-entity", query: "Sanctum Warden", onSpot: "kill" },
+      },
+    });
+
+    expect(res.reached).toBe(true);
+    expect(mockEngageCombat).not.toHaveBeenCalled();
+    expect(
+      mockNavigateToPosition.mock.calls[1]?.[2]?.watch?.excludeGuids?.has(distantBoss.guid),
+    ).toBe(true);
+  });
+
   it("flee posture forwards ignoreHostileBlockers and never invokes inline combat", async () => {
     mockNavigateToPosition.mockResolvedValueOnce({
       reached: true,

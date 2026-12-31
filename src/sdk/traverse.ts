@@ -369,6 +369,8 @@ interface WatchFailure {
   code: EscalationCode;
   engineReason?: string;
   targetLabel?: string;
+  /** True when diverting to a PVS-spotted target failed purely due to `no-path` from the current floor. */
+  suppressible?: boolean;
 }
 
 type WatchResolution = Omit<TraverseResult, "steps" | "kills" | "incidents"> & {
@@ -475,6 +477,7 @@ async function resolveSpottedWatch(
               code: escalationCodeForReason(entered.reason),
               targetLabel: watchTargetLabel,
               ...(entered.detail ? { engineReason: entered.detail } : {}),
+              ...(entered.reason === "no-path" ? { suppressible: true } : {}),
             },
           }
         : {}),
@@ -503,6 +506,7 @@ async function resolveSpottedWatch(
               code: escalationCodeForNav(div),
               targetLabel: watchTargetLabel,
               ...(div.engineFailureReason ? { engineReason: div.engineFailureReason } : {}),
+              ...(div.reason === "no-path" ? { suppressible: true } : {}),
             },
           }
         : {}),
@@ -527,6 +531,7 @@ async function resolveSpottedWatch(
           code: escalationCodeForNav(div),
           targetLabel: watchTargetLabel,
           ...(div.engineFailureReason ? { engineReason: div.engineFailureReason } : {}),
+          ...(div.reason === "no-path" ? { suppressible: true } : {}),
         },
       });
     }
@@ -558,6 +563,19 @@ async function resolveSpottedWatch(
     });
     addedSteps += approach.steps;
     addedTiming = approach.timing;
+    if (!approach.reached && approach.reason === "no-path") {
+      return outcome(false, "escalated", {
+        finalDistance: approach.finalDistance,
+        addedSteps,
+        ...(addedTiming ? { addedTiming } : {}),
+        failure: {
+          code: escalationCodeForNav(approach),
+          targetLabel: watchTargetLabel,
+          ...(approach.engineFailureReason ? { engineReason: approach.engineFailureReason } : {}),
+          suppressible: true,
+        },
+      });
+    }
   }
   const combat = await engageCombat(ctx, {
     targetGuid: entity.guid,
@@ -983,7 +1001,12 @@ export async function traverse(
     const excludedWatchGuids = activeExcludedGuids(unreachableWatchGuids, Date.now());
     const effectiveWatch =
       navWatch && excludedWatchGuids
-        ? { ...navWatch, excludeGuids: excludedWatchGuids }
+        ? {
+            ...navWatch,
+            excludeGuids: navWatch.excludeGuids
+              ? new Set<number>([...navWatch.excludeGuids, ...excludedWatchGuids])
+              : excludedWatchGuids,
+          }
         : (navWatch ?? clearRoomWatch);
 
     const primaryDest = remainingDests[0] as LiveApiSchemas["WorldPosition"];
@@ -1086,13 +1109,9 @@ export async function traverse(
           timing: snapshotTiming(),
         };
       }
-      if (
-        policy.watch.kind === "seek-portal" &&
-        resolved.failure?.code === "path-unreachable" &&
-        remainingDests.length > 0
-      ) {
-        // Portal is visible in PVS (e.g. down a pit or across a ledge) before the route reaches
-        // it; suppress briefly so we finish advancing/jumping rather than aborting prematurely.
+      if (resolved.failure?.suppressible && remainingDests.length > 0) {
+        // Target is visible in PVS (e.g. down a pit or across a ledge) before the route reaches
+        // its floor; suppress briefly so we finish advancing/jumping rather than aborting early.
         unreachableWatchGuids.set(
           nav.spottedEntity.guid,
           Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS,
@@ -1101,7 +1120,7 @@ export async function traverse(
           "nav",
           `Spotted ${nav.spottedEntity.name} (${formatHexId(nav.spottedEntity.guid)}) is unreachable from here (${resolved.failure.engineReason ?? "no-path"}) — continuing route to ${options.goalLabel}`,
           {
-            portalGuid: formatHexId(nav.spottedEntity.guid),
+            entityGuid: formatHexId(nav.spottedEntity.guid),
             engineReason: resolved.failure.engineReason ?? null,
           },
         );
