@@ -5,6 +5,8 @@ import {
   checkWatchInPvs,
   classifyBlockedDoor,
   classifyBlockedDoorFacts,
+  computeOutdoorStepTarget,
+  computePortalDetourWaypoint,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   escapeEdgeDrop,
@@ -14,6 +16,7 @@ import {
   jumpOffDropLip,
   makePathGoal,
   type NavWatchSpec,
+  NOCLIP_OUTDOOR_MAX_STEP_M,
   OUTDOOR_GOAL_SNAP_MIN_ARRIVAL_M,
   offsetPosition,
   openNearbyClosedDoors,
@@ -24,6 +27,7 @@ import {
   runSteer,
   type SteerResult,
   type SteerTickDirective,
+  sampleOutdoorTerrainPosition,
   trimLeadingWaypoints,
   unpinchStart,
 } from "./nav-primitives.js";
@@ -51,16 +55,23 @@ import type { TaskContext } from "./task-runtime.js";
 
 export {
   type BlockedDoorReason,
+  computeOutdoorStepTarget,
+  computePortalDetourWaypoint,
   DEFAULT_DOOR_POLICY,
   type DoorPolicy,
   escapeEdgeDrop,
   hasInteractionLineOfSight,
   matchPortalEntity,
   type NavWatchSpec,
+  NOCLIP_INDOOR_PORTAL_CLEARANCE_M,
+  NOCLIP_OUTDOOR_MAX_STEP_M,
+  NOCLIP_OUTDOOR_PORTAL_CLEARANCE_M,
+  type PortalDetourOptions,
   resolveCellFloorPosition,
   resolveDropLandingIndex,
   resolveOutdoorCoords,
   runSteer,
+  sampleOutdoorTerrainPosition,
 } from "./nav-primitives.js";
 
 /** Default arrival radius when navigating to a vendor (clears typical shop counters cleanly). */
@@ -1270,6 +1281,89 @@ async function handleSteerFailure(
   return "replan";
 }
 
+type NavTickSurvivalOutcome =
+  | { kind: "continue" }
+  | { kind: "in-stride-action" }
+  | { kind: "overwhelmed"; verdict: OverwhelmedVerdict }
+  | { kind: "spotted"; entity: LiveApiSchemas["EntitySummary"] };
+
+/**
+ * Shared in-stride `onTick` survival + PVS watch guard used by both physical `FollowPath`
+ * (`executePathLeg`) and TUI direct noclip (`navigateDirectNoclip`) steering loops.
+ */
+async function runNavTickSurvivalAndWatch(
+  ctx: TaskContext,
+  state: NavRunState,
+  liveSelf: LiveApiSchemas["SelfView"],
+  sawEntityEvent: boolean,
+): Promise<NavTickSurvivalOutcome> {
+  recordPreTeleportPos(state, liveSelf.position);
+
+  // Mid-run peace-mode protection: if taking hits while still in peace mode (e.g., started
+  // at a quiet portal drop before encountering hostiles), immediately raise the equipped
+  // combat stance non-blocking so we don't eat peace-mode defense penalties or stall onTick.
+  const tookHit =
+    state.runtime.lastHealth !== null && liveSelf.health < state.runtime.lastHealth - 2;
+  state.runtime.lastHealth = liveSelf.health;
+  const tickNow = Date.now();
+  if (
+    liveSelf.combatMode === "peace" &&
+    tookHit &&
+    tickNow - state.runtime.lastStanceCheckAt >= 2_500
+  ) {
+    state.runtime.lastStanceCheckAt = tickNow;
+    const combatMode = state.cfg.survivalResources.preferredCombatMode ?? "melee";
+    await ctx.client
+      .command({ kind: "set-combat-mode", mode: combatMode }, { until: "accepted" }, ctx.signal)
+      .catch(() => {});
+  }
+
+  if (!state.cfg.ignoreHostileBlockers) {
+    const verdict = state.runtime.velocityTracker.record(liveSelf, tickNow);
+    if (verdict) {
+      ctx.beat?.("reflex", `Overwhelmed mid-travel (${formatOverwhelmedVerdict(verdict)})`, {
+        reason: verdict.reason,
+        hpDropPct: verdict.hpDropPct,
+        stamDropPct: verdict.stamDropPct,
+        hpPct: verdict.hpPct,
+        stamPct: verdict.stamPct,
+        windowMs: verdict.windowMs,
+      });
+      return { kind: "overwhelmed", verdict };
+    }
+  }
+
+  const survival = await runSurvivalReflex(
+    ctx,
+    liveSelf,
+    state.cfg.survivalResources,
+    state.cfg.survivalConfig,
+    { nonBlocking: true },
+  );
+  if (survival.acted) {
+    return { kind: "in-stride-action" };
+  }
+
+  const now = Date.now();
+  if (
+    state.cfg.watch &&
+    (sawEntityEvent || now - state.runtime.lastWatchCheckAt >= WATCH_SCAN_INTERVAL_MS)
+  ) {
+    state.runtime.lastWatchCheckAt = now;
+    const match = await checkWatchInPvs(
+      ctx,
+      liveSelf.guid,
+      state.cfg.watch,
+      liveSelf.position?.coords.z,
+    );
+    if (match) {
+      return { kind: "spotted", entity: match };
+    }
+  }
+
+  return { kind: "continue" };
+}
+
 async function executePathLeg(
   ctx: TaskContext,
   initialLeg: PathLeg,
@@ -1311,77 +1405,20 @@ async function executePathLeg(
       {
         watchEntities: true,
         onTick: async (midSelf, { sawEntityEvent }): Promise<SteerTickDirective> => {
-          recordPreTeleportPos(state, midSelf.position);
-
-          // Mid-run peace-mode protection: if taking hits while still in peace mode (e.g., started
-          // at a quiet portal drop before encountering hostiles), immediately raise the equipped
-          // combat stance non-blocking so we don't eat peace-mode defense penalties or stall onTick.
-          const tookHit =
-            state.runtime.lastHealth !== null && midSelf.health < state.runtime.lastHealth - 2;
-          state.runtime.lastHealth = midSelf.health;
-          const tickNow = Date.now();
-          if (
-            midSelf.combatMode === "peace" &&
-            tookHit &&
-            tickNow - state.runtime.lastStanceCheckAt >= 2_500
-          ) {
-            state.runtime.lastStanceCheckAt = tickNow;
-            const combatMode = state.cfg.survivalResources.preferredCombatMode ?? "melee";
-            await ctx.client
-              .command(
-                { kind: "set-combat-mode", mode: combatMode },
-                { until: "accepted" },
-                ctx.signal,
-              )
-              .catch(() => {});
+          const tick = await runNavTickSurvivalAndWatch(ctx, state, midSelf, sawEntityEvent);
+          if (tick.kind === "overwhelmed") {
+            overwhelmedVerdict = tick.verdict;
+            return { kind: "stop" };
           }
-
-          if (!state.cfg.ignoreHostileBlockers) {
-            const verdict = state.runtime.velocityTracker.record(midSelf, tickNow);
-            if (verdict) {
-              overwhelmedVerdict = verdict;
-              ctx.beat?.(
-                "reflex",
-                `Overwhelmed mid-travel (${formatOverwhelmedVerdict(verdict)})`,
-                {
-                  reason: verdict.reason,
-                  hpDropPct: verdict.hpDropPct,
-                  stamDropPct: verdict.stamDropPct,
-                  hpPct: verdict.hpPct,
-                  stamPct: verdict.stamPct,
-                  windowMs: verdict.windowMs,
-                },
-              );
-              return { kind: "stop" };
-            }
+          if (tick.kind === "spotted") {
+            spottedEntity = tick.entity;
+            return { kind: "stop" };
           }
-
-          const survival = await runSurvivalReflex(
-            ctx,
-            midSelf,
-            state.cfg.survivalResources,
-            state.cfg.survivalConfig,
-            { nonBlocking: true },
-          );
-          if (survival.acted) return { kind: "in-stride-action" };
+          if (tick.kind === "in-stride-action") {
+            return { kind: "in-stride-action" };
+          }
 
           const now = Date.now();
-          if (
-            state.cfg.watch &&
-            (sawEntityEvent || now - state.runtime.lastWatchCheckAt >= WATCH_SCAN_INTERVAL_MS)
-          ) {
-            state.runtime.lastWatchCheckAt = now;
-            const match = await checkWatchInPvs(
-              ctx,
-              midSelf.guid,
-              state.cfg.watch,
-              midSelf.position?.coords.z,
-            );
-            if (match) {
-              spottedEntity = match;
-              return { kind: "stop" };
-            }
-          }
 
           if (
             state.route.indoor &&
@@ -1505,9 +1542,261 @@ async function executePathLeg(
 }
 
 /**
+ * Direct `MoveTo` leg planner for reduced noclip (`Navigation` / TUI) clients.
+ * Issues zero `preview path` or `jump-to` calls (avoiding gravity-free `StartOffMesh` breakages),
+ * slices long outdoor legs into <=300m terrain-sampled hops, sidesteps stray non-target portals,
+ * and reuses shared survival reflexes and PVS watches in stride.
+ */
+async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promise<NavigateResult> {
+  // Lazy per-landblock indoor cell cache so indoor portal detours snap to verified floor points
+  // without adding extra RPCs on portal-free dungeon or outdoor runs.
+  let cachedTopologyBlock: number | null = null;
+  let cachedIndoorCells: LiveApiSchemas["CellTopologyView"][] | undefined;
+  const avoidDetourPositions: LiveApiSchemas["WorldPosition"][] = [];
+  const markSpentDetour = (pos: LiveApiSchemas["WorldPosition"]): void => {
+    if (isIndoorLandblock(pos.landblockId)) {
+      state.route.avoidCells.add(toUint32(pos.landblockId));
+    }
+    avoidDetourPositions.push(pos);
+  };
+
+  while (state.runtime.steps < state.cfg.maxSteps && !ctx.signal.aborted) {
+    await ctx.checkpoint();
+    const self = await ctx.client.getSelf(ctx.signal);
+    if (!self.position) {
+      return finalizeResult(state, { reached: false, reason: "no-path", finalDistance: null });
+    }
+    const selfPos = self.position;
+    state.runtime.lastKnownPos = selfPos;
+
+    if (state.cfg.watch) {
+      const spotted = await checkWatchInPvs(ctx, self.guid, state.cfg.watch, selfPos.coords.z);
+      if (spotted) {
+        return finalizeResult(state, {
+          reached: true,
+          reason: "spotted-target",
+          spottedEntity: spotted,
+          finalDistance: spotted.distanceToSelf ?? null,
+        });
+      }
+    }
+
+    const distNow = destDistance(selfPos, state.route.destination, state.route.indoor);
+    if (distNow !== null && distNow <= state.cfg.arrivalDistance) {
+      if (advanceDestinationQueue(state)) continue;
+      state.route.completedDestinations++;
+      return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
+    }
+
+    if (!state.cfg.ignoreHostileBlockers) {
+      const verdictNow = state.runtime.velocityTracker.record(self, Date.now());
+      if (verdictNow) {
+        return finalizeResult(state, {
+          reached: false,
+          reason: "overwhelmed",
+          finalDistance: distNow,
+          overwhelmedVerdict: verdictNow,
+        });
+      }
+    }
+    await runSurvivalReflex(ctx, self, state.cfg.survivalResources, state.cfg.survivalConfig);
+
+    const { target: rawStepTarget, isIntermediate } = computeOutdoorStepTarget(
+      selfPos,
+      state.route.destination,
+      NOCLIP_OUTDOOR_MAX_STEP_M,
+    );
+    const stepTarget = isIntermediate
+      ? await sampleOutdoorTerrainPosition(ctx, rawStepTarget)
+      : rawStepTarget;
+
+    const nearbyPortals = await ctx.client
+      .getEntities({ maxDistance: 90, limit: 100, category: "portal", worldOnly: true }, ctx.signal)
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+
+    const indoorLeg =
+      isIndoorLandblock(selfPos.landblockId) || isIndoorLandblock(stepTarget.landblockId);
+    if (indoorLeg && nearbyPortals.length > 0) {
+      const curBlock = landblockBlock(selfPos.landblockId);
+      if (cachedTopologyBlock !== curBlock) {
+        cachedTopologyBlock = curBlock;
+        const topo = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+        cachedIndoorCells = topo?.cells;
+      }
+    }
+
+    const detour = computePortalDetourWaypoint(selfPos, stepTarget, nearbyPortals, {
+      ...(state.cfg.excludePortalGuid !== undefined
+        ? { excludePortalGuid: state.cfg.excludePortalGuid }
+        : {}),
+      ...(indoorLeg && cachedIndoorCells ? { worldCells: cachedIndoorCells } : {}),
+      ...(state.route.avoidCells.size > 0 ? { avoidCellIds: state.route.avoidCells } : {}),
+      ...(avoidDetourPositions.length > 0 ? { avoidPositions: avoidDetourPositions } : {}),
+    });
+
+    const activeTarget = detour ?? stepTarget;
+    const isFinalLeg = !isIntermediate && detour === null;
+    // Use a tighter arrival radius on portal detours so we always clear the portal margin cleanly.
+    const activeArrival = isFinalLeg ? state.cfg.arrivalDistance : detour !== null ? 0.6 : 1.5;
+    const legDist = worldDistance(selfPos, activeTarget) ?? 30;
+    const burstTimeoutMs = Math.min(
+      45_000,
+      Math.max(12_000, Math.ceil((legDist / 6) * 1_000) + 6_000),
+    );
+
+    let spottedEntity: LiveApiSchemas["EntitySummary"] | null = null;
+    let overwhelmedVerdict: OverwhelmedVerdict | null = null;
+    let portalInterrupt = false;
+    let lastSelfPos: LiveApiSchemas["WorldPosition"] = selfPos;
+    const segStartMs = Date.now();
+    state.runtime.steps++;
+
+    const steer = await runSteer(
+      ctx,
+      {
+        kind: "move-to",
+        destination: activeTarget,
+        arrivalDistance: activeArrival,
+        gait: state.cfg.gait,
+        finalHeading: null,
+      },
+      state.cfg.stuckTimeoutMs,
+      burstTimeoutMs,
+      {
+        watchEntities: true,
+        onTick: async (liveSelf, info): Promise<SteerTickDirective> => {
+          if (liveSelf.position) {
+            lastSelfPos = liveSelf.position;
+          }
+          const tick = await runNavTickSurvivalAndWatch(ctx, state, liveSelf, info.sawEntityEvent);
+          if (tick.kind === "overwhelmed") {
+            overwhelmedVerdict = tick.verdict;
+            return { kind: "stop" };
+          }
+          if (tick.kind === "spotted") {
+            spottedEntity = tick.entity;
+            return { kind: "stop" };
+          }
+          if (tick.kind === "in-stride-action") {
+            return { kind: "in-stride-action" };
+          }
+          // Guard against stray walk-in portals entering PVS mid-leg (e.g. during 300m outdoor
+          // runs or after crossing indoor dungeon rooms).
+          const tickNow = Date.now();
+          if (
+            liveSelf.position &&
+            info.sawEntityEvent &&
+            tickNow - state.runtime.lastPortalCheckAt >= 250
+          ) {
+            state.runtime.lastPortalCheckAt = tickNow;
+            const livePortals = await ctx.client
+              .getEntities(
+                { maxDistance: 60, limit: 50, category: "portal", worldOnly: true },
+                ctx.signal,
+              )
+              .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+            const midDetour = computePortalDetourWaypoint(
+              liveSelf.position,
+              activeTarget,
+              livePortals,
+              {
+                ...(state.cfg.excludePortalGuid !== undefined
+                  ? { excludePortalGuid: state.cfg.excludePortalGuid }
+                  : {}),
+              },
+            );
+            if (midDetour) {
+              portalInterrupt = true;
+              return { kind: "stop" };
+            }
+          }
+          return { kind: "continue" };
+        },
+      },
+    );
+    state.runtime.timing.steerMs += Date.now() - segStartMs;
+
+    if (overwhelmedVerdict) {
+      return finalizeResult(state, {
+        reached: false,
+        reason: "overwhelmed",
+        finalDistance: destDistance(lastSelfPos, state.route.destination, state.route.indoor),
+        overwhelmedVerdict,
+      });
+    }
+    if (spottedEntity) {
+      const hit: LiveApiSchemas["EntitySummary"] = spottedEntity;
+      return finalizeResult(state, {
+        reached: true,
+        reason: "spotted-target",
+        spottedEntity: hit,
+        finalDistance: hit.distanceToSelf ?? null,
+      });
+    }
+    if (portalInterrupt) {
+      state.runtime.consecutiveStucks = 0;
+      continue;
+    }
+    if (steer.outcome === "teleported") {
+      return teleportedResult(state);
+    }
+    if (steer.outcome === "arrived") {
+      state.runtime.consecutiveStucks = 0;
+      if (detour !== null) {
+        // Retire arrived detours so a slightly-shy arrival can never spin or ping-pong.
+        markSpentDetour(detour);
+      }
+      if (!isFinalLeg) continue;
+      const endSelf = await ctx.client.getSelf(ctx.signal);
+      const finalDist = endSelf.position
+        ? destDistance(endSelf.position, state.route.destination, state.route.indoor)
+        : null;
+      if (finalDist === null || finalDist <= Math.max(state.cfg.arrivalDistance + 1.0, 2.5)) {
+        if (advanceDestinationQueue(state)) {
+          avoidDetourPositions.length = 0;
+          continue;
+        }
+        state.route.completedDestinations++;
+        return finalizeResult(state, {
+          reached: true,
+          reason: "arrived",
+          finalDistance: finalDist,
+        });
+      }
+      continue;
+    }
+
+    // Never retry the same failed portal detour waypoint on the next iteration.
+    if (detour !== null) {
+      markSpentDetour(detour);
+    }
+
+    const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+    const afterPos = afterSelf?.position ?? lastSelfPos;
+    const afterDist = destDistance(afterPos, state.route.destination, state.route.indoor);
+    state.runtime.incidents.push({
+      cellId: toUint32(afterPos.landblockId),
+      targetCellId: toUint32(activeTarget.landblockId),
+      kind: steer.outcome === "timed-out" ? "timed-out" : "stuck",
+      detail: steer.stuckDetail?.reason ?? steer.outcome,
+      elapsedMs: Date.now() - segStartMs,
+    });
+    if (++state.runtime.consecutiveStucks >= 2) {
+      return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
+    }
+  }
+
+  const endSelf = await ctx.client.getSelf(ctx.signal);
+  const finalDist = endSelf.position
+    ? destDistance(endSelf.position, state.route.destination, state.route.indoor)
+    : null;
+  return finalizeResult(state, { reached: false, reason: "max-steps", finalDistance: finalDist });
+}
+
+/**
  * Navigate to any `WorldPosition` (indoor, outdoor, or across a building/cave doorway)
- * using `h3d`'s unified `path` preview + continuous streaming `follow-path`
- * steering with lookahead horizon `hot-swap` and optional PVS entity watching.
+ * using `h3d`'s unified `path` preview + continuous streaming `follow-path` (or direct `MoveTo`
+ * noclip steering on TUI clients) with survival reflexes and optional PVS entity watching.
  */
 export async function navigateToPosition(
   ctx: TaskContext,
@@ -1554,7 +1843,9 @@ export async function navigateToPosition(
   }
 
   const indoor = isIndoorLandblock(destination.landblockId);
-  const needsTopology = indoor || isIndoorLandblock(initialSelf.position.landblockId);
+  const needsTopology =
+    !ctx.profile.useDirectNoclipNav &&
+    (indoor || isIndoorLandblock(initialSelf.position.landblockId));
   const state: NavRunState = {
     cfg: {
       topology: needsTopology
@@ -1610,6 +1901,10 @@ export async function navigateToPosition(
       lastStanceCheckAt: 0,
     },
   };
+
+  if (ctx.profile.useDirectNoclipNav) {
+    return navigateDirectNoclip(ctx, state);
+  }
 
   while (state.runtime.steps < state.cfg.maxSteps && !ctx.signal.aborted) {
     await ctx.checkpoint();
@@ -1965,6 +2260,7 @@ export async function navigateToEntity(
       : null;
 
   if (
+    !ctx.profile.useDirectNoclipNav &&
     directDist !== null &&
     directDist <= 18 &&
     initialSelf.position &&
@@ -2107,6 +2403,7 @@ async function tryJumpOntoElevatedPortal(
   ctx: TaskContext,
   portalGuid: number,
 ): Promise<"teleported" | "landed" | "failed"> {
+  if (!ctx.profile.canJump) return "failed";
   const [self, portal] = await Promise.all([
     ctx.client.getSelf(ctx.signal).catch(() => null),
     ctx.client.getEntityDetail(portalGuid, undefined, ctx.signal).catch(() => null),

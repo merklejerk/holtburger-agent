@@ -1,6 +1,8 @@
 node_modules/
 .bot/
 local-tasks/
+local-state/
+local-knowledge/
 dist/
 coverage/
 *.log

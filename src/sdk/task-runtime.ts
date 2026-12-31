@@ -5,6 +5,7 @@ import type {
   WorkerToSupervisorMsg,
 } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
+import type { ClientProfile } from "./client-profile.js";
 import type { StateStore } from "./state.js";
 
 /** Thrown inside a task worker when the supervisor aborts/stops the task. */
@@ -83,6 +84,8 @@ export interface TaskHudHandle {
 export interface TaskContext {
   readonly name: string;
   readonly client: LiveApiClient;
+  /** Canonical client capabilities and movement profile derived once from `/v1/info`. */
+  readonly profile: ClientProfile;
   readonly signal: AbortSignal;
   readonly hud: TaskHudHandle;
   /** Durable scoped JSON state store partitioned by global / world / character. */

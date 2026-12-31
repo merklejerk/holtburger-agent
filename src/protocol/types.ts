@@ -1,4 +1,5 @@
 import type { components } from "../generated/live-api.js";
+import type { ClientProfile } from "../sdk/client-profile.js";
 
 /** Re-export convenient generated OpenAPI schema types under a single namespace. */
 export type LiveApiSchemas = components["schemas"];
@@ -186,6 +187,7 @@ export interface DaemonStatus {
   multiplayer: boolean;
   lifecycle: string;
   characterName: string | null;
+  clientProfile?: ClientProfile | null;
   latestEventSeq: number;
   activeTask: ActiveTaskSummary | null;
   inboxCursor: number;

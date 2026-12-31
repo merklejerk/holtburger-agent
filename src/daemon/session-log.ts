@@ -202,6 +202,8 @@ export interface SessionRecorderOptions {
   rootDir: string;
   apiUrl?: string;
   characterName?: () => string | null;
+  /** Returns false on clients without `h3d.hud` screenshot support (skips `/v1/screenshot` fetches). */
+  canCaptureScreenshots?: () => boolean;
   now?: () => number;
   /** Minimum interval between milestone screenshot captures in milliseconds (default `3_000`). */
   keyframeCooldownMs?: number;
@@ -383,6 +385,7 @@ export class SessionRecorder {
   private readonly sessionsDir: string;
   private readonly apiUrl: string | undefined;
   private readonly getCharacterName: () => string | null;
+  private readonly canCaptureScreenshots: () => boolean;
   private readonly now: () => number;
   private readonly keyframeCooldownMs: number;
 
@@ -410,6 +413,7 @@ export class SessionRecorder {
     this.sessionsDir = path.join(options.rootDir, ".bot", "sessions");
     this.apiUrl = options.apiUrl;
     this.getCharacterName = options.characterName ?? (() => null);
+    this.canCaptureScreenshots = options.canCaptureScreenshots ?? (() => true);
     this.now = options.now ?? (() => Date.now());
     this.keyframeCooldownMs = options.keyframeCooldownMs ?? 3_000;
     this.openSessionFile("auto", false, false);
@@ -475,7 +479,7 @@ export class SessionRecorder {
   }
 
   private async captureKeyframe(tag: string, tMs: number): Promise<string | undefined> {
-    if (!this.keyframes || !this.apiUrl) return undefined;
+    if (!this.keyframes || !this.apiUrl || !this.canCaptureScreenshots()) return undefined;
     const ts = this.now();
     if (ts - this.lastKeyframeAt < this.keyframeCooldownMs) return undefined;
     this.lastKeyframeAt = ts;

@@ -70,6 +70,15 @@ export {
   type ScreenshotResult,
 } from "./client.js";
 export {
+  type ClientProfile,
+  type ClientProfileInfoInput,
+  DEFAULT_NOCLIP_PROFILE,
+  DEFAULT_PHYSICAL_PROFILE,
+  formatMissingHudError,
+  type MovementProfile,
+  resolveClientProfile,
+} from "./client-profile.js";
+export {
   type CombatStyle,
   type CombatTactic,
   type EngageCombatOptions,
@@ -223,6 +232,8 @@ export {
 } from "./loot-rules.js";
 export {
   type BlockedDoorReason,
+  computeOutdoorStepTarget,
+  computePortalDetourWaypoint,
   DEFAULT_DOOR_POLICY,
   DEFAULT_VENDOR_ARRIVAL_DISTANCE_M,
   type DoorPolicy,
@@ -236,13 +247,18 @@ export {
   type NavigateOptions,
   type NavigateResult,
   type NavWatchSpec,
+  NOCLIP_INDOOR_PORTAL_CLEARANCE_M,
+  NOCLIP_OUTDOOR_MAX_STEP_M,
+  NOCLIP_OUTDOOR_PORTAL_CLEARANCE_M,
   navigateToEntity,
   navigateToPosition,
+  type PortalDetourOptions,
   resolveCellFloorPosition,
   resolveDropLandingIndex,
   resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,
+  sampleOutdoorTerrainPosition,
 } from "./nav.js";
 export {
   createEmptyPortalTies,
@@ -274,6 +290,20 @@ export {
   type VitalVelocityConfig,
   VitalVelocityTracker,
 } from "./reflex.js";
+export {
+  ensureServerKnowledgeFile,
+  extractMarkdownHeadings,
+  getServerKnowledgeDir,
+  type InspectServerKnowledgeOptions,
+  inspectServerKnowledge,
+  MAX_SERVER_KNOWLEDGE_DIGEST_BYTES,
+  renderServerKnowledgeTemplate,
+  resolveServerKnowledgePath,
+  type ServerKnowledgeOptions,
+  type ServerKnowledgeSearchHit,
+  type ServerKnowledgeSummary,
+  searchServerKnowledge,
+} from "./server-knowledge.js";
 export {
   distance2d,
   distance3d,
@@ -309,10 +339,12 @@ export {
   type CreateStateStoreOptions,
   createStateStore,
   getDefaultStateDir,
+  resolvePrimaryRepoRoot,
   resolveStateIdentity,
   type StateIdentity,
   type StateScope,
   type StateStore,
+  slugifySegment,
 } from "./state.js";
 export {
   BUILD_NAMESPACE,

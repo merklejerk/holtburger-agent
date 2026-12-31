@@ -1,5 +1,11 @@
 import { vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import { LiveApiError } from "../src/sdk/client.js";
+import {
+  type ClientProfile,
+  DEFAULT_NOCLIP_PROFILE,
+  DEFAULT_PHYSICAL_PROFILE,
+} from "../src/sdk/client-profile.js";
 import {
   assertValidNamespace,
   type StateIdentity,
@@ -7,6 +13,130 @@ import {
   type StateStore,
 } from "../src/sdk/state.js";
 import type { TaskContext } from "../src/sdk/task-runtime.js";
+
+export type ClientProfilePreset = "h3d" | "tui";
+
+/** Return the canonical `ClientProfile` matching a `"h3d"` or `"tui"` test preset. */
+export function profileForPreset(preset: ClientProfilePreset): ClientProfile {
+  return preset === "tui" ? DEFAULT_NOCLIP_PROFILE : DEFAULT_PHYSICAL_PROFILE;
+}
+
+/**
+ * Build a strict preset-aware mock `LiveApiClient` surface.
+ * Under `"tui"`, any call to `h3d.hud` endpoints, `/v1/screenshot`, `jump-to`, or
+ * `walkable-surfaces` with `checkJumpReachable: true` immediately throws `LiveApiError(400, "unsupported_capability")`.
+ */
+export function createStrictMockClient(
+  preset: ClientProfilePreset,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const isTui = preset === "tui";
+  const unsupported = (capability: string) =>
+    Promise.reject(
+      new LiveApiError(
+        400,
+        "unsupported_capability",
+        `client does not support capability '${capability}'`,
+      ),
+    );
+  const baseCommand =
+    typeof overrides.command === "function"
+      ? (overrides.command as (...args: unknown[]) => Promise<unknown>)
+      : vi.fn(async () => ({ accepted: true }));
+  const basePreview =
+    typeof overrides.preview === "function"
+      ? (overrides.preview as (...args: unknown[]) => Promise<unknown>)
+      : vi.fn(async () => ({ kind: "raycast", results: [] }));
+
+  return {
+    getInfo: vi.fn(async () => ({
+      apiVersion: "3.1.0",
+      client: isTui ? "holtburger-cli" : "holtburger-3d",
+      movementPolicy: isTui ? "navigation" : "physical",
+      capabilities: isTui
+        ? [
+            "core.movement",
+            "world.spatial",
+            "content.macro-terrain",
+            "ui.selection",
+            "ui.print",
+            "movement.noclip",
+          ]
+        : [
+            "core.movement",
+            "world.spatial",
+            "content.macro-terrain",
+            "ui.selection",
+            "ui.print",
+            "h3d.hud",
+            "movement.physical",
+          ],
+      lifecycle: "in-world",
+      lifecycleDetail: { kind: "in-world" },
+      worldGeneration: 1,
+      worldName: "TestWorld",
+      accountName: "test",
+      characterGuid: 1,
+      characterName: "TestChar",
+      automationPaused: false,
+      entityCollisionEnabled: !isTui,
+      latestEventSeq: 0,
+    })),
+    getSelf: vi.fn(async () => makeSelfView()),
+    getSelfSheet: vi.fn(async () => null),
+    getEnchantments: vi.fn(async () => ({ instances: [] })),
+    getSpells: vi.fn(async () => []),
+    getWorldCells: vi.fn(async () => ({ cells: [] })),
+    getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+    getEntities: vi.fn(async () => []),
+    getEntityDetail: vi.fn(async () => null),
+    getEquipment: vi.fn(async () => ({ items: [] })),
+    getInventory: vi.fn(async () => ({
+      containers: [],
+      items: [],
+      openWorldContainer: null,
+    })),
+    getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+    getHudBars: vi.fn(async () =>
+      isTui ? unsupported("h3d.hud") : { actionBars: [], spellBars: [] },
+    ),
+    getHudMarkers: vi.fn(async () =>
+      isTui ? unsupported("h3d.hud") : { capacity: 128, markers: [] },
+    ),
+    getScreenshot: vi.fn(async () =>
+      isTui
+        ? unsupported("h3d.hud")
+        : { bytes: new Uint8Array(), contentType: "image/jpeg", camera: null },
+    ),
+    hudSetStatus: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    hudToast: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    hudUpsertMarkers: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    hudClearMarkers: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    hudSetWaypoint: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    hudPlayCue: vi.fn(async () => (isTui ? unsupported("h3d.hud") : { accepted: true })),
+    ...overrides,
+    command: vi.fn(async (...args: unknown[]) => {
+      const cmd = args[0] as { kind?: string } | undefined;
+      if (isTui && cmd?.kind === "jump-to") {
+        return unsupported("movement.physical");
+      }
+      if (isTui && typeof cmd?.kind === "string" && cmd.kind.startsWith("hud-")) {
+        return unsupported("h3d.hud");
+      }
+      return baseCommand(...args);
+    }),
+    preview: vi.fn(async (...args: unknown[]) => {
+      const req = args[0] as { kind?: string; checkJumpReachable?: boolean } | undefined;
+      if (isTui && req?.kind === "jump-to") {
+        return unsupported("movement.physical");
+      }
+      if (isTui && req?.kind === "walkable-surfaces" && req.checkJumpReachable === true) {
+        return unsupported("movement.physical");
+      }
+      return basePreview(...args);
+    }),
+  };
+}
 
 export const IDENTITY_ROT = { w: 1, x: 0, y: 0, z: 0 } as const;
 
@@ -174,6 +304,8 @@ export function createMemoryStateStore(identity: StateIdentity = {}): StateStore
 export function makeTaskContext(options?: {
   signal?: AbortSignal;
   client?: Record<string, unknown>;
+  profile?: ClientProfile;
+  preset?: ClientProfilePreset;
   state?: StateStore;
   escalate?: ReturnType<typeof vi.fn>;
   setProgress?: ReturnType<typeof vi.fn>;
@@ -184,8 +316,23 @@ export function makeTaskContext(options?: {
   const escalate = options?.escalate ?? vi.fn();
   const setProgress = options?.setProgress ?? vi.fn();
   const state = options?.state ?? createMemoryStateStore();
+  const profile =
+    options?.profile ??
+    (options?.preset ? profileForPreset(options.preset) : DEFAULT_PHYSICAL_PROFILE);
+  const client = options?.preset
+    ? createStrictMockClient(options.preset, options.client)
+    : {
+        getSelf: vi.fn(async () => makeSelfView()),
+        getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+        getEntities: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        command: vi.fn(async () => ({ accepted: true })),
+        ...options?.client,
+      };
   return {
     name: "test",
+    profile,
     signal: options?.signal ?? new AbortController().signal,
     state,
     escalate,
@@ -197,15 +344,7 @@ export function makeTaskContext(options?: {
     },
     sayLocal: vi.fn(async () => {}),
     sayFellowship: vi.fn(async () => {}),
-    client: {
-      getSelf: vi.fn(async () => makeSelfView()),
-      getCombat: vi.fn(async () => ({ recentAttackers: [] })),
-      getEntities: vi.fn(async () => []),
-      getEquipment: vi.fn(async () => ({ items: [] })),
-      getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
-      command: vi.fn(async () => ({ accepted: true })),
-      ...options?.client,
-    },
+    client,
     checkpoint: async () => ({ resumedFromPause: false }),
     sleep: async () => {},
   } as unknown as TaskContext & {

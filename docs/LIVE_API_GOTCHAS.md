@@ -31,6 +31,20 @@ On-demand reference for raw `./bot cmd '<ApiCommand JSON>'`, vendor trading, inv
 - **`recall`:** `{"kind":"recall","destination":"lifestone"}` (or `"marketplace"`, `"house"`, etc. — **never `./bot server-cmd /lifestone`**, recalls are client opcodes, not server `@`-commands; out-of-combat travel only — ~15s root!).
 - **`GET /v1/entities`:** Pass `worldOnly=true` on world scans (excludes contained items, wielded gear, physics-attached child gear, and in-flight missiles before `limit` truncation). In dense hubs (e.g., Town Network), also pass `category=portal` (singular) and `limit=200`.
 
+## Client Profiles (`h3d` vs. TUI `noclip` Mechanics)
+
+Always inspect `snapshot.clientProfile` (derived once from `GET /v1/info` `movementPolicy` + `capabilities` in `src/sdk/client-profile.ts`; never sniff client names directly):
+
+- **`h3d` (`movement: "physical"`, `hud: true`, `canJump: true`):** Full 3D swept collision, closed-door blocking, edge protection (`>= 1.2m` drops require `jump-to`), `preview path` + `FollowPath`, `h3d.hud` panels/markers/bars, and `GET /v1/screenshot`.
+- **TUI (`movement: "noclip"`, `hud: false`, `canJump: false`):**
+  - **What TUI bypasses:** Closed, key-locked, pick-locked, and lever-locked doors; dynamic entity bodies/crowds; steep slopes; edge drops; jump puzzles; and walls between valid rooms. `nav.ts` uses direct `steer move-to` on TUI (zero `preview path` calls, so gravity-free movement never hits `StartOffMesh`), slicing >300m outdoor runs via `preview outdoor-coords` and sidestepping visible stray portals automatically.
+  - **How TUI movement works under the hood:** Linear 3D interpolation ignores geometry/doors/entities, **committing positions to the server only when inside a valid EnvCell or outdoor landblock**. While traversing solid rock/void between rooms, your authoritative pose stays frozen on the departure side until re-entry (core extends `stuck_timeout` to `15s` in voids). Always target a real valid point (an entity's `position` or a room's `floorPoint` from `/v1/world/cells`).
+  - **What ACE server STILL enforces on TUI:**
+    - **Locked chests/containers:** Still require keys or lockpicking from a valid floor pose beside the chest (`--then open`).
+    - **Combat LoS:** Walls and closed doors STILL block arrows and spells on the server — keep `includeDynamicDoors: true` on combat raycasts, and walk _through_ the closed door to establish real LoS!
+    - **Entity interaction & stray portals:** You must be in a valid committed cell within use range to `use-entity`/loot/give, and avoid walking through unrelated walk-in portals.
+  - **Unavailable / gated on TUI (`hud: false`, `canJump: false`):** `./bot screenshot`, `./bot hud ...`, and `./bot loadout import-bars` require `h3d.hud` and are unavailable on TUI (use `./bot loadout add-equipped` / `add <guid>` instead). The harness also sets `canJump: false` so `travel` uses direct noclip instead of jump-chain planning.
+
 ## Server / Admin Commands
 
 Send ACE server chat commands via `./bot server-cmd "<command>"`, `ctx.client.serverCommand("<command>")`, or `{"kind":"chat","action":{"kind":"server-command","command":"..."}}` (accepts `/cmd`, `@cmd`, or bare `cmd` and normalizes to `@cmd`, keeping `say` literal local speech). Only use admin commands (`teledungeon 01D7`, `teleloc 0x019A0239 30.0 -54.7 -30.0`, `erasequest <stamp>`) when the user explicitly permits them (e.g., diagnostic repros or post-run debugging—never to bypass normal gameplay).

@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertValidNamespace, createStateStore, getDefaultStateDir } from "../src/sdk/state.js";
+import {
+  assertValidNamespace,
+  createStateStore,
+  getDefaultStateDir,
+  resolvePrimaryRepoRoot,
+} from "../src/sdk/state.js";
 
 describe("persistent scoped state store", () => {
   const tempDirs: string[] = [];
@@ -19,21 +24,16 @@ describe("persistent scoped state store", () => {
     return dir;
   }
 
-  it("resolves OS-idiomatic default state directories and respects HOLTBURGER_STATE_DIR", () => {
-    expect(getDefaultStateDir({ HOLTBURGER_STATE_DIR: "/custom/state" }, "linux", "/home/u")).toBe(
+  it("resolves repo-local local-state/ by default, unwraps .bot/sre-worktree, and honors HOLTBURGER_STATE_DIR", () => {
+    expect(getDefaultStateDir({ HOLTBURGER_STATE_DIR: "/custom/state" }, "/repo")).toBe(
       path.resolve("/custom/state"),
     );
-    expect(getDefaultStateDir({ XDG_DATA_HOME: "/xdg/data" }, "linux", "/home/u")).toBe(
-      path.join("/xdg/data", "holtburger-agent"),
+    expect(getDefaultStateDir({}, "/repo")).toBe(path.join(path.resolve("/repo"), "local-state"));
+    expect(getDefaultStateDir({}, path.join("/repo", ".bot", "sre-worktree"))).toBe(
+      path.join(path.resolve("/repo"), "local-state"),
     );
-    expect(getDefaultStateDir({}, "linux", "/home/u")).toBe(
-      path.join("/home/u", ".local", "share", "holtburger-agent"),
-    );
-    expect(getDefaultStateDir({}, "darwin", "/Users/u")).toBe(
-      path.join("/Users/u", "Library", "Application Support", "holtburger-agent"),
-    );
-    expect(getDefaultStateDir({ LOCALAPPDATA: "C:/Users/u/AppData/Local" }, "win32", "C:/u")).toBe(
-      path.join("C:/Users/u/AppData/Local", "holtburger-agent"),
+    expect(resolvePrimaryRepoRoot(path.join("/repo", ".bot", "sre-worktree"))).toBe(
+      path.resolve("/repo"),
     );
   });
 

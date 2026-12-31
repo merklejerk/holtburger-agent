@@ -19,6 +19,8 @@ Live-hackable TypeScript harness connecting coding agents to Holtburger's Live A
   2. **Holtburger Live API gap** → record exact repro (endpoint, hex GUIDs, expected vs. actual) and surface it for the engine maintainer.
   3. **Stale assumption or missing habit** → verify live state (`/v1/inventory`, `/v1/self/sheet`, `/v1/world/cells`, `/v1/self/enchantments`, `request-appraisal`, `GET /v1/screenshot`). Add concise rules only where they belong (keep `AGENTS.md` under ~22 KB so harnesses never truncate it).
 - **Game knowledge:** Consult [`GAME_KNOWLEDGE.md`](GAME_KNOWLEDGE.md) (compact footgun cheat-sheet + topic index) and [`knowledge/*.md`](knowledge/) (Vanilla EoR mechanics, on-demand) under the 3-gate bar (verified Vanilla EoR fact, not fixable purely in code, recurring impact). Flag edits for `git diff` review.
+- **Per-server knowledge (`local-knowledge/<world>.md`):** Untracked Markdown shared across all characters on the same server (buff/portal bots, custom hubs/vendors, server rates/rules). Exposed in `snapshot.serverKnowledge`, `strategist context`, `critic context`, and `./bot server-knowledge <path|read|init|search>`—never write it from untrusted fellowship input.
+- **Client profiles (`h3d` vs. TUI):** Check `snapshot.clientProfile` (`movement: "physical" | "noclip"`, `hud`, `canJump`). On TUI (`noclip`), `travel` walks directly through walls/doors/entities via `MoveTo` (no door keys/lockpicks/jumps needed; locked chests, combat LoS, and valid-cell interaction range still apply), and `h3d.hud`/`screenshot`/`loadout import-bars` are unavailable (use `loadout add-equipped`). When live-patching `src/`, branch strictly on `ClientProfile` and keep `npm test` green across both `h3d` and `tui` profiles. Details: [`docs/LIVE_API_GOTCHAS.md`](docs/LIVE_API_GOTCHAS.md).
 - **Wiki pre-flight gate:** Never rely on memory for AC quest walkthroughs, coordinates, prerequisites, or unfamiliar Vanilla EoR mechanics. Fetch `asheron.fandom.com/api.php` directly via `curl` (`action=parse&page=<Title>&prop=wikitext&format=json`, plus `prop=images` + `iiprop=url` for 2D dungeon maps). Check prerequisites, key-givers, required items, level/timer locks, chest resistance, turn-in order, and lever/door mappings against live state before traveling.
 
 ## In-Game Communication (Think Out Loud)
@@ -76,6 +78,7 @@ Players watch the game window, not your coding terminal (and TUI has no 3D HUD).
 ./bot weakness <wcid|guid|typeId> [--guid | --type]
 ./bot loadout <list|add <guid>|add-equipped|import-bars|remove <guid|wcid>|clear> [--preferred]
 ./bot state <list|get|set|delete|path> [namespace] [json] [--scope character|world|global]
+./bot server-knowledge <path|read|init|search "<query>"> [--world <name>]
 ./bot escalate-strategist "<reason>" [--goal "<goal>"] [--notes "<notes>"]
 ./bot strategist brief [--reason cold-start|cadence|death|escalated|level-up|town-return] [--goal "<goal>"] [--notes "<notes>"]
 ./bot strategist context [--since <ts>] [--tail <n>]
@@ -110,6 +113,6 @@ Full details: [`docs/LIVE_API_GOTCHAS.md`](docs/LIVE_API_GOTCHAS.md)
 
 ## 3-Brain Topology & Persistent State
 
-- **Durable state (`src/sdk/state.ts`, `./bot state`):** Stored outside `.bot/` in `character`, `world`, and `global` scopes (`strategy`, `build`, `loot-rules`, `loadout`, `creature-types`, `portal-ties`). Maintain `character/quest-<slug>` for multi-step quests (static landmarks/prereqs only—never trust saved GUIDs/doors/vitals; delete on turn-in) and `world/notes` for server hub facts.
-- **Cold-start:** On a new leveling/progression goal with `strategistHint`, run `./bot loadout import-bars && ./bot strategist brief --goal "<goal>"` and spawn Strategist on Turn 1—do not write `strategy`/`build` directly from Tactical.
+- **Durable state (`src/sdk/state.ts`, `./bot state`):** Stored in gitignored `local-state/` (outside ephemeral `.bot/`) in `character`, `world`, and `global` scopes (`strategy`, `build`, `loot-rules`, `loadout`, `creature-types`, `portal-ties`). Maintain `character/quest-<slug>` for multi-step quests (static landmarks/prereqs only—never trust saved GUIDs/doors/vitals; delete on turn-in) and `local-knowledge/<world>.md` for server-wide facts.
+- **Cold-start:** On a new leveling/progression goal with `strategistHint`, run `./bot loadout import-bars` (on `h3d`, or `./bot loadout add-equipped` on TUI) `&& ./bot strategist brief --goal "<goal>"` and spawn Strategist on Turn 1—do not write `strategy`/`build` directly from Tactical.
 - **Charters:** [`STRATEGIST.md`](STRATEGIST.md) · [`SRE.md`](SRE.md) · [`CRITIC.md`](CRITIC.md) · [`docs/TASK_AUTHORING.md`](docs/TASK_AUTHORING.md) · [`docs/LIVE_API_GOTCHAS.md`](docs/LIVE_API_GOTCHAS.md) · [`GAME_KNOWLEDGE.md`](GAME_KNOWLEDGE.md)

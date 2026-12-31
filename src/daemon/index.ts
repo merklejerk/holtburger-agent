@@ -9,6 +9,7 @@ import {
   readSessionJsonlEvents,
 } from "../sdk/audit-session.js";
 import { LiveApiClient } from "../sdk/client.js";
+import { resolveClientProfile } from "../sdk/client-profile.js";
 import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat-threats.js";
 import {
   buildCriticBrief,
@@ -115,6 +116,7 @@ async function main(): Promise<void> {
     rootDir,
     apiUrl,
     characterName: () => bridge?.self?.name ?? bridge?.info?.characterName ?? null,
+    canCaptureScreenshots: () => (bridge?.info ? resolveClientProfile(bridge.info).hud : false),
   });
 
   const streamEmotes = createStreamEmoteController({

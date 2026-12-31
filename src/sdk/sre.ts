@@ -8,8 +8,8 @@ export type { DaemonStalenessInfo };
 
 /** Fixed gitignored path for the single reusable SRE worktree (zero branch sprawl). */
 export const SRE_WORKTREE_REL_PATH = path.join(".bot", "sre-worktree");
-/** Durable ledger of verified `h3d` API / navmesh repros maintained by SRE. */
-export const SRE_REPROS_REL_PATH = path.join(".bot", "h3d-repros.json");
+/** Durable ledger of verified Live API / client repros maintained by SRE. */
+export const SRE_REPROS_REL_PATH = path.join(".bot", "client-repros.json");
 /** Default passive background SRE check-in cadence when env var is unset (35 min). */
 export const DEFAULT_SRE_CADENCE_MS = 35 * 60_000;
 
@@ -56,16 +56,16 @@ export function buildSreBrief(input: SreBriefInput): string {
     "1. Read `SRE.md` for your exact engineering & knowledge-curation charter.",
     "2. Run `./bot sre context" +
       (input.lastReviewedTs > 0 ? ` --since ${input.lastReviewedTs}` : "") +
-      "` to inspect the deterministic `sessionDigest`, chronological `timeline`, `openCriticFindings`, and existing `h3dRepros` ledger.",
+      "` to inspect the deterministic `sessionDigest`, chronological `timeline`, `openCriticFindings`, `clientProfile`, and existing `clientRepros` ledger.",
     '3. Evaluate EVERY open item in `openCriticFindings` and close it via `./bot critic resolve <id> --status addressed|dismissed --by sre --note "..."` once verified/fixed.',
     "4. Diagnose root causes AND spot-check the `timeline` for operational friction empirically (check code + targeted raw JSONL lines around repro/`evidenceTs` timestamps — never guess).",
     "5. Classify each issue by layer:",
-    "   - Harness bug (`src/sdk/`, `src/tasks/`, `src/daemon/`, `test/`): patch cleanly inside the worktree.",
+    "   - Harness bug (`src/sdk/`, `src/tasks/`, `src/daemon/`, `test/`): patch cleanly inside the worktree (keep both `h3d` and `tui` profiles green in `npm test`; branch only on `ClientProfile`).",
     "   - Operational habit / missing guard: tighten `snapshot` warnings, default guards, or a 1-line `AGENTS.md` rule (report suggested live `loot-rules` tweaks for Tactical/Strategist).",
-    "   - Confirmed `h3d` Live API / navmesh bug: record a crisp repro in `.bot/h3d-repros.json` (in the main repo root, or return the JSON entry for Tactical).",
+    '   - Confirmed client Live API / navmesh bug: record a crisp repro in `.bot/client-repros.json` with `client: "h3d" | "tui"` (in the main repo root, or return the JSON entry for Tactical).',
     "   - Stale doc / recurring Vanilla EoR footgun: update `knowledge/*.md` / `GAME_KNOWLEDGE.md` only if it passes the 3-gate bar.",
     `6. Run \`npm run typecheck && npm run lint && npm test\` inside \`${input.worktreePath}\` and ensure 0 errors/warnings.`,
-    "7. Return: root cause(s), exact files changed in the worktree, resolved Critic findings, test summary, whether `src/daemon/` changed (needs detach/reattach), and any new `h3d` repro entries. Tell Tactical to run `./bot sre apply` when ready.",
+    "7. Return: root cause(s), exact files changed in the worktree, resolved Critic findings, test summary, whether `src/daemon/` changed (needs detach/reattach), and any new client repro entries. Tell Tactical to run `./bot sre apply` when ready.",
   );
   return lines.join("\n");
 }
@@ -288,43 +288,58 @@ export function checkDaemonStaleness(rootDir: string, startedAtMs: number): Daem
   };
 }
 
-export const H3D_REPRO_STATUSES = ["open", "fixed", "harness-side"] as const;
-export type H3dReproStatus = (typeof H3D_REPRO_STATUSES)[number];
+export const CLIENT_REPRO_STATUSES = ["open", "fixed", "harness-side"] as const;
+export type ClientReproStatus = (typeof CLIENT_REPRO_STATUSES)[number];
+export const CLIENT_REPRO_CLIENTS = ["h3d", "tui"] as const;
+export type ClientReproClient = (typeof CLIENT_REPRO_CLIENTS)[number];
 
-export interface H3dReproEntry {
+export interface ClientReproEntry {
   id: string;
   recordedAt: string;
+  client?: ClientReproClient;
   summary: string;
   endpoint?: string;
   cellId?: string;
   entityGuid?: string;
   expected?: string;
   actual?: string;
-  status: H3dReproStatus;
+  status: ClientReproStatus;
 }
 
-/** Validate and normalize a raw `h3d` repro ledger entry. */
-export function parseH3dReproEntry(raw: unknown, nowIso?: string): H3dReproEntry {
+/** Validate and normalize a raw client Live API repro ledger entry. */
+export function parseClientReproEntry(raw: unknown, nowIso?: string): ClientReproEntry {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("h3d repro entry must be a JSON object.");
+    throw new Error("Client repro entry must be a JSON object.");
   }
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" ? obj.id.trim() : "";
   if (!id) {
-    throw new Error('h3d repro entry requires a non-empty string "id".');
+    throw new Error('Client repro entry requires a non-empty string "id".');
   }
   const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
   if (!summary) {
-    throw new Error(`h3d repro entry "${id}" requires a non-empty string "summary".`);
+    throw new Error(`Client repro entry "${id}" requires a non-empty string "summary".`);
   }
   const rawStatus = obj.status ?? "open";
   if (
     typeof rawStatus !== "string" ||
-    !(H3D_REPRO_STATUSES as readonly string[]).includes(rawStatus)
+    !(CLIENT_REPRO_STATUSES as readonly string[]).includes(rawStatus)
   ) {
     throw new Error(
-      `h3d repro entry "${id}" has invalid "status" (${String(rawStatus)}); expected ${H3D_REPRO_STATUSES.join(", ")}.`,
+      `Client repro entry "${id}" has invalid "status" (${String(rawStatus)}); expected ${CLIENT_REPRO_STATUSES.join(", ")}.`,
     );
+  }
+  let client: ClientReproClient | undefined;
+  if (obj.client !== undefined && obj.client !== null) {
+    if (
+      typeof obj.client !== "string" ||
+      !(CLIENT_REPRO_CLIENTS as readonly string[]).includes(obj.client)
+    ) {
+      throw new Error(
+        `Client repro entry "${id}" has invalid "client" (${String(obj.client)}); expected ${CLIENT_REPRO_CLIENTS.join(", ")}.`,
+      );
+    }
+    client = obj.client as ClientReproClient;
   }
   const recordedAt =
     typeof obj.recordedAt === "string" && obj.recordedAt.trim().length > 0
@@ -340,18 +355,19 @@ export function parseH3dReproEntry(raw: unknown, nowIso?: string): H3dReproEntry
   return {
     id,
     recordedAt,
+    ...(client ? { client } : {}),
     summary,
     ...(endpoint ? { endpoint } : {}),
     ...(cellId ? { cellId } : {}),
     ...(entityGuid ? { entityGuid } : {}),
     ...(expected ? { expected } : {}),
     ...(actual ? { actual } : {}),
-    status: rawStatus as H3dReproStatus,
+    status: rawStatus as ClientReproStatus,
   };
 }
 
-/** Load `.bot/h3d-repros.json`, returning `[]` only when absent and failing loudly on corrupt JSON. */
-export function loadH3dRepros(rootDir: string): H3dReproEntry[] {
+/** Load `.bot/client-repros.json`, returning `[]` only when absent and failing loudly on corrupt JSON. */
+export function loadClientRepros(rootDir: string): ClientReproEntry[] {
   const filePath = path.join(rootDir, SRE_REPROS_REL_PATH);
   let raw: string;
   try {
@@ -367,18 +383,21 @@ export function loadH3dRepros(rootDir: string): H3dReproEntry[] {
     parsed = JSON.parse(raw);
   } catch (err) {
     throw new Error(
-      `Corrupt h3d repro ledger at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      `Corrupt client repro ledger at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
   if (!Array.isArray(parsed)) {
-    throw new Error(`Invalid h3d repro ledger at ${filePath}: expected a JSON array.`);
+    throw new Error(`Invalid client repro ledger at ${filePath}: expected a JSON array.`);
   }
-  return parsed.map((entry) => parseH3dReproEntry(entry));
+  return parsed.map((entry) => parseClientReproEntry(entry));
 }
 
-export function upsertH3dRepro(rootDir: string, entryInput: H3dReproEntry): H3dReproEntry[] {
-  const entry = parseH3dReproEntry(entryInput);
-  const existing = loadH3dRepros(rootDir);
+export function upsertClientRepro(
+  rootDir: string,
+  entryInput: ClientReproEntry,
+): ClientReproEntry[] {
+  const entry = parseClientReproEntry(entryInput);
+  const existing = loadClientRepros(rootDir);
   const idx = existing.findIndex((e) => e.id === entry.id);
   if (idx >= 0) {
     existing[idx] = entry;

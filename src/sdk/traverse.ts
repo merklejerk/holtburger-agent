@@ -983,8 +983,9 @@ export async function traverse(
       }
     }
 
+    const navTag = ctx.profile.useDirectNoclipNav ? "noclip" : `doors:${policy.doors}`;
     ctx.hud.setProgress([
-      `- [ ] Traversing to **${options.goalLabel}** [combat:${policy.combat} | doors:${policy.doors}]`,
+      `- [ ] Traversing to **${options.goalLabel}** [combat:${policy.combat} | ${navTag}]`,
     ]);
 
     const excludedClearGuids = activeExcludedClearGuids(Date.now());

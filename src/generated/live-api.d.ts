@@ -2224,6 +2224,8 @@ export interface components {
             lifecycle: components["schemas"]["LifecyclePhase"];
             /** @description Full tagged lifecycle payload carrying phase-specific metadata (e.g. character slots or portal cause). */
             lifecycleDetail: components["schemas"]["LifecyclePhaseView"];
+            /** @description Core movement composition policy (`"physical"` for 3D swept collision/jumps, `"navigation"` for reduced point-containment noclip). */
+            movementPolicy: components["schemas"]["MovementPolicyView"];
             /**
              * @description Deterministic 16-hex-char fingerprint of the canonicalized OpenAPI 3.1 contract
              *      (matches `GET /v1/openapi.json`'s `ETag`). Changes automatically whenever any route,
@@ -3840,6 +3842,11 @@ export interface components {
             wcid?: number | null;
             wielder?: components["schemas"]["Guid"] | null;
         };
+        /**
+         * @description Intentionally omits `deny_unknown_fields` because `HudLoadoutBinding` (`GET /v1/hud/bars`)
+         *      carries extra display fields (`slots`, `name`) that callers are documented to pass straight
+         *      through into `apply-equipment-set`. Both `item` and `equipMask` are required with no defaults.
+         */
         EquipmentBindingSpec: {
             /**
              * Format: uint32
@@ -5429,6 +5436,8 @@ export interface components {
             /** Format: uint64 */
             timestampMs: number;
         };
+        /** @description Core movement composition policy advertised by `GET /v1/info`. */
+        MovementPolicyView: "physical" | "navigation";
         /**
          * @description Flattened object appraisal payload returned on `request-appraisal` / `AppraisalCompleted`.
          *
@@ -5451,11 +5460,15 @@ export interface components {
             outdoorCoords: components["schemas"]["OutdoorCoordsView"];
             /**
              * @description Canonical outdoor `WorldPosition` (on `coords -> position` conversion, `coords.z` is sampled
-             *      from resident terrain when `terrainResident` is `true`, otherwise `0.0`; on `position -> coords`,
-             *      preserves the caller's `coords.z`).
+             *      from resident terrain when `terrainResident` is `true`, or from the static terrain catalog
+             *      when non-resident, falling back to `0.0` only if no terrain source is available; on
+             *      `position -> coords`, preserves the caller's `coords.z`).
              */
             position: components["schemas"]["WorldPosition"];
-            /** @description `true` when `coords` was resolved against resident terrain and `position.coords.z` was sampled. */
+            /**
+             * @description `true` when `coords` was resolved against resident terrain (`false` when sampled from the
+             *      static terrain catalog or unavailable).
+             */
             terrainResident: boolean;
         };
         /** @description Outdoor AC map coordinates corresponding to an outdoor `WorldPosition`. */
@@ -6034,15 +6047,21 @@ export interface components {
             wideAdditiveRounded: number;
             wideModifiers: components["schemas"]["ModifierContributionView"][];
         };
-        /** @description Static skill metadata from `SkillTable`. */
+        /** @description Static skill metadata from `SkillTable` with retail EoR credit costs. */
         SkillDefinitionView: {
             description: string;
             /** Format: uint32 */
             id: number;
             name: string;
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description Skill credit cost to upgrade from Trained to Specialized.
+             */
             specializedCost: number;
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
+             */
             trainedCost: number;
         };
         /** @description Outcome of an authored skill formula evaluation. */
@@ -6079,11 +6098,17 @@ export interface components {
             /** Format: uint32 */
             ranks: number;
             skillType: components["schemas"]["SkillType"];
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Skill credit cost to upgrade from Trained to Specialized.
+             */
             specializedCost: number;
             /** Format: uint32 */
             spentXp: number;
-            /** Format: uint32 */
+            /**
+             * Format: uint32
+             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
+             */
             trainedCost: number;
             training: components["schemas"]["TrainingLevel"];
         };

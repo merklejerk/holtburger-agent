@@ -626,6 +626,9 @@ export async function planJumpChain(
   goal: JumpGoal,
   options: PlanJumpChainOptions = {},
 ): Promise<JumpChainPlan | null> {
+  if (!ctx.profile.canJump) {
+    return null;
+  }
   const maxHops = options.maxHops ?? 12;
   const maxPreviews = options.maxPreviews ?? 120;
   const clearanceRadius = options.clearanceRadius ?? DEFAULT_SURFACE_CLEARANCE_M;
@@ -966,6 +969,9 @@ export async function executeJumpChain(
   goal: JumpGoal,
   options: ExecuteJumpChainOptions = {},
 ): Promise<JumpClimbResult> {
+  if (!ctx.profile.canJump) {
+    return { reached: false, hopsExecuted: 0, attempts: 0, reason: "no-path" };
+  }
   const maxAttempts = options.maxAttempts ?? 3;
   const survivalConfig = options.survivalConfig ?? DEFAULT_SURVIVAL_CONFIG;
   const goalLabel =

@@ -9,12 +9,12 @@ import {
   checkDaemonStaleness,
   DEFAULT_SRE_CADENCE_MS,
   getSreWorktreeStatus,
-  loadH3dRepros,
-  parseH3dReproEntry,
+  loadClientRepros,
+  parseClientReproEntry,
   resolveSreCadenceMs,
   SRE_REPROS_REL_PATH,
   syncSreWorktree,
-  upsertH3dRepro,
+  upsertClientRepro,
 } from "../src/sdk/sre.js";
 
 const tempDirs: string[] = [];
@@ -117,35 +117,41 @@ describe("sre helpers", () => {
     expect(getSreWorktreeStatus(repo).untrackedFiles).toEqual([]);
   });
 
-  it("detects stale daemon boot times and persists h3d repro entries", () => {
+  it("detects stale daemon boot times and persists client repro entries", () => {
     const repo = makeTempRepo();
     const past = Date.now() - 60_000;
     const future = Date.now() + 60_000;
     expect(checkDaemonStaleness(repo, past).stale).toBe(true);
     expect(checkDaemonStaleness(repo, future).stale).toBe(false);
 
-    upsertH3dRepro(repo, {
+    upsertClientRepro(repo, {
       id: "renald-nav",
       recordedAt: "2026-12-29T22:00:00Z",
+      client: "h3d",
       summary: "node-budget-exceeded to 0xA9B40141",
       cellId: "0xA9B40141",
       status: "open",
     });
-    expect(loadH3dRepros(repo)).toHaveLength(1);
-    upsertH3dRepro(repo, {
+    expect(loadClientRepros(repo)).toHaveLength(1);
+    upsertClientRepro(repo, {
       id: "renald-nav",
       recordedAt: "2026-12-29T22:05:00Z",
+      client: "tui",
       summary: "node-budget-exceeded to 0xA9B40141",
       cellId: "0xA9B40141",
       status: "fixed",
     });
-    expect(loadH3dRepros(repo)[0]?.status).toBe("fixed");
+    expect(loadClientRepros(repo)[0]?.status).toBe("fixed");
+    expect(loadClientRepros(repo)[0]?.client).toBe("tui");
 
-    // Rejects invalid status loudly and never silently wipes a corrupt ledger.
-    expect(() => parseH3dReproEntry({ id: "bad", summary: "bad status", status: "bogus" })).toThrow(
-      /invalid "status"/i,
-    );
+    // Rejects invalid status/client loudly and never silently wipes a corrupt ledger.
+    expect(() =>
+      parseClientReproEntry({ id: "bad", summary: "bad status", status: "bogus" }),
+    ).toThrow(/invalid "status"/i);
+    expect(() =>
+      parseClientReproEntry({ id: "bad2", summary: "bad client", client: "web" }),
+    ).toThrow(/invalid "client"/i);
     fs.writeFileSync(path.join(repo, SRE_REPROS_REL_PATH), "{corrupt json", "utf8");
-    expect(() => loadH3dRepros(repo)).toThrow(/Corrupt h3d repro ledger/i);
+    expect(() => loadClientRepros(repo)).toThrow(/Corrupt client repro ledger/i);
   });
 });

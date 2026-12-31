@@ -21,6 +21,7 @@ import {
 import { buildSessionDigest, readSessionJsonlEvents } from "../sdk/audit-session.js";
 import { buildSessionTimeline } from "../sdk/audit-timeline.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import { resolveClientProfile } from "../sdk/client-profile.js";
 import {
   buildCriticBrief,
   type CriticFinding,
@@ -41,13 +42,14 @@ import {
   PORTAL_TIE_SPELL_SLOTS,
   recordPortalTie,
 } from "../sdk/portal-ties.js";
+import { inspectServerKnowledge } from "../sdk/server-knowledge.js";
 import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
 import {
   buildSreBrief,
   checkDaemonStaleness,
   getSreWorktreeStatus,
   isSreTriggerReason,
-  loadH3dRepros,
+  loadClientRepros,
   type SreTriggerReason,
   syncSreWorktree,
 } from "../sdk/sre.js";
@@ -192,6 +194,7 @@ function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
     multiplayer: deps.supervisor.multiplayer,
     lifecycle: deps.bridge.info?.lifecycle ?? "unknown",
     characterName: deps.bridge.info?.characterName ?? null,
+    clientProfile: deps.bridge.info ? resolveClientProfile(deps.bridge.info) : null,
     latestEventSeq: deps.bridge.latestEventSeq,
     activeTask: deps.supervisor.activeTask,
     inboxCursor: deps.inbox.cursor,
@@ -402,9 +405,12 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     };
   });
 
-  const stateStore = createStateStore({
-    identity: resolveDaemonIdentity(info, null, self),
-  });
+  const identity = resolveDaemonIdentity(info, null, self);
+  const stateStore = createStateStore({ identity });
+  const serverKnowledge = inspectServerKnowledge(
+    identity.worldName,
+    deps.rootDir ? { repoRoot: deps.rootDir } : undefined,
+  );
   const activeStrategy = tryLoadStrategyDocument(stateStore);
   const activeBuild = tryLoadBuildDocument(stateStore);
   const portalTies = loadPortalTies(stateStore);
@@ -413,6 +419,9 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
 
   const snapshot: Record<string, unknown> = {
     lifecycle: info.lifecycle,
+    clientProfile: resolveClientProfile(info),
+    worldName: identity.worldName ?? null,
+    ...(serverKnowledge ? { serverKnowledge } : {}),
     automationPaused: info.automationPaused,
     mode: deps.supervisor.mode,
     pauseReasons: deps.supervisor.getPauseReasons(),
@@ -1023,6 +1032,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
 
       if (pathname === "/daemon/strategist-context" && method === "GET") {
         const {
+          info,
           self,
           sheet,
           equipment,
@@ -1093,14 +1103,10 @@ export function createDaemonServer(deps: DaemonServerDeps): {
             }
           }
         }
-        let worldNotes: unknown = null;
-        if (store.hasScope("world")) {
-          try {
-            worldNotes = store.get("world", "notes");
-          } catch {
-            worldNotes = null;
-          }
-        }
+        const serverKnowledge = inspectServerKnowledge(identity.worldName, {
+          includeContent: true,
+          ...(deps.rootDir ? { repoRoot: deps.rootDir } : {}),
+        });
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
         const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
         const sessionDigest = buildSessionDigest(
@@ -1144,6 +1150,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
 
         sendJson(res, 200, {
           identity,
+          clientProfile: resolveClientProfile(info ?? deps.bridge.info),
           sessionFile,
           recentSessionFiles,
           traceFile,
@@ -1152,7 +1159,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           build,
           lootRules,
           quests,
-          worldNotes,
+          serverKnowledge,
           loadoutDigest,
           progressionDigest,
           sessionDigest,
@@ -1190,8 +1197,15 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const sessionDigest = buildSessionDigest(sreEvents, sinceTs);
         const timeline = buildSessionTimeline(sreEvents, sinceTs);
         const rootDir = deps.rootDir ?? process.cwd();
+        const info = deps.bridge.info ?? (await deps.client.getInfo().catch(() => null));
+        const clientProfile = info ? resolveClientProfile(info) : null;
+        const worldName = info?.worldName ?? null;
+        const serverKnowledge = inspectServerKnowledge(worldName, { repoRoot: rootDir });
         const openCriticFindings = filterOpenFindingsForOwner(loadCriticFindings(rootDir), "sre");
         sendJson(res, 200, {
+          clientProfile,
+          worldName,
+          serverKnowledge,
           sessionFile,
           recentSessionFiles,
           sessionDigest,
@@ -1199,7 +1213,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           openCriticFindings,
           worktree: getSreWorktreeStatus(rootDir),
           staleness: checkDaemonStaleness(rootDir, deps.startedAt),
-          h3dRepros: loadH3dRepros(rootDir),
+          clientRepros: loadClientRepros(rootDir),
         });
         return;
       }
@@ -1266,8 +1280,16 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       if (pathname === "/daemon/critic-context" && method === "GET") {
         const sinceRaw = Number(parsedUrl.searchParams.get("since") ?? "0");
         const sinceTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
-        const { self, sheet, enchantments, inventory, knownSpells, identity, equipmentDetails } =
-          await fetchCachedAuditState(deps);
+        const {
+          info,
+          self,
+          sheet,
+          enchantments,
+          inventory,
+          knownSpells,
+          identity,
+          equipmentDetails,
+        } = await fetchCachedAuditState(deps);
         const store = createStateStore({ identity });
         const strategy = tryLoadStrategyDocument(store);
         const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
@@ -1293,11 +1315,14 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           sessionDigest,
         });
         const rootDir = deps.rootDir ?? process.cwd();
+        const serverKnowledge = inspectServerKnowledge(identity.worldName, { repoRoot: rootDir });
         const allFindings = loadCriticFindings(rootDir);
         const openFindings = allFindings.filter((f) => f.status === "open");
         const recentDismissedKeys = getRecentDismissedKeys(allFindings);
         sendJson(res, 200, {
           identity,
+          clientProfile: resolveClientProfile(info ?? deps.bridge.info),
+          serverKnowledge,
           sessionFile,
           recentSessionFiles,
           sinceTs,

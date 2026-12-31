@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
+import type { ClientProfile } from "./client-profile.js";
 import { formatHexId, worldDistance } from "./spatial.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
 import type { StateStore } from "./state.js";
@@ -533,9 +534,10 @@ export async function resolveEffectiveCombatLoadout(
   client: Pick<LiveApiClient, "getHudBars" | "appraiseEntityProperties" | "getEquipment">,
   state: StateStore,
   signal?: AbortSignal,
+  profile?: Pick<ClientProfile, "hud">,
 ): Promise<CharacterLoadout> {
   const persisted = loadCharacterLoadout(state);
-  if (typeof client.getHudBars !== "function") {
+  if (profile?.hud === false || typeof client.getHudBars !== "function") {
     return persisted;
   }
   const bars = await client.getHudBars(signal).catch(() => null);

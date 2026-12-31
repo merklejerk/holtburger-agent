@@ -14,6 +14,7 @@ import {
   raycastScreenshotPixels,
 } from "../sdk/camera.js";
 import { LiveApiClient } from "../sdk/client.js";
+import { formatMissingHudError, resolveClientProfile } from "../sdk/client-profile.js";
 import {
   type CriticResolverRole,
   loadCriticFindings,
@@ -45,6 +46,11 @@ import {
 } from "../sdk/loot-rules.js";
 import { hasInteractionLineOfSight, MAX_VENDOR_COUNTER_ARRIVAL_DISTANCE_M } from "../sdk/nav.js";
 import {
+  ensureServerKnowledgeFile,
+  inspectServerKnowledge,
+  searchServerKnowledge,
+} from "../sdk/server-knowledge.js";
+import {
   formatHexId,
   isIndoorLandblock,
   landblockBlock,
@@ -54,16 +60,18 @@ import {
 import {
   applySreWorktreePatch,
   getSreWorktreeStatus,
-  loadH3dRepros,
-  parseH3dReproEntry,
+  loadClientRepros,
+  parseClientReproEntry,
   syncSreWorktree,
-  upsertH3dRepro,
+  upsertClientRepro,
 } from "../sdk/sre.js";
 import {
   createStateStore,
+  resolvePrimaryRepoRoot,
   resolveStateIdentity,
   type StateIdentity,
   type StateScope,
+  stateIdentityFromInfo,
 } from "../sdk/state.js";
 import {
   executeBuildXpSpend,
@@ -83,7 +91,7 @@ import {
 
 function getRootDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, "..", "..");
+  return resolvePrimaryRepoRoot(path.resolve(here, "..", ".."));
 }
 
 function getRecordPath(rootDir: string): string {
@@ -601,10 +609,11 @@ function printHelp(): void {
       "  weakness <wcid|guid|typeId> [--guid | --type]           Query creature weaknesses without loading raw JSON",
       "  loadout <list|add|add-equipped|import-bars|remove|clear> Manage character equipment whitelist for combat swaps",
       "  state <list|get|set|delete|path> [ns] [json] [--scope character|world|global] Read/write durable JSON state",
+      "  server-knowledge <path|read|init|search <query>> [--world <name>] Inspect/init/search local-knowledge/<world>.md",
       "  escalate-strategist <reason> [--goal <text>] [--notes <text>] Log struggle & emit canonical Strategist brief",
       "  strategist <brief|context|appraise|set> ...             Canonical brief, context/gear appraisal, or validated directive write",
       "  escalate-sre <reason> [--since <ts>]                    Log urgent bug, sync .bot/sre-worktree, emit SRE brief",
-      "  sre <brief|context|status|sync|apply|repros|add-repro>  SRE digest, reusable worktree lifecycle, or h3d repro ledger",
+      "  sre <brief|context|status|sync|apply|repros|add-repro>  SRE digest, reusable worktree lifecycle, or client repro ledger",
       "  critic <context|brief|record|list|resolve>              Session Critic timeline audit & typed findings ledger",
       "  spend-xp [--dry-run] [--max-steps <n>]                  Deterministically spend XP per character/build.json + maxRanks",
       "",
@@ -778,6 +787,95 @@ async function cmdState(
   }
 }
 
+async function cmdServerKnowledge(
+  rootDir: string,
+  positional: readonly string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const action = (positional[0] ?? "read").toLowerCase();
+  const live = await tryResolveLiveClientAndIdentity(rootDir);
+  const worldName =
+    typeof flags.world === "string" && flags.world.trim().length > 0
+      ? flags.world.trim()
+      : (live?.identity.worldName ?? null);
+  if (!worldName) {
+    throw new Error(
+      "Could not determine server name. Attach to an in-world client or pass `--world <serverName>`.",
+    );
+  }
+
+  switch (action) {
+    case "path": {
+      const summary = inspectServerKnowledge(worldName, { repoRoot: rootDir });
+      printJson(summary);
+      return;
+    }
+
+    case "init": {
+      const seeded = ensureServerKnowledgeFile(worldName, { repoRoot: rootDir });
+      const summary = inspectServerKnowledge(worldName, { repoRoot: rootDir });
+      printJson({ ok: true, created: seeded.created, ...summary });
+      return;
+    }
+
+    case "read": {
+      const summary = inspectServerKnowledge(worldName, {
+        repoRoot: rootDir,
+        includeContent: true,
+        maxContentBytes: 128 * 1024,
+      });
+      if (!summary?.exists) {
+        printJson({
+          worldName,
+          exists: false,
+          path: summary?.path ?? null,
+          hint: `Run \`./bot server-knowledge init --world "${worldName}"\` to create the starter template.`,
+        });
+        return;
+      }
+      process.stdout.write(summary.content ?? "");
+      if (summary.content && !summary.content.endsWith("\n")) {
+        process.stdout.write("\n");
+      }
+      return;
+    }
+
+    case "search": {
+      const query = positional.slice(1).join(" ").trim();
+      if (!query) {
+        throw new Error('Usage: ./bot server-knowledge search "<query>" [--world <name>]');
+      }
+      const summary = inspectServerKnowledge(worldName, { repoRoot: rootDir });
+      const hits = searchServerKnowledge(worldName, query, { repoRoot: rootDir });
+      printJson({
+        worldName,
+        path: summary?.path ?? null,
+        exists: summary?.exists ?? false,
+        query,
+        hits,
+      });
+      return;
+    }
+
+    default:
+      throw new Error(
+        'Usage: ./bot server-knowledge <path|read|init|search "<query>"> [--world <name>]',
+      );
+  }
+}
+
+async function requireHudCapability(
+  client: Pick<LiveApiClient, "getInfo">,
+  action: string,
+  hint?: string,
+): Promise<void> {
+  const info = await client.getInfo().catch(() => null);
+  const profile = resolveClientProfile(info);
+  if (!profile.hud) {
+    throw new Error(formatMissingHudError(action, hint));
+  }
+}
+
 async function cmdLoadout(
   rootDir: string,
   positional: readonly string[],
@@ -786,14 +884,21 @@ async function cmdLoadout(
   const action = positional[0] ?? "list";
   const { baseUrl } = await requireLiveDaemon(rootDir);
   const client = new LiveApiClient({ baseUrl, caller: "cli" });
-  const identity = await resolveStateIdentity(client);
+  const info = await client.getInfo();
+  const profile = resolveClientProfile(info);
+  const identity = stateIdentityFromInfo(info);
   const state = createStateStore({ identity });
   const preferred = flags.preferred === true;
 
   switch (action) {
     case "list": {
       const loadout = loadCharacterLoadout(state);
-      const effective = await resolveEffectiveCombatLoadout(client, state).catch(() => loadout);
+      const effective = await resolveEffectiveCombatLoadout(
+        client,
+        state,
+        undefined,
+        profile,
+      ).catch(() => loadout);
       printJson({
         identity,
         path: state.resolvePath("character", "loadout"),
@@ -824,6 +929,14 @@ async function cmdLoadout(
     }
 
     case "import-bars": {
+      if (!profile.hud) {
+        throw new Error(
+          formatMissingHudError(
+            "`./bot loadout import-bars`",
+            "On TUI, whitelist items with `./bot loadout add-equipped` or `./bot loadout add <guid>` instead.",
+          ),
+        );
+      }
       const result = await importLoadoutFromHudBars(client, state);
       printJson({ ok: true, importedCount: result.imported.length, ...result });
       return;
@@ -1466,6 +1579,11 @@ async function main(): Promise<void> {
     case "hud": {
       const action = positional[0];
       const { client } = await requireCliClient(rootDir, flags);
+      await requireHudCapability(
+        client,
+        `\`./bot hud ${action ?? ""}\``.trim(),
+        "Use `./bot say` for local chat narration on TUI.",
+      );
 
       if (action === "status") {
         const content = positional.slice(1).join(" ").trim();
@@ -1504,6 +1622,11 @@ async function main(): Promise<void> {
 
     case "screenshot": {
       const { client } = await requireCliClient(rootDir, flags);
+      await requireHudCapability(
+        client,
+        "`./bot screenshot`",
+        "Inspect live world state via `./bot snapshot`, `/v1/world/cells`, and `/v1/entities` on TUI.",
+      );
       await runScreenshotCommand(client, positional[0], flags);
       return;
     }
@@ -1599,6 +1722,10 @@ async function main(): Promise<void> {
       await cmdState(rootDir, positional, flags);
       return;
 
+    case "server-knowledge":
+      await cmdServerKnowledge(rootDir, positional, flags);
+      return;
+
     case "loadout":
       await cmdLoadout(rootDir, positional, flags);
       return;
@@ -1634,7 +1761,7 @@ async function main(): Promise<void> {
         return;
       }
       if (action === "repros") {
-        printJson({ repros: loadH3dRepros(rootDir) });
+        printJson({ repros: loadClientRepros(rootDir) });
         return;
       }
       if (action === "add-repro") {
@@ -1642,8 +1769,8 @@ async function main(): Promise<void> {
         if (!rawJson) {
           throw new Error("Usage: ./bot sre add-repro '<JSON>'");
         }
-        const entry = parseH3dReproEntry(JSON.parse(rawJson));
-        printJson({ ok: true, repros: upsertH3dRepro(rootDir, entry) });
+        const entry = parseClientReproEntry(JSON.parse(rawJson));
+        printJson({ ok: true, repros: upsertClientRepro(rootDir, entry) });
         return;
       }
       if (action === "brief") {

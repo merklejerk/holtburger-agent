@@ -11,6 +11,8 @@
       "**",
       "!node_modules",
       "!.bot",
+      "!local-state",
+      "!local-knowledge",
       "!dist",
       "!coverage",
       "!src/generated",

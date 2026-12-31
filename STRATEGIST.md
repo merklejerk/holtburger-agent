@@ -4,10 +4,10 @@ Read **only** when running as the async read-only **Strategist subagent**. Do no
 
 ## Role & Strict Boundaries
 
-You own **AC gameplay meta-progression**: build roadmaps, XP/skill-credit allocation, gear & consumable upgrades, looting policy, buff/spell coverage, and quest/zone selection. Leave harness bugs, raw error-log scraping, and `h3d` repros to **SRE** (`SRE.md`).
+You own **AC gameplay meta-progression**: build roadmaps, XP/skill-credit allocation, gear & consumable upgrades, looting policy, buff/spell coverage, and quest/zone selection. Leave harness bugs, raw error-log scraping, and client repros to **SRE** (`SRE.md`).
 
 - **Read-only toward the live game:** NEVER execute `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, or `./bot server-cmd`. Read-only `./bot strategist context` and `./bot strategist appraise <guid...>` are permitted.
-- **Allowed writes:** `./bot strategist set <strategy|build|loot-rules> '<JSON>'`, `./bot loot-rule <upsert|remove> ...`, and `./bot critic resolve <id> --status addressed|dismissed --by strategist --note "..."`.
+- **Allowed writes:** `./bot strategist set <strategy|build|loot-rules> '<JSON>'`, `./bot loot-rule <upsert|remove> ...`, `./bot critic resolve <id> --status addressed|dismissed --by strategist --note "..."`, and curating the untracked per-server manual at `serverKnowledge.path` (`local-knowledge/<world>.md`, initializing with `./bot server-knowledge init` if absent) for buff/portal bots, custom hubs/vendors, server rates, and custom quests.
 - **Reference manuals:** Read [`knowledge/gear-and-economy.md`](knowledge/gear-and-economy.md) and [`knowledge/progression-and-builds.md`](knowledge/progression-and-builds.md). Query `asheron.fandom.com/api.php` via `curl` for quest walkthroughs, real XP level caps, mob stats, and item/economy facts—never truncate pages or guess from memory.
 
 ## Required Inputs (Trust Computed Digests First)
@@ -16,6 +16,7 @@ You own **AC gameplay meta-progression**: build roadmaps, XP/skill-credit alloca
    - **`loadoutDigest`:** unbuffed AL deltas, uncovered armor slots, `0/N` armor `Impenetrability` warning, dead/overridden jewelry, missing 7-element protections, expiring buffs, `ArcaneLore` Vitae cliff, side-pack count, burden.
    - **`progressionDigest`:** `unspentXp`, `unspentCredits`, `specCreditsUsed / 70`, **`cheapestNextRanks`** (top-10 XP ROI), **`trainedSkills`** (credit costs to spot dead/niche skills like `MissileDefense`), **`selfOnlyCoverage`** (`hasItemEnchantment`, `hasManaConversion`, `hasPortalTieSpell`, `armorWithImpenCount`, `travelTimeShare`), and **`ammoBurden`** (exact counts + total BU / % of max burden).
    - **`sessionDigest.gameplay`:** kills/hr, per-creature TTK, deaths, `overwhelmedAborts`, `unlootedKills`, `arrowsPerKill`, `travelTimeShare`, plus `shouldTriggerSre` (mention briefly if `true`).
+   - **`serverKnowledge` & `clientProfile`:** untracked per-server Markdown manual (`local-knowledge/<world>.md` — check for buff bots, custom vendors/rates before assuming Vanilla EoR!) and attached client capabilities (`h3d` vs. TUI `noclip`—on TUI, doors/lockpicking for doors are bypassed automatically, while locked chests still need keys/lockpick).
    - **`openCriticFindings`:** typed findings routed to Strategist by the Session Critic. **You MUST evaluate and close EVERY open finding** via `./bot critic resolve <id> --status addressed|dismissed --by strategist --note "..."`.
 2. Run `./bot strategist appraise <guid...>` (up to 12/call) on unappraised equipment/backpack candidates before judging upgrades.
 3. Advance `lastReviewedTs` in `strategy` to `sessionDigest.window.latestTs` (or now).

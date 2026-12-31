@@ -3,7 +3,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { DaemonStatus, LiveApiSchemas, SupervisorToWorkerMsg } from "../protocol/types.js";
 import { LiveApiClient } from "./client.js";
-import { createStateStore, resolveStateIdentity } from "./state.js";
+import { resolveClientProfile } from "./client-profile.js";
+import { createStateStore, stateIdentityFromInfo } from "./state.js";
 import {
   PausedInterruptedError,
   sendWorkerIpc,
@@ -132,12 +133,14 @@ async function runWorker(): Promise<void> {
   const task = mod.default;
   const taskName = task.name || fallbackTaskName;
   const writeTrace = createTraceWriter(taskName, taskId);
-  const stateIdentity = await resolveStateIdentity(client, lifecycle.signal).catch(() => ({}));
-  const state = createStateStore({ identity: stateIdentity });
+  const info = await client.getInfo(lifecycle.signal).catch(() => null);
+  const profile = resolveClientProfile(info);
+  const state = createStateStore({ identity: stateIdentityFromInfo(info) });
 
   const ctx: TaskContext = {
     name: taskName,
     client,
+    profile,
     signal: lifecycle.signal,
     state,
     isPaused: () => lifecycle.isPaused(),
@@ -149,9 +152,11 @@ async function runWorker(): Promise<void> {
         sendWorkerIpc({ type: "progress", lines });
       },
       async toast(message, level = "info", cue) {
+        if (!profile.hud) return;
         await client.hudToast(message, level, cue).catch(() => {});
       },
       async markers(specs: LiveApiSchemas["HudMarkerSpec"][]) {
+        if (!profile.hud) return;
         const namespaced = specs.map((s) => ({
           ...s,
           namespace: s.namespace ?? taskName,
@@ -159,9 +164,11 @@ async function runWorker(): Promise<void> {
         await client.hudUpsertMarkers(namespaced).catch(() => {});
       },
       async clearMarkers() {
+        if (!profile.hud) return;
         await client.hudClearMarkers(taskName).catch(() => {});
       },
       async setWaypoint(waypoint) {
+        if (!profile.hud) return;
         await client.hudSetWaypoint(waypoint).catch(() => {});
       },
     },

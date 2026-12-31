@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { LiveApiClient } from "./client.js";
 
 /** Isolation scope for persistent agent and task state. */
@@ -44,27 +44,32 @@ export interface CreateStateStoreOptions {
 const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 /**
- * Resolve the OS-idiomatic durable state directory for `holtburger-agent`.
- * Honors `HOLTBURGER_STATE_DIR` when set; otherwise keeps state outside ephemeral `.bot/`.
+ * Resolve the primary `holtburger-agent` repository root, unwrapping the detached
+ * `.bot/sre-worktree` checkout when invoked from inside an SRE worktree.
+ */
+export function resolvePrimaryRepoRoot(startDir?: string): string {
+  const base = startDir
+    ? path.resolve(startDir)
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  if (path.basename(base) === "sre-worktree" && path.basename(path.dirname(base)) === ".bot") {
+    return path.resolve(base, "..", "..");
+  }
+  return base;
+}
+
+/**
+ * Resolve the durable repo-local state directory for `holtburger-agent` (`local-state/`).
+ * Honors `HOLTBURGER_STATE_DIR` when set; keeps state gitignored and outside ephemeral `.bot/`.
  */
 export function getDefaultStateDir(
   env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  homeDir: string = os.homedir(),
+  repoRoot?: string,
 ): string {
   const override = env.HOLTBURGER_STATE_DIR?.trim();
   if (override) {
     return path.resolve(override);
   }
-  if (platform === "win32") {
-    const base = env.LOCALAPPDATA?.trim() || path.join(homeDir, "AppData", "Local");
-    return path.join(base, "holtburger-agent");
-  }
-  if (platform === "darwin") {
-    return path.join(homeDir, "Library", "Application Support", "holtburger-agent");
-  }
-  const xdg = env.XDG_DATA_HOME?.trim() || path.join(homeDir, ".local", "share");
-  return path.join(xdg, "holtburger-agent");
+  return path.join(resolvePrimaryRepoRoot(repoRoot), "local-state");
 }
 
 /** Validate and normalize a namespace identifier (prevents path traversal). */
@@ -87,7 +92,8 @@ export function parseTrimmedStringArray(value: unknown, field: string): string[]
   return value.map((v) => v.trim()).filter((v) => v.length > 0);
 }
 
-function slugifySegment(raw: string): string {
+/** Normalize a world or character name into a safe lowercase kebab-case path segment. */
+export function slugifySegment(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
@@ -127,13 +133,12 @@ function resolveScopeDir(rootDir: string, scope: StateScope, identity: StateIden
   return path.join(rootDir, "characters", worldSlug, charDir);
 }
 
-function atomicWriteJson(filePath: string, value: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const serialized = `${JSON.stringify(value, null, 2)}\n`;
+/** Atomically write UTF-8 text via a sibling temp file + rename (creating parent dirs as needed). */
+export function atomicWriteText(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, serialized, "utf8");
+    fs.writeFileSync(tmpPath, content, "utf8");
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -145,17 +150,35 @@ function atomicWriteJson(filePath: string, value: unknown): void {
   }
 }
 
-/** Query Holtburger `/v1/info` to populate `StateIdentity` for the attached session. */
-export async function resolveStateIdentity(
-  client: Pick<LiveApiClient, "getInfo">,
-  signal?: AbortSignal,
-): Promise<StateIdentity> {
-  const info = await client.getInfo(signal);
+function atomicWriteJson(filePath: string, value: unknown): void {
+  atomicWriteText(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** Extract `StateIdentity` fields from a `/v1/info` payload (or return `{}` when unavailable). */
+export function stateIdentityFromInfo(
+  info:
+    | {
+        worldName?: string | null;
+        characterName?: string | null;
+        characterGuid?: number | null;
+      }
+    | null
+    | undefined,
+): StateIdentity {
+  if (!info) return {};
   return {
     worldName: info.worldName ?? null,
     characterName: info.characterName ?? null,
     characterGuid: info.characterGuid ?? null,
   };
+}
+
+/** Query Holtburger `/v1/info` to populate `StateIdentity` for the attached session. */
+export async function resolveStateIdentity(
+  client: Pick<LiveApiClient, "getInfo">,
+  signal?: AbortSignal,
+): Promise<StateIdentity> {
+  return stateIdentityFromInfo(await client.getInfo(signal));
 }
 
 /** Create a disk-backed, atomic JSON `StateStore` partitioned by `global` / `world` / `character`. */

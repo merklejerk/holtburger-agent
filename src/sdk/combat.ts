@@ -690,6 +690,28 @@ async function issueCombatSteer(
   destination: LiveApiSchemas["WorldPosition"],
   indoor: boolean,
 ): Promise<boolean> {
+  if (ctx.profile.useDirectNoclipNav) {
+    const res = await ctx.client
+      .command(
+        {
+          kind: "steer",
+          goal: {
+            kind: "move-to",
+            destination,
+            arrivalDistance: indoor ? 1.5 : 2.0,
+            gait: "run",
+            finalHeading: null,
+          },
+          maxDurationMs: 6_000,
+          stuckTimeoutMs: 1_800,
+        },
+        { until: "accepted" },
+        ctx.signal,
+      )
+      .catch(() => null);
+    return Boolean(res?.accepted);
+  }
+
   const preview = await ctx.client
     .preview(
       {
@@ -2073,7 +2095,9 @@ export async function engageCombat(
       loadSurvivalResources(ctx),
       ctx.client.getSpells({ known: true, hasComponents: true }, ctx.signal).catch(() => []),
       ctx.client.getSelfSheet(ctx.signal).catch(() => null),
-      resolveEffectiveCombatLoadout(ctx.client, ctx.state, ctx.signal).catch(() => null),
+      resolveEffectiveCombatLoadout(ctx.client, ctx.state, ctx.signal, ctx.profile).catch(
+        () => null,
+      ),
     ]);
 
   const skillLevels = sheet ? extractSkillLevels(sheet) : undefined;

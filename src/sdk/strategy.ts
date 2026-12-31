@@ -530,7 +530,7 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
   const lines: string[] = [
     "You are the async, read-only Strategist subagent for holtburger-agent (3-Brain Topology).",
     "STRICT BOUNDARY: Read-only toward the live game. NEVER run `./bot run`, `./bot cmd`, `./bot stop`, `./bot pause`, `./bot resume`, or `./bot server-cmd`.",
-    "Allowed writes: ONLY `./bot strategist set <strategy|build|loot-rules> '<JSON>'` and `./bot loot-rule <upsert|remove> ...`.",
+    "Allowed writes: ONLY `./bot strategist set <strategy|build|loot-rules> '<JSON>'`, `./bot loot-rule <upsert|remove> ...`, `./bot critic resolve ...`, and curating `local-knowledge/<world>.md` (`serverKnowledge.path`).",
     "",
     `Trigger: ${input.reason}${input.detail ? ` — ${input.detail}` : ""}`,
   ];
@@ -550,7 +550,7 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
     "",
     "Required steps:",
     "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
-    "2. Run `./bot strategist context` to inspect `loadoutDigest`, `progressionDigest` (cheapest XP ranks, trained skill credits, self-only armor Impen/Portal Tie coverage, ammo burden), `sessionDigest.gameplay`, `openCriticFindings`, `sheet`, `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, `quests`, and `worldNotes`.",
+    "2. Run `./bot strategist context` to inspect `loadoutDigest`, `progressionDigest` (cheapest XP ranks, trained skill credits, self-only armor Impen/Portal Tie coverage, ammo burden), `sessionDigest.gameplay`, `openCriticFindings`, `clientProfile`, `sheet`, `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, `quests`, and `serverKnowledge` (`local-knowledge/<world>.md`).",
     '3. If `openCriticFindings` is non-empty, evaluate EVERY finding and close it via `./bot critic resolve <id> --status addressed|dismissed --by strategist --note "..."`.',
     "4. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only) so you compare real stats—never judge upgrades from item names alone.",
     "5. Focus strictly on AC **gameplay meta** (build/respec/XP/credits, gear & economy, buffs/spells/foci, `loot-rules`, quest EV, and red-teaming Tactical's `activeGoal`). Leave harness/nav/API bug hunting and raw error-log scraping to the SRE subagent (simply mention any `sessionDigest.shouldTriggerSre` flag briefly if present).",
