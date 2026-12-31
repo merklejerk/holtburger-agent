@@ -5,7 +5,9 @@ import {
   DEFAULT_SURVIVAL_CONFIG,
   DEFAULT_VITAL_VELOCITY_CONFIG,
   evaluateSurvivalReflex,
+  hasStrongStaminaRecovery,
   healingKitTierRank,
+  LOW_HEALING_KIT_USES_WARNING,
   loadSurvivalResources,
   MIN_STAMINA_FOR_HEALING_KIT,
   runSurvivalReflex,
@@ -579,6 +581,7 @@ describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
       accepted: true,
       outcome: {
         kind: "item-use",
+        removedItems: [],
         completion: {
           kind: "rejected",
           reason: "The originating character is no longer in the world.",
@@ -610,5 +613,135 @@ describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
     );
     expect(res.acted).toBe(false);
     expect(beat).not.toHaveBeenCalled();
+  });
+
+  it("recognizes Philtres and rotates to fallback healing kits when depleted", async () => {
+    const kit1 = makeInventoryItem({
+      guid: 901,
+      name: "Treated Healing Kit",
+      category: "healing_kit",
+    });
+    const kit2 = makeInventoryItem({
+      guid: 902,
+      name: "Treated Healing Kit",
+      category: "healing_kit",
+    });
+    const hpPhiltre = makeInventoryItem({
+      guid: 903,
+      name: "Health Philtre",
+      category: "consumable",
+    });
+    const mpPhiltre = makeInventoryItem({
+      guid: 904,
+      name: "Mana Philtre",
+      category: "consumable",
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [{ guid: 100, items: [kit1, kit2, hpPhiltre, mpPhiltre] }],
+        })),
+        command: vi.fn(async () => ({
+          accepted: true,
+          outcome: {
+            kind: "item-use",
+            removedItems: [{ guid: 901, name: "Treated Healing Kit", container: 100 }],
+            completion: { kind: "completed" },
+          },
+        })),
+      },
+    });
+
+    const resources = await loadSurvivalResources(ctx);
+    expect(resources.healthPotion?.guid).toBe(903);
+    expect(resources.manaPotion?.guid).toBe(904);
+    expect(resources.healingKit?.guid).toBe(901);
+
+    const res = await runSurvivalReflex(
+      ctx,
+      makeSelfView({ health: 80, healthMax: 200, stamina: 200, staminaMax: 200 }),
+      resources,
+    );
+    expect(res.acted).toBe(true);
+    expect(resources.healingKit?.guid).toBe(902);
+  });
+
+  it("treats only spells or drink consumables (not Apples) as strong stamina recovery", () => {
+    expect(
+      hasStrongStaminaRecovery({
+        revitalizeSelfSpell: null,
+        staminaPotion: makeInventoryItem({ guid: 1, name: "Apple", category: "consumable" }),
+      }),
+    ).toBe(false);
+    expect(
+      hasStrongStaminaRecovery({
+        revitalizeSelfSpell: null,
+        staminaPotion: makeInventoryItem({
+          guid: 2,
+          name: "Stamina Philtre",
+          category: "consumable",
+        }),
+      }),
+    ).toBe(true);
+    expect(
+      hasStrongStaminaRecovery({
+        revitalizeSelfSpell: makeSpellDef({ id: 9, name: "Revitalize Self V", baseMana: 20 }),
+        staminaPotion: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("flags low remaining healing kit uses in reflex beats", async () => {
+    const kit = makeInventoryItem({
+      guid: 910,
+      name: "Treated Healing Kit",
+      category: "healing_kit",
+    });
+    const beats: Array<{ msg: string; data: Record<string, unknown> | undefined }> = [];
+    let usesLeft = LOW_HEALING_KIT_USES_WARNING;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [{ guid: 100, items: [kit] }],
+        })),
+        command: vi.fn(async () => ({
+          accepted: true,
+          outcome: {
+            kind: "item-use",
+            messages: [
+              `You heal yourself for 80 Health points. Your Treated Healing Kit has ${usesLeft} uses left.`,
+            ],
+            removedItems: [],
+            completion: { kind: "completed" },
+          },
+        })),
+      },
+    });
+    ctx.beat = (_cat, msg, data) => {
+      beats.push({ msg, data });
+    };
+
+    const resources = await loadSurvivalResources(ctx);
+    const self = makeSelfView({ health: 80, healthMax: 200, stamina: 200, staminaMax: 200 });
+    await runSurvivalReflex(ctx, self, resources);
+    expect(beats[0]?.msg).toContain(`[LOW: ${LOW_HEALING_KIT_USES_WARNING} uses left]`);
+    expect(beats[0]?.data?.usesLeft).toBe(LOW_HEALING_KIT_USES_WARNING);
+
+    usesLeft = LOW_HEALING_KIT_USES_WARNING + 1;
+    await runSurvivalReflex(ctx, self, resources);
+    expect(beats[1]?.msg).not.toContain("[LOW:");
+    expect(beats[1]?.data?.usesLeft).toBe(LOW_HEALING_KIT_USES_WARNING + 1);
   });
 });

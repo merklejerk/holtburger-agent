@@ -10,6 +10,7 @@ import {
   worldDistance,
 } from "./spatial.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
+import type { StateStore } from "./state.js";
 import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
 
 export const IDENTITY_ROTATION: LiveApiSchemas["Quaternion"] = { w: 1, x: 0, y: 0, z: 0 };
@@ -64,6 +65,8 @@ export interface NavWatchSpec {
   maxDistance?: number;
   /** Optional vertical separation cap (meters) to ignore targets on other dungeon floors. */
   maxDeltaZ?: number;
+  /** Optional entity GUIDs temporarily excluded (e.g. PVS-visible portals unreachable from the current floor). */
+  excludeGuids?: ReadonlySet<number>;
 }
 
 /** Directive returned by `runSteer` `onTick` to coordinate in-stride actions, hot-swaps, or early stops. */
@@ -182,6 +185,7 @@ export function normalizePlaceName(name: string): string {
     .toLowerCase()
     .replace(/^portal\s+to\s+/i, "")
     .replace(/\s+portal$/i, "")
+    .replace(/['’]/g, "")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -321,12 +325,14 @@ export function matchWatchedEntity(
 ): LiveApiSchemas["EntitySummary"] | null {
   const maxDist = watch.maxDistance ?? 90;
   const maxDeltaZ = watch.maxDeltaZ;
+  const excludeGuids = watch.excludeGuids;
   const inRange = entities.filter(
     (e) =>
       e.guid !== selfGuid &&
       !e.isDead &&
       e.container === null &&
       e.wielder === null &&
+      !excludeGuids?.has(e.guid) &&
       (e.distanceToSelf === null ||
         e.distanceToSelf === undefined ||
         e.distanceToSelf <= maxDist) &&
@@ -711,7 +717,14 @@ async function tryUnlockDoorWithKey(
     )
     .catch(() => null);
   const itemOutcome = unlockRes?.outcome?.kind === "item-use" ? unlockRes.outcome : null;
+  const msgs = itemOutcome?.messages ?? [];
+  const keyConsumed = msgs.some((m) => /used up|consumed|destroyed/i.test(m));
   if (itemOutcome?.completion?.kind === "rejected") {
+    ctx.beat?.(
+      "door",
+      `Key ${formatHexId(keyGuid)} rejected on locked door ${formatHexId(doorGuid)}`,
+      { doorGuid: formatHexId(doorGuid), keyGuid: formatHexId(keyGuid), unlocked: false },
+    );
     return false;
   }
   const openRes = await ctx.client
@@ -721,7 +734,19 @@ async function tryUnlockDoorWithKey(
       ctx.signal,
     )
     .catch(() => null);
-  return isDoorOpenSucceeded(openRes);
+  const opened = isDoorOpenSucceeded(openRes);
+  ctx.beat?.(
+    "door",
+    `Unlocked door ${formatHexId(doorGuid)} with key ${formatHexId(keyGuid)}${keyConsumed ? " (key used up)" : ""}${opened ? "" : " (open pending)"}`,
+    {
+      doorGuid: formatHexId(doorGuid),
+      keyGuid: formatHexId(keyGuid),
+      unlocked: true,
+      opened,
+      keyConsumed,
+    },
+  );
+  return opened;
 }
 
 /** Open a door, unlocking with `keyGuid` when provided or lockpicking if `doorPolicy === "open-and-pick"`. */
@@ -972,56 +997,214 @@ function classifyLiveDropOutcome(
   return null;
 }
 
+const DROP_LIP_SHIFT_MIN_M = 0.75;
+const DROP_LIP_POWERS = [null, 0.2, 0.35] as const;
+
+function isLowerDropLanding(
+  pos: LiveApiSchemas["WorldPosition"] | null | undefined,
+  landingZ: number,
+  startZ: number | null,
+): pos is LiveApiSchemas["WorldPosition"] {
+  if (!pos) return false;
+  return pos.coords.z <= landingZ + 1.2 || (startZ !== null && pos.coords.z <= startZ - 1.5);
+}
+
+function isHorizontallyShifted(
+  a: LiveApiSchemas["WorldPosition"],
+  b: LiveApiSchemas["WorldPosition"],
+): boolean {
+  return (worldDistance(a, b) ?? 0) >= DROP_LIP_SHIFT_MIN_M;
+}
+
+async function scanDropPreviews(
+  ctx: TaskContext,
+  target: LiveApiSchemas["WorldPosition"],
+  landingZ: number,
+  startZ: number | null,
+): Promise<{
+  chosenPower: number | null | undefined;
+  fallbackLanding: LiveApiSchemas["WorldPosition"] | null;
+  fallbackPower: number | null;
+  responded: number;
+  lastReason: string | null;
+}> {
+  let chosenPower: number | null | undefined;
+  let fallbackLanding: LiveApiSchemas["WorldPosition"] | null = null;
+  let fallbackPower: number | null = null;
+  let responded = 0;
+  let lastReason: string | null = null;
+
+  for (const power of DROP_LIP_POWERS) {
+    const preview = await previewJumpTo(ctx, target, power);
+    if (!preview) continue;
+    responded++;
+    const lowerLanded = isLowerDropLanding(preview.landedPosition, landingZ, startZ)
+      ? preview.landedPosition
+      : null;
+    if (preview.reachable || (lowerLanded && !isHorizontallyShifted(target, lowerLanded))) {
+      chosenPower = power;
+      if (lowerLanded && isHorizontallyShifted(target, lowerLanded) && !fallbackLanding) {
+        fallbackLanding = lowerLanded;
+        fallbackPower = power;
+      }
+      break;
+    }
+    if (lowerLanded && !fallbackLanding) {
+      fallbackLanding = lowerLanded;
+      fallbackPower = power;
+    }
+    if (preview.reason) {
+      lastReason = preview.reason;
+    }
+  }
+  return { chosenPower, fallbackLanding, fallbackPower, responded, lastReason };
+}
+
 /**
  * Preview-first lip drop executor: selects the first `jump-to`-viable power (`null` auto-power
  * first, then low-arc explicit powers) before jumping so we clear low doorway lintels in one hop
- * without wasting an in-place jump on the lip.
+ * without wasting an in-place jump on the lip. When a raw lip-hugging waypoint clips the wall,
+ * targets the engine's shifted lower `landedPosition`/`predictedLanding` or any provided
+ * `alternateLandings` (e.g. the landing cell's `floorPoint` center) directly without burning
+ * extra hops on the wall rim.
  */
 export async function jumpOffDropLip(
   ctx: TaskContext,
   landing: LiveApiSchemas["WorldPosition"],
+  alternateLandings?: readonly LiveApiSchemas["WorldPosition"][],
 ): Promise<DropJumpOutcome> {
   const startPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
   const startZ = startPos?.coords.z ?? null;
 
-  let chosenPower: number | null | undefined;
-  for (const power of [null, 0.2, 0.35] as const) {
-    const preview = await previewJumpTo(ctx, landing, power);
-    if (!preview) continue;
-    const previewZ = preview.landedPosition?.coords.z;
-    const viable =
-      preview.reachable ||
-      (previewZ !== undefined && previewZ <= landing.coords.z + 1.2) ||
-      (startZ !== null && previewZ !== undefined && previewZ <= startZ - 1.5);
-    if (viable) {
-      chosenPower = power;
-      break;
+  const scan = await scanDropPreviews(ctx, landing, landing.coords.z, startZ);
+  let lastReason = scan.lastReason;
+
+  const reportRejected = (reason: string | null) => {
+    const fromCell = startPos ? formatHexId(toUint32(startPos.landblockId)) : "unknown";
+    const toCell = formatHexId(toUint32(landing.landblockId));
+    const horiz = startPos ? (worldDistance(startPos, landing) ?? 0) : null;
+    const dz = startZ !== null ? landing.coords.z - startZ : null;
+    ctx.beat?.(
+      "nav",
+      `Drop lip ${fromCell} -> ${toCell} rejected (${horiz !== null ? `horiz=${horiz.toFixed(1)}m, ` : ""}${dz !== null ? `dz=${dz.toFixed(1)}m` : "dz=?"}${reason ? `: ${reason}` : ""})`,
+      { fromCell, toCell, horizM: horiz, deltaZ: dz, reason },
+    );
+  };
+
+  const tryJumpTarget = async (
+    target: LiveApiSchemas["WorldPosition"],
+    targetPowers: readonly (number | null)[],
+    breakOnShiftedFallback = false,
+  ): Promise<{
+    outcome: DropJumpOutcome | null;
+    predictedFallback: LiveApiSchemas["WorldPosition"] | null;
+  }> => {
+    let predictedFallback: LiveApiSchemas["WorldPosition"] | null = null;
+    for (const power of targetPowers) {
+      const res = await ctx.client
+        .command(
+          {
+            kind: "jump-to",
+            target,
+            normal: null,
+            power,
+            horizontalSpeedOverride: null,
+          },
+          { until: "settled", timeoutMs: 8_000 },
+          ctx.signal,
+        )
+        .catch(() => null);
+      const outcome = classifyLiveDropOutcome(res, landing.coords.z, startZ);
+      if (outcome) return { outcome, predictedFallback };
+      if (res?.outcome?.kind === "jump") {
+        if (res.outcome.unreachableReason) {
+          lastReason = res.outcome.unreachableReason;
+        }
+        const predicted = res.outcome.predictedLanding;
+        if (!predictedFallback && isLowerDropLanding(predicted, landing.coords.z, startZ)) {
+          predictedFallback = predicted;
+          // Stop burning low-power hops on a wall-clipping rim once we have a deeper target.
+          if (breakOnShiftedFallback && isHorizontallyShifted(target, predicted)) {
+            break;
+          }
+        }
+      }
     }
+    return { outcome: null, predictedFallback };
+  };
+
+  const dedupePowers = (first: number | null): readonly (number | null)[] =>
+    first === null ? [null] : [first, null];
+
+  const tryAlternateLandings = async (
+    preferredFallback: LiveApiSchemas["WorldPosition"] | null,
+    preferredPower: number | null,
+  ): Promise<DropJumpOutcome | null> => {
+    if (preferredFallback && isHorizontallyShifted(landing, preferredFallback)) {
+      const res = await tryJumpTarget(preferredFallback, dedupePowers(preferredPower));
+      if (res.outcome) return res.outcome;
+    }
+    for (const alt of alternateLandings ?? []) {
+      if (!isHorizontallyShifted(landing, alt)) continue;
+      if (preferredFallback && !isHorizontallyShifted(preferredFallback, alt)) continue;
+      const altScan = await scanDropPreviews(ctx, alt, landing.coords.z, startZ);
+      if (altScan.lastReason) lastReason = altScan.lastReason;
+      if (altScan.chosenPower !== undefined) {
+        const res = await tryJumpTarget(alt, [altScan.chosenPower]);
+        if (res.outcome) return res.outcome;
+      } else if (
+        altScan.fallbackLanding &&
+        isHorizontallyShifted(landing, altScan.fallbackLanding)
+      ) {
+        const res = await tryJumpTarget(
+          altScan.fallbackLanding,
+          dedupePowers(altScan.fallbackPower),
+        );
+        if (res.outcome) return res.outcome;
+      }
+    }
+    return null;
+  };
+
+  if (scan.chosenPower === undefined && scan.responded === DROP_LIP_POWERS.length) {
+    const altOutcome = await tryAlternateLandings(scan.fallbackLanding, scan.fallbackPower);
+    if (altOutcome) return altOutcome;
+    reportRejected(lastReason ?? "all-previews-unviable");
+    return "failed";
   }
 
   const attempts: readonly (number | null)[] =
-    chosenPower !== undefined
-      ? [chosenPower, ...([0.2, 0.35, null] as const).filter((p) => p !== chosenPower)]
+    scan.chosenPower !== undefined
+      ? [scan.chosenPower, ...([0.2, 0.35, null] as const).filter((p) => p !== scan.chosenPower)]
       : [0.2, 0.35, null];
 
-  for (const power of attempts) {
-    const res = await ctx.client
-      .command(
-        {
-          kind: "jump-to",
-          target: landing,
-          normal: null,
-          power,
-          horizontalSpeedOverride: null,
-        },
-        { until: "settled", timeoutMs: 8_000 },
-        ctx.signal,
-      )
-      .catch(() => null);
-    const outcome = classifyLiveDropOutcome(res, landing.coords.z, startZ);
-    if (outcome) return outcome;
-  }
+  const primary = await tryJumpTarget(landing, attempts, true);
+  if (primary.outcome) return primary.outcome;
+
+  const altOutcome = await tryAlternateLandings(
+    primary.predictedFallback ?? scan.fallbackLanding,
+    primary.predictedFallback ? null : scan.fallbackPower,
+  );
+  if (altOutcome) return altOutcome;
+  reportRejected(lastReason);
   return "failed";
+}
+
+function madeEdgeDropProgress(
+  from: LiveApiSchemas["WorldPosition"],
+  target: LiveApiSchemas["WorldPosition"],
+  landed: LiveApiSchemas["WorldPosition"],
+  matchedTarget: boolean,
+  minHorizM: number,
+): boolean {
+  if (matchedTarget) return true;
+  if (from.coords.z - landed.coords.z >= 0.35) return true;
+  const horizMoved = worldDistance(from, landed) ?? 0;
+  if (horizMoved < minHorizM) return false;
+  const distBefore = worldDistance(from, target);
+  const distAfter = worldDistance(landed, target);
+  if (distBefore === null || distAfter === null) return true;
+  return distAfter <= distBefore - 0.5;
 }
 
 export type EdgeDropEscapeOutcome = "escaped" | "teleported" | "failed";
@@ -1140,9 +1323,10 @@ export async function escapeEdgeDrop(
       if (res.outcome.outcome === "teleported") return "teleported";
       if (res.outcome.outcome !== "landed") continue;
       const landed = res.outcome.position;
-      const horizMoved = landed ? (worldDistance(pos, landed) ?? 0) : 0;
-      const dropped = landed ? pos.coords.z - landed.coords.z : 0;
-      if (horizMoved >= 1.0 || dropped >= 0.35) {
+      if (
+        landed &&
+        madeEdgeDropProgress(pos, target, landed, Boolean(res.outcome.matchedTarget), 1.0)
+      ) {
         return "escaped";
       }
     }
@@ -1169,9 +1353,7 @@ export async function escapeEdgeDrop(
       if (walkRes.outcome === "teleported") return "teleported";
       const afterPos = (await ctx.client.getSelf(ctx.signal).catch(() => null))?.position;
       if (!afterPos) continue;
-      const horizMoved = worldDistance(pos, afterPos) ?? 0;
-      const dropped = pos.coords.z - afterPos.coords.z;
-      if (horizMoved >= 0.9 || dropped >= 0.35) {
+      if (madeEdgeDropProgress(pos, target, afterPos, false, 0.9)) {
         return "escaped";
       }
     }
@@ -1380,6 +1562,77 @@ export async function unpinchStart(
   return "none";
 }
 
+/** Concentric ring radii (meters) probed when an outdoor `--coords` goal lands off-mesh. */
+export const OUTDOOR_GOAL_SNAP_RADII_M: readonly number[] = [16, 32];
+/** Minimum `arrivalDistance` required before auto-snapping an off-mesh outdoor goal. */
+export const OUTDOOR_GOAL_SNAP_MIN_ARRIVAL_M = 4.0;
+
+/**
+ * Probe concentric 8-direction rings around an off-mesh outdoor coordinate goal (e.g. a wiki
+ * dungeon entrance sitting atop a solid mound/rock outside `arrivalRadius`'s 8m cap) and return
+ * the closest reachable offset to `fromPos` within the tightest working ring.
+ */
+export async function findReachableOutdoorGoalOffset(
+  ctx: TaskContext,
+  fromPos: LiveApiSchemas["WorldPosition"],
+  destination: LiveApiSchemas["WorldPosition"],
+  params: {
+    arrivalRadius: number | null;
+    avoidCellIds: readonly number[] | null;
+    avoidPositions: readonly LiveApiSchemas["PathAvoidZoneSpec"][] | null;
+    maxDropHeight: number;
+  },
+): Promise<{ position: LiveApiSchemas["WorldPosition"]; offsetM: number } | null> {
+  if (isIndoorLandblock(destination.landblockId)) return null;
+  for (const radius of OUTDOOR_GOAL_SNAP_RADII_M) {
+    const candidates = Array.from({ length: 8 }, (_, i) => {
+      const angle = (i * Math.PI) / 4;
+      const pos = offsetOutdoorPosition(
+        destination,
+        Math.cos(angle) * radius,
+        Math.sin(angle) * radius,
+        destination.coords.z,
+      );
+      return {
+        pos,
+        distFromStart: worldDistance(fromPos, pos) ?? Number.POSITIVE_INFINITY,
+      };
+    }).sort((a, b) => a.distFromStart - b.distFromStart);
+
+    for (const cand of candidates) {
+      const probe = await ctx.client
+        .preview(
+          {
+            kind: "path",
+            from: fromPos,
+            to: cand.pos,
+            arrivalRadius: params.arrivalRadius,
+            allowWindowReach: false,
+            corridorCellIds: null,
+            avoidCellIds:
+              params.avoidCellIds && params.avoidCellIds.length > 0
+                ? [...params.avoidCellIds]
+                : null,
+            avoidPortals: true,
+            avoidPositions:
+              params.avoidPositions && params.avoidPositions.length > 0
+                ? [...params.avoidPositions]
+                : null,
+            maxDropHeight: params.maxDropHeight,
+            minSlopeNormalZ: null,
+            includeDynamicDoors: true,
+          },
+          ctx.signal,
+        )
+        .catch(() => null);
+      if (probe?.kind === "path" && probe.reachable) {
+        return { position: cand.pos, offsetM: radius };
+      }
+    }
+  }
+  return null;
+}
+
 /** Torso/counter-window height offset (meters) above feet elevation for interaction line-of-sight rays. */
 const INTERACTION_LOS_HEIGHT_OFFSET_M = 1.4;
 
@@ -1436,4 +1689,89 @@ export async function findCrowdBlockers(ctx: TaskContext): Promise<number[]> {
     .filter((e) => e.isHostile && !e.isDead && (e.distanceToSelf ?? 99) <= 2.5)
     .sort((a, b) => (a.distanceToSelf ?? 99) - (b.distanceToSelf ?? 99))
     .map((e) => e.guid);
+}
+
+/** Character-scoped durable namespace storing recently visited/cleared indoor EnvCells. */
+export const INDOOR_SAFE_CELLS_NAMESPACE = "indoor-safe-cells";
+/** TTL (ms) for recently visited/cleared indoor cells used as flee retreat bias (10 min). */
+export const INDOOR_SAFE_CELL_TTL_MS = 10 * 60_000;
+/** Maximum number of indoor cells retained per character. */
+const MAX_SAFE_INDOOR_CELLS = 128;
+
+interface SafeIndoorCellsState {
+  /** Maps uppercase 4-byte hex cellId (`0xXXXXXXXX`) to last-safe epoch ms. */
+  cells: Record<string, number>;
+}
+
+/**
+ * Record an indoor EnvCell as recently visited or cleared so indoor flee scoring prefers
+ * retreating along known-safe halls over diving into unexplored dungeon spawns.
+ */
+export function recordSafeIndoorCell(
+  state: StateStore | null | undefined,
+  landblockId: number,
+  now = Date.now(),
+): void {
+  if (!state?.hasScope("character")) return;
+  const cid = toUint32(landblockId);
+  if (!isIndoorLandblock(cid)) return;
+  const key = formatHexId(cid);
+  state.update<SafeIndoorCellsState>("character", INDOOR_SAFE_CELLS_NAMESPACE, (current) => {
+    const pruned: Array<[string, number]> = [];
+    if (current?.cells && typeof current.cells === "object") {
+      for (const [k, ts] of Object.entries(current.cells)) {
+        if (k === key || typeof ts !== "number" || now - ts > INDOOR_SAFE_CELL_TTL_MS) continue;
+        pruned.push([k, ts]);
+      }
+    }
+    pruned.push([key, now]);
+    if (pruned.length > MAX_SAFE_INDOOR_CELLS) {
+      pruned.sort((a, b) => a[1] - b[1]);
+      pruned.splice(0, pruned.length - MAX_SAFE_INDOOR_CELLS);
+    }
+    return { cells: Object.fromEntries(pruned) };
+  });
+}
+
+/**
+ * Remove an indoor EnvCell from `indoor-safe-cells` when fleeing from it proves it is contested,
+ * preventing stale safe-trail bonuses from luring future flees back into the same fight.
+ */
+export function evictSafeIndoorCell(
+  state: StateStore | null | undefined,
+  landblockId: number,
+): void {
+  if (!state?.hasScope("character")) return;
+  const cid = toUint32(landblockId);
+  if (!isIndoorLandblock(cid)) return;
+  const key = formatHexId(cid);
+  const current = state.get<SafeIndoorCellsState>("character", INDOOR_SAFE_CELLS_NAMESPACE);
+  if (!current?.cells || typeof current.cells !== "object" || !(key in current.cells)) return;
+  state.update<SafeIndoorCellsState>("character", INDOOR_SAFE_CELLS_NAMESPACE, (prev) => {
+    if (!prev?.cells || typeof prev.cells !== "object") return { cells: {} };
+    const next = { ...prev.cells };
+    delete next[key];
+    return { cells: next };
+  });
+}
+
+/** Load non-expired safe indoor EnvCells sharing `blockLandblockId`'s landblock prefix. */
+export function loadSafeIndoorCells(
+  state: StateStore | null | undefined,
+  blockLandblockId: number,
+  now = Date.now(),
+): Set<number> {
+  const result = new Set<number>();
+  if (!state?.hasScope("character")) return result;
+  const targetBlock = landblockBlock(blockLandblockId);
+  const raw = state.get<SafeIndoorCellsState>("character", INDOOR_SAFE_CELLS_NAMESPACE);
+  if (!raw?.cells || typeof raw.cells !== "object") return result;
+  for (const [hex, ts] of Object.entries(raw.cells)) {
+    if (typeof ts !== "number" || now - ts > INDOOR_SAFE_CELL_TTL_MS) continue;
+    const cid = parseUint32Id(hex);
+    if (cid !== null && isIndoorLandblock(cid) && landblockBlock(cid) === targetBlock) {
+      result.add(cid);
+    }
+  }
+  return result;
 }

@@ -1,10 +1,9 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
+  assessNearbyThreats,
+  type EngageCombatResult,
   engageCombat,
-  hasSameFloorHostile,
   inferCombatStyle,
-  OPEN_AIR_LOS_MAX_DZ,
-  resolveRampHostileLos,
   SAME_FLOOR_MAX_DZ,
 } from "./combat.js";
 import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
@@ -20,7 +19,13 @@ import {
   navigateToEntity,
   navigateToPosition,
 } from "./nav.js";
-import { offsetOutdoorPosition, resolveCellFloorPosition } from "./nav-primitives.js";
+import {
+  evictSafeIndoorCell,
+  loadSafeIndoorCells,
+  offsetOutdoorPosition,
+  recordSafeIndoorCell,
+  resolveCellFloorPosition,
+} from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
   formatOverwhelmedVerdict,
@@ -55,6 +60,7 @@ export type TraverseWatchPolicy =
       query: string;
       category?: string;
       maxDistance?: number;
+      excludeGuids?: ReadonlySet<number>;
       onSpot: "divert" | "stop" | "kill" | "interact";
     }
   | {
@@ -116,6 +122,8 @@ export interface EscalationPayload {
   engineReason?: string;
   position: { cellId: number; outdoorCoords?: string | null };
   remainingGoal: string;
+  /** Target destination cell and vertical separation when known (surfaces elevated/rooftop goals on escalation). */
+  target?: { cellId: string; deltaZ: number; distance?: number };
   blockingDoorGuid?: number;
   blockingHostileGuids?: number[];
   nearbyPointsOfInterest?: Array<{
@@ -147,6 +155,12 @@ export interface TraverseOptions
   /** Autonomous policy regulating combat, doors, survival, and PVS watches. */
   policy?: Partial<TraversalPolicy>;
   /**
+   * Optional explicit hostile target GUID (set by `travel --entity <hostile>`). Forwarded to inline
+   * `engageCombat` calls when present in the active room/blocker set so boss rooms stay focused on
+   * the requested target instead of turning into a generic room clear.
+   */
+  focusTargetGuid?: number;
+  /**
    * Optional hook invoked right after inline combat clears >= 1 hostile, before steering resumes.
    * Useful for quests with post-kill spawns (e.g., respawned NPCs), boss-key looting, or door checks.
    */
@@ -177,7 +191,6 @@ export interface TraverseResult {
   timing?: TraverseTiming;
 }
 
-const UNREACHABLE_CLEAR_SUPPRESS_MS = 8_000;
 const UNREACHABLE_CLEAR_ENTITY_TTL_MS = 15_000;
 
 const SAFE_SURVIVAL_CONFIG: SurvivalConfig = {
@@ -212,6 +225,9 @@ function toNavWatch(watch: TraverseWatchPolicy | undefined): NavWatchSpec | unde
     query: watch.query,
     ...(watch.category !== undefined ? { category: watch.category } : {}),
     ...(watch.maxDistance !== undefined ? { maxDistance: watch.maxDistance } : {}),
+    ...(watch.excludeGuids !== undefined && watch.excludeGuids.size > 0
+      ? { excludeGuids: watch.excludeGuids }
+      : {}),
   };
 }
 
@@ -357,13 +373,64 @@ function escalationCodeForNav(nav: NavigateResult): EscalationCode {
 interface WatchFailure {
   code: EscalationCode;
   engineReason?: string;
+  targetLabel?: string;
 }
 
 type WatchResolution = Omit<TraverseResult, "steps" | "kills" | "incidents"> & {
   addedKills: number;
   addedSteps: number;
+  addedTiming?: NavTiming;
   failure?: WatchFailure;
 };
+
+function formatWatchTargetLabel(entity: LiveApiSchemas["EntitySummary"]): string {
+  const prefix = entity.category === "portal" ? "portal " : "";
+  const cellSuffix = entity.position ? ` in ${formatHexId(entity.position.landblockId)}` : "";
+  return `${prefix}${entity.name} (${formatHexId(entity.guid)})${cellSuffix}`;
+}
+
+/**
+ * Translate a non-killing `engageCombat` outcome for `watch.onSpot === "kill"` into an accurate
+ * escalation code instead of unconditionally misreporting alive targets as `"target-not-found"`.
+ */
+export function watchCombatFailure(
+  combat: Pick<EngageCombatResult, "reason" | "fleeReason" | "stallDetails" | "lastTargetGuid">,
+  targetLabel: string,
+): WatchFailure {
+  switch (combat.reason) {
+    case "flee-needed":
+      return {
+        code: "overwhelmed",
+        engineReason: combat.fleeReason ?? "overwhelmed",
+        targetLabel,
+      };
+    case "obstructed":
+      return {
+        code: "path-unreachable",
+        engineReason: "target-obstructed",
+        targetLabel,
+      };
+    case "stalled":
+      return {
+        code: "stuck",
+        engineReason: formatCombatStallReason(
+          combat.stallDetails?.targetGuid ?? combat.lastTargetGuid,
+          combat.stallDetails?.lastAttackError,
+        ),
+        targetLabel,
+      };
+    case "timed-out":
+      return { code: "stuck", engineReason: "combat-timed-out", targetLabel };
+    case "no-spell":
+      return { code: "stuck", engineReason: "no-spell", targetLabel };
+    case "died":
+      return { code: "stuck", engineReason: "died", targetLabel };
+    case "aborted":
+      return { code: "stuck", engineReason: "combat-aborted", targetLabel };
+    default:
+      return { code: "target-not-found", targetLabel };
+  }
+}
 
 async function resolveSpottedWatch(
   ctx: TaskContext,
@@ -373,6 +440,7 @@ async function resolveSpottedWatch(
   survivalConfig: SurvivalConfig,
   navOpts: NavigateOptions,
 ): Promise<WatchResolution> {
+  const watchTargetLabel = formatWatchTargetLabel(entity);
   const outcome = (
     reached: boolean,
     reason: TraverseResult["reason"],
@@ -380,6 +448,7 @@ async function resolveSpottedWatch(
       finalDistance?: number | null;
       addedKills?: number;
       addedSteps?: number;
+      addedTiming?: NavTiming;
       failure?: WatchFailure;
     },
   ): WatchResolution => ({
@@ -389,6 +458,7 @@ async function resolveSpottedWatch(
     spottedEntity: entity,
     addedKills: opts?.addedKills ?? 0,
     addedSteps: opts?.addedSteps ?? 0,
+    ...(opts?.addedTiming ? { addedTiming: opts.addedTiming } : {}),
     ...(opts?.failure ? { failure: opts.failure } : {}),
   });
 
@@ -408,6 +478,7 @@ async function resolveSpottedWatch(
         ? {
             failure: {
               code: escalationCodeForReason(entered.reason),
+              targetLabel: watchTargetLabel,
               ...(entered.detail ? { engineReason: entered.detail } : {}),
             },
           }
@@ -430,7 +501,16 @@ async function resolveSpottedWatch(
     return outcome(div.reached, div.reached ? "spotted-target" : "escalated", {
       finalDistance: div.finalDistance,
       addedSteps: div.steps,
-      ...(!div.reached ? { failure: { code: escalationCodeForNav(div) } } : {}),
+      ...(div.timing ? { addedTiming: div.timing } : {}),
+      ...(!div.reached
+        ? {
+            failure: {
+              code: escalationCodeForNav(div),
+              targetLabel: watchTargetLabel,
+              ...(div.engineFailureReason ? { engineReason: div.engineFailureReason } : {}),
+            },
+          }
+        : {}),
     });
   }
 
@@ -447,7 +527,12 @@ async function resolveSpottedWatch(
       return outcome(false, "escalated", {
         finalDistance: div.finalDistance,
         addedSteps: div.steps,
-        failure: { code: escalationCodeForNav(div) },
+        ...(div.timing ? { addedTiming: div.timing } : {}),
+        failure: {
+          code: escalationCodeForNav(div),
+          targetLabel: watchTargetLabel,
+          ...(div.engineFailureReason ? { engineReason: div.engineFailureReason } : {}),
+        },
       });
     }
     const self = await ctx.client.getSelf(ctx.signal);
@@ -460,12 +545,14 @@ async function resolveSpottedWatch(
     return outcome(true, "interacted-target", {
       finalDistance: div.finalDistance,
       addedSteps: div.steps,
+      ...(div.timing ? { addedTiming: div.timing } : {}),
     });
   }
 
   // `watch.onSpot === "kill"`
   ctx.hud.setProgress([`- [ ] Spotted **${entity.name}** — engaging target...`]);
   let addedSteps = 0;
+  let addedTiming: NavTiming | undefined;
   if ((entity.distanceToSelf ?? 999) > 22) {
     const approach = await navigateToEntity(ctx, entity.guid, {
       ...navOpts,
@@ -475,18 +562,21 @@ async function resolveSpottedWatch(
       survivalConfig,
     });
     addedSteps += approach.steps;
+    addedTiming = approach.timing;
   }
   const combat = await engageCombat(ctx, {
     targetGuid: entity.guid,
     singleOnly: true,
     maxRange: 35,
+    fleeOnOverwhelmed: true,
     survivalConfig,
     hudPrefix: `Target: ${entity.name}`,
   });
   return outcome(combat.kills > 0, combat.kills > 0 ? "killed-target" : "escalated", {
     addedKills: combat.kills,
     addedSteps,
-    ...(combat.kills === 0 ? { failure: { code: "target-not-found" } } : {}),
+    ...(addedTiming ? { addedTiming } : {}),
+    ...(combat.kills === 0 ? { failure: watchCombatFailure(combat, watchTargetLabel) } : {}),
   });
 }
 
@@ -510,18 +600,33 @@ async function buildAndEmitEscalation(
   const shouldHold = policy.holdOnEscalate ?? indoor;
 
   const failingDest = remainingDests[0];
-  const effectiveGoalLabel =
-    failingDest && remainingDests.length > 1
+  const effectiveGoalLabel = watchFailure?.targetLabel
+    ? `${watchFailure.targetLabel} (spotted en route to ${options.goalLabel})`
+    : failingDest && remainingDests.length > 1
       ? `${isIndoorLandblock(failingDest.landblockId) ? "indoor cell" : "waypoint"} ${formatHexId(failingDest.landblockId)} (en route to ${options.goalLabel})`
       : options.goalLabel;
 
   const engineReason = watchFailure?.engineReason ?? nav.engineFailureReason;
+  const targetInfo =
+    failingDest && self?.position
+      ? (() => {
+          const dist = worldDistance(self.position, failingDest);
+          return {
+            cellId: formatHexId(failingDest.landblockId),
+            deltaZ: Number((failingDest.coords.z - self.position.coords.z).toFixed(2)),
+            ...(dist !== null && Number.isFinite(dist)
+              ? { distance: Number(dist.toFixed(1)) }
+              : {}),
+          };
+        })()
+      : undefined;
   const payload: EscalationPayload = {
     code: watchFailure?.code ?? escalationCodeForNav(nav),
     state: shouldHold ? "holding" : "exited",
     ...(engineReason ? { engineReason } : {}),
     position: { cellId, outdoorCoords },
     remainingGoal: effectiveGoalLabel,
+    ...(targetInfo ? { target: targetInfo } : {}),
     ...(nav.blockingDoorGuid !== undefined ? { blockingDoorGuid: nav.blockingDoorGuid } : {}),
     ...(nav.blockingGuids?.length ? { blockingHostileGuids: nav.blockingGuids } : {}),
     ...(pois.length > 0 ? { nearbyPointsOfInterest: pois } : {}),
@@ -529,6 +634,10 @@ async function buildAndEmitEscalation(
   };
 
   const engineSuffix = engineReason ? `:${engineReason}` : "";
+  const targetSuffix =
+    targetInfo && Math.abs(targetInfo.deltaZ) >= SAME_FLOOR_POI_MAX_DZ
+      ? ` [target: ${targetInfo.cellId}, dz=${targetInfo.deltaZ >= 0 ? "+" : ""}${targetInfo.deltaZ}m${targetInfo.distance !== undefined ? `, d=${targetInfo.distance}m` : ""}]`
+      : "";
   const doorSuffix =
     nav.blockingDoorGuid !== undefined ? ` [door: ${formatHexId(nav.blockingDoorGuid)}]` : "";
   const hostilesSuffix = nav.blockingGuids?.length
@@ -537,7 +646,7 @@ async function buildAndEmitEscalation(
   const overwhelmedSuffix = nav.overwhelmedVerdict
     ? ` [${formatOverwhelmedVerdict(nav.overwhelmedVerdict)}]`
     : "";
-  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${doorSuffix}${hostilesSuffix}${overwhelmedSuffix}`;
+  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${targetSuffix}${doorSuffix}${hostilesSuffix}${overwhelmedSuffix}`;
 
   await escalateWithPayload(
     ctx,
@@ -585,9 +694,11 @@ async function ensureHostileCombatStance(
         ctx.signal,
       )
       .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
-    threatened = indoor
-      ? hasSameFloorHostile(monsters, self.position?.coords.z ?? 0)
-      : monsters.some((m) => m.isHostile && !m.isDead);
+    const threats = await assessNearbyThreats(ctx.client, self.position, monsters, {
+      indoor,
+      signal: ctx.signal,
+    });
+    threatened = threats.visibleHostiles.length > 0;
   }
   if (!threatened) return;
 
@@ -632,8 +743,8 @@ export async function traverse(
   let totalKills = 0;
   let combatInterrupts = 0;
   let jumpAttempts = 0;
-  let clearWatchSuppressUntil = 0;
   const unreachableClearGuids = new Map<number, number>();
+  const unreachableWatchGuids = new Map<number, number>();
   const stalledTargetCounts = new Map<number, number>();
   let consecutiveStalls = 0;
   const allIncidents: NavIncident[] = [];
@@ -642,11 +753,14 @@ export async function traverse(
     totalMs: Math.max(0, Date.now() - startedAt),
     ...timingAccum,
   });
-  const activeExcludedClearGuids = (now: number): Set<number> | undefined => {
+  const activeExcludedGuids = (
+    ttlMap: Map<number, number>,
+    now: number,
+  ): Set<number> | undefined => {
     let excluded: Set<number> | undefined;
-    for (const [guid, until] of unreachableClearGuids) {
+    for (const [guid, until] of ttlMap) {
       if (until <= now) {
-        unreachableClearGuids.delete(guid);
+        ttlMap.delete(guid);
       } else {
         if (!excluded) excluded = new Set<number>();
         excluded.add(guid);
@@ -654,6 +768,8 @@ export async function traverse(
     }
     return excluded;
   };
+  const activeExcludedClearGuids = (now: number): Set<number> | undefined =>
+    activeExcludedGuids(unreachableClearGuids, now);
   const fleeBeforeEscalate = async (): Promise<void> => {
     await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false, survivalConfig }).catch((err) => {
       if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
@@ -701,7 +817,6 @@ export async function traverse(
       unreachableClearGuids.set(fallbackGuid, Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS);
     }
     consecutiveStalls++;
-    clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
     const shouldEscalate = forceEscalate || stallCount >= 2 || consecutiveStalls >= 2;
     const stallLabel = stallGuid !== null ? formatHexId(stallGuid) : "unknown";
     const errSuffix = cleared.stallDetails?.lastAttackError
@@ -760,32 +875,49 @@ export async function traverse(
     // silently dragging a multi-mob dungeon train into dead-end rooms.
     if (policy.combat === "clear" || policy.combat === "defensive") {
       const self = await ctx.client.getSelf(ctx.signal);
-      const monsters = await ctx.client
-        .getEntities(
-          {
-            category: "monster",
-            maxDistance: policy.combat === "clear" ? 16 : 12,
-            limit: 20,
-            includeFacts: true,
-            worldOnly: true,
-          },
-          ctx.signal,
-        )
-        .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
+      const [combatState, monsters] = await Promise.all([
+        policy.combat === "defensive"
+          ? ctx.client.getCombat(ctx.signal).catch(() => null)
+          : Promise.resolve(null),
+        ctx.client
+          .getEntities(
+            {
+              category: "monster",
+              maxDistance: policy.combat === "clear" ? 16 : 12,
+              limit: 20,
+              includeFacts: true,
+              worldOnly: true,
+            },
+            ctx.signal,
+          )
+          .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+      ]);
       const now = Date.now();
       const excludeGuids = activeExcludedClearGuids(now);
-      const candidates = (
+      const filteredMonsters = monsters.filter((m) => !excludeGuids?.has(m.guid));
+      const recentAttackers = new Set(combatState?.recentAttackers ?? []);
+      const threats = await assessNearbyThreats(ctx.client, self.position, filteredMonsters, {
+        recentAttackers,
+        signal: ctx.signal,
+      });
+      const shouldEngagePreStep =
         policy.combat === "clear"
-          ? monsters
-          : monsters.filter((m) => m.isTargetingSelf && !m.isDead && m.isHostile)
-      ).filter((m) => !excludeGuids?.has(m.guid));
-      if (hasSameFloorHostile(candidates, self.position?.coords.z ?? 0)) {
+          ? threats.visibleHostiles.length > 0
+          : threats.immediateAttackers.length > 0;
+      if (shouldEngagePreStep) {
+        const focusInRoom =
+          options.focusTargetGuid !== undefined &&
+          filteredMonsters.some(
+            (m) => toUint32(m.guid) === toUint32(options.focusTargetGuid as number),
+          );
         const combatStart = Date.now();
         const cleared = await engageCombat(ctx, {
+          ...(focusInRoom ? { targetGuid: options.focusTargetGuid } : {}),
           defensiveOnly: policy.combat === "defensive",
           maxRange: 18,
           maxKills: policy.combat === "clear" ? 6 : 3,
           maxDurationMs: policy.combat === "clear" ? 30_000 : 20_000,
+          fleeOnOverwhelmed: true,
           ...(excludeGuids ? { excludeGuids } : {}),
           survivalConfig,
           hudPrefix:
@@ -801,7 +933,7 @@ export async function traverse(
             unreachableClearGuids.delete(cleared.lastTargetGuid);
             stalledTargetCounts.delete(cleared.lastTargetGuid);
           }
-          if (options.onCombatCleared) {
+          if (cleared.reason !== "flee-needed" && options.onCombatCleared) {
             await options.onCombatCleared(cleared.kills);
           }
         }
@@ -842,11 +974,22 @@ export async function traverse(
       `- [ ] Traversing to **${options.goalLabel}** [combat:${policy.combat} | doors:${policy.doors}]`,
     ]);
 
+    const excludedClearGuids = activeExcludedClearGuids(Date.now());
     const clearRoomWatch: NavWatchSpec | undefined =
-      !navWatch && policy.combat === "clear" && Date.now() >= clearWatchSuppressUntil
-        ? { query: "*", category: "monster", maxDistance: 18, maxDeltaZ: SAME_FLOOR_MAX_DZ }
+      !navWatch && policy.combat === "clear"
+        ? {
+            query: "*",
+            category: "monster",
+            maxDistance: 18,
+            maxDeltaZ: SAME_FLOOR_MAX_DZ,
+            ...(excludedClearGuids ? { excludeGuids: excludedClearGuids } : {}),
+          }
         : undefined;
-    const effectiveWatch = navWatch ?? clearRoomWatch;
+    const excludedWatchGuids = activeExcludedGuids(unreachableWatchGuids, Date.now());
+    const effectiveWatch =
+      navWatch && excludedWatchGuids
+        ? { ...navWatch, excludeGuids: excludedWatchGuids }
+        : (navWatch ?? clearRoomWatch);
 
     const primaryDest = remainingDests[0] as LiveApiSchemas["WorldPosition"];
     const nav = await navigateToPosition(ctx, primaryDest, {
@@ -863,6 +1006,8 @@ export async function traverse(
     addNavTiming(nav.timing);
     if (nav.completedDestinations > 0) {
       remainingDests = remainingDests.slice(nav.completedDestinations);
+      unreachableWatchGuids.clear();
+      jumpAttempts = 0;
     }
     if (nav.incidents?.length) {
       allIncidents.push(...nav.incidents);
@@ -873,15 +1018,19 @@ export async function traverse(
       const spottedGuid = nav.spottedEntity.guid;
       const skipUntil = unreachableClearGuids.get(spottedGuid) ?? 0;
       if (Date.now() < skipUntil) {
-        clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
         continue;
       }
       // Under `clear` posture, spotting a hostile mid-route engages it inline and then resumes advancing!
+      const isFocusSpotted =
+        options.focusTargetGuid !== undefined &&
+        toUint32(spottedGuid) === toUint32(options.focusTargetGuid);
       const excludeGuids = activeExcludedClearGuids(Date.now());
       const combatStart = Date.now();
       const cleared = await engageCombat(ctx, {
+        ...(isFocusSpotted ? { targetGuid: options.focusTargetGuid } : {}),
         maxRange: 24,
         maxKills: 10,
+        fleeOnOverwhelmed: true,
         ...(excludeGuids ? { excludeGuids } : {}),
         survivalConfig,
         hudPrefix: `Clearing route (${options.goalLabel})`,
@@ -892,10 +1041,6 @@ export async function traverse(
         consecutiveStalls = 0;
         unreachableClearGuids.delete(spottedGuid);
         stalledTargetCounts.delete(spottedGuid);
-        if (options.onCombatCleared) {
-          await options.onCombatCleared(cleared.kills);
-        }
-        continue;
       }
       if (cleared.reason === "flee-needed") {
         await fleeBeforeEscalate();
@@ -905,6 +1050,12 @@ export async function traverse(
           reason: "overwhelmed",
         });
       }
+      if (cleared.kills > 0) {
+        if (options.onCombatCleared) {
+          await options.onCombatCleared(cleared.kills);
+        }
+        continue;
+      }
       if (cleared.reason === "stalled") {
         const escalated = await handleCombatStall(cleared, spottedGuid, nav);
         if (escalated) {
@@ -912,9 +1063,8 @@ export async function traverse(
         }
         continue;
       }
-      // Spotted mob had no LoS / sat behind a locked door — back off clear-watch & this target so we keep advancing.
+      // Spotted mob had no LoS / sat behind a locked door — exclude only that target so clear-watch stays armed.
       unreachableClearGuids.set(spottedGuid, Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS);
-      clearWatchSuppressUntil = Date.now() + UNREACHABLE_CLEAR_SUPPRESS_MS;
       continue;
     }
     if (nav.reason === "spotted-target" && nav.spottedEntity && policy.watch) {
@@ -928,6 +1078,7 @@ export async function traverse(
       );
       totalKills += resolved.addedKills;
       totalSteps += resolved.addedSteps;
+      addNavTiming(resolved.addedTiming);
       if (resolved.reached) {
         return {
           reached: true,
@@ -939,6 +1090,30 @@ export async function traverse(
           ...(allIncidents.length > 0 ? { incidents: allIncidents } : {}),
           timing: snapshotTiming(),
         };
+      }
+      if (
+        policy.watch.kind === "seek-portal" &&
+        resolved.failure?.code === "path-unreachable" &&
+        remainingDests.length > 0
+      ) {
+        // Portal is visible in PVS (e.g. down a pit or across a ledge) before the route reaches
+        // it; suppress briefly so we finish advancing/jumping rather than aborting prematurely.
+        unreachableWatchGuids.set(
+          nav.spottedEntity.guid,
+          Date.now() + UNREACHABLE_CLEAR_ENTITY_TTL_MS,
+        );
+        ctx.beat?.(
+          "nav",
+          `Spotted ${nav.spottedEntity.name} (${formatHexId(nav.spottedEntity.guid)}) is unreachable from here (${resolved.failure.engineReason ?? "no-path"}) — continuing route to ${options.goalLabel}`,
+          {
+            portalGuid: formatHexId(nav.spottedEntity.guid),
+            engineReason: resolved.failure.engineReason ?? null,
+          },
+        );
+        continue;
+      }
+      if (resolved.failure?.code === "overwhelmed") {
+        await fleeBeforeEscalate();
       }
       watchFailure = resolved.failure;
     } else if (nav.reached) {
@@ -962,22 +1137,29 @@ export async function traverse(
               )
               .catch(() => [] as LiveApiSchemas["EntitySummary"][])
           : [];
-        const activeAttackers = arriveSelf?.position
-          ? arriveMonsters.filter(
-              (m) =>
-                !m.isDead &&
-                m.isHostile &&
-                (m.isTargetingSelf || (m.distanceToSelf ?? Number.POSITIVE_INFINITY) <= 6) &&
-                hasSameFloorHostile([m], arriveSelf.position?.coords.z ?? 0),
-            )
-          : [];
-        if (activeAttackers.length >= 4) {
+        const arrivalThreats = arriveSelf?.position
+          ? await assessNearbyThreats(ctx.client, arriveSelf.position, arriveMonsters, {
+              signal: ctx.signal,
+            })
+          : null;
+        const activeAttackerGuids = new Set<number>();
+        if (arrivalThreats) {
+          for (const m of arrivalThreats.immediateAttackers) {
+            activeAttackerGuids.add(m.guid);
+          }
+          for (const m of arrivalThreats.visibleHostiles) {
+            if ((m.distanceToSelf ?? Number.POSITIVE_INFINITY) <= 6) {
+              activeAttackerGuids.add(m.guid);
+            }
+          }
+        }
+        if (activeAttackerGuids.size >= 4) {
           await fleeBeforeEscalate();
           return await escalateAndReturn({
             ...nav,
             reached: false,
             reason: "overwhelmed",
-            blockingGuids: activeAttackers.map((m) => toUint32(m.guid)),
+            blockingGuids: [...activeAttackerGuids].map((guid) => toUint32(guid)),
           });
         }
       }
@@ -1005,7 +1187,16 @@ export async function traverse(
       combatInterrupts < maxCombatInterrupts
     ) {
       combatInterrupts++;
-      const blockerGuid = nav.blockingGuids?.[0] ?? null;
+      const focusIsBlocking =
+        options.focusTargetGuid !== undefined &&
+        Boolean(
+          nav.blockingGuids?.some(
+            (g) => toUint32(g) === toUint32(options.focusTargetGuid as number),
+          ),
+        );
+      const blockerGuid = focusIsBlocking
+        ? (options.focusTargetGuid as number)
+        : (nav.blockingGuids?.[0] ?? null);
       const excludeGuids = activeExcludedClearGuids(Date.now());
       const combatStart = Date.now();
       const combat =
@@ -1018,14 +1209,17 @@ export async function traverse(
               maxDurationMs: 15_000,
               maxRange: 12,
               disableSummon: true,
+              fleeOnOverwhelmed: true,
               survivalConfig,
               hudPrefix: "Rush blocker clear",
             })
           : await engageCombat(ctx, {
+              ...(focusIsBlocking ? { targetGuid: options.focusTargetGuid } : {}),
               defensiveOnly: policy.combat === "defensive",
               maxKills: policy.combat === "defensive" ? 3 : 8,
               maxDurationMs: 30_000,
               maxRange: 18,
+              fleeOnOverwhelmed: true,
               ...(excludeGuids ? { excludeGuids } : {}),
               survivalConfig,
               hudPrefix: "Clearing hostiles",
@@ -1038,11 +1232,6 @@ export async function traverse(
           unreachableClearGuids.delete(blockerGuid);
           stalledTargetCounts.delete(blockerGuid);
         }
-        if (options.onCombatCleared) {
-          await options.onCombatCleared(combat.kills);
-        }
-        // Blocker cleared — resume monotonically from the remaining destinations!
-        continue;
       }
       if (combat.reason === "flee-needed") {
         await fleeBeforeEscalate();
@@ -1051,6 +1240,13 @@ export async function traverse(
           reached: false,
           reason: "overwhelmed",
         });
+      }
+      if (combat.kills > 0) {
+        if (options.onCombatCleared) {
+          await options.onCombatCleared(combat.kills);
+        }
+        // Blocker cleared — resume monotonically from the remaining destinations!
+        continue;
       }
       if (combat.reason === "stalled") {
         const escalated = await handleCombatStall(combat, blockerGuid, nav, true);
@@ -1099,6 +1295,10 @@ export async function traverse(
       });
       totalSteps += climb.hopsExecuted;
       if (climb.reached) {
+        unreachableWatchGuids.clear();
+        if (climb.hopsExecuted > 0) {
+          jumpAttempts = 0;
+        }
         continue;
       }
     }
@@ -1122,14 +1322,30 @@ export async function traverse(
 export interface FleeOptions {
   /** Maximum escape sprint hops before reporting status (default `3`). */
   maxHops?: number;
-  /** Outdoor hop distance in meters per escape leg (default `85`). */
+  /** Outdoor hop distance in meters per escape leg (default `45`). */
   hopDistanceM?: number;
-  /** Radius in meters that must be clear of living same-floor hostiles to count as safe (default `30`). */
+  /** Radius in meters that must be clear of living same-floor hostiles to count as fully clear (default `20`). */
   safeRadiusM?: number;
-  /** Rest briefly in safety until HP >= 80% and Stamina >= 50% (default `true`). */
+  /** Rest briefly in safety until HP >= 80% and Stamina >= 65% (default `true`). */
   recoverVitals?: boolean;
   /** Survival reflex config used while fleeing (defaults to `SPRINT_SURVIVAL_CONFIG`). */
   survivalConfig?: SurvivalConfig;
+}
+
+export type FleeStopMode = "clear" | "safer" | "continue";
+
+/** Snapshot of active threat metrics used to compare flee progress against the starting baseline. */
+export interface FleeThreatSnapshot {
+  /** Attackers currently targeting us or recently hitting us with LoS. */
+  activeAttackers: number;
+  /** Living same-floor hostiles with LoS inside `safeRadiusM`. */
+  nearbyHostiles: number;
+  /** Closest active attacker distance in meters (`Infinity` if none). */
+  closestAttackerM: number;
+  /** Whether HP dropped since the previous check. */
+  hpDropping: boolean;
+  /** Distance moved from the flee start position in meters. */
+  movedFromStartM: number;
 }
 
 /** Result returned by `fleeToSafety`. */
@@ -1138,6 +1354,10 @@ export interface FleeResult {
   hops: number;
   distanceMoved: number;
   remainingHostiles: number;
+  /** Active LoS attackers remaining when fleeing ended. */
+  activeAttackers?: number;
+  /** Whether flee exited because the spot was completely clear, safer than baseline, or incomplete. */
+  stopMode?: FleeStopMode;
 }
 
 const FLEE_HEADING_OFFSETS_RAD = [
@@ -1148,19 +1368,272 @@ const FLEE_HEADING_OFFSETS_RAD = [
   (-2 * Math.PI) / 3,
   Math.PI,
 ] as const;
+const DEFAULT_OUTDOOR_FLEE_HOP_M = 45;
+const DEFAULT_FLEE_SAFE_RADIUS_M = 20;
 const MIN_FLEE_HOP_PROGRESS_M = 10;
+const SAFER_MAX_ACTIVE_ATTACKERS = 2;
+const SAFER_MIN_ATTACKER_DIST_M = 14;
+const SAFER_MIN_DISPLACEMENT_M = 25;
+const INDOOR_FLEE_SAME_FLOOR_DZ_M = 3.5;
+const INDOOR_FLEE_RAMP_DZ_M = 14.0;
+const INDOOR_FLEE_SAFE_THREAT_CAP_M = 24.0;
+const INDOOR_FLEE_MIN_SAFE_THREAT_M = 10.0;
+const INDOOR_FLEE_DIST_PENALTY = 0.35;
+const INDOOR_FLEE_LOS_BREAK_BONUS = 15.0;
+const INDOOR_FLEE_SAFE_TRAIL_BONUS = 14.0;
+const INDOOR_FLEE_CORRIDOR_RADIUS_M = 10.0;
+const INDOOR_FLEE_CORRIDOR_MIN_T = 0.12;
+const INDOOR_FLEE_ROUTE_ACTIVE_PENALTY = 10.0;
+const INDOOR_FLEE_ROUTE_FRESH_PENALTY = 18.0;
+const OUTDOOR_FLEE_CORRIDOR_RADIUS_M = 18.0;
+const OUTDOOR_FLEE_CORRIDOR_MIN_T = 0.08;
+const OUTDOOR_FLEE_CORRIDOR_PENALTY = 30.0;
+const OUTDOOR_FLEE_ENDPOINT_RADIUS_M = 28.0;
+const OUTDOOR_FLEE_ENDPOINT_PENALTY = 25.0;
+const OUTDOOR_FLEE_HEADING_BONUS = 4.0;
+const OUTDOOR_FLEE_START_MIN_DIST_M = 4.0;
+const OUTDOOR_FLEE_START_REPEL_WEIGHT = 0.75;
+const OUTDOOR_FLEE_START_REPEL_RADIUS_M = 22.0;
+const OUTDOOR_FLEE_START_REPEL_PENALTY = 20.0;
+
+/** Closest point parameter `t in [0, 1]` and 2D Euclidean distance from `p` to segment `a -> b`. */
+function projectPointToSegment2d(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  px: number,
+  py: number,
+): { dist: number; t: number } {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  const t =
+    lenSq > 1e-6 ? Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq)) : 0;
+  return {
+    dist: Math.hypot(px - (ax + abx * t), py - (ay + aby * t)),
+    t,
+  };
+}
 
 /**
- * Compute an outdoor flee target `hopDistanceM` meters away from the distance-weighted centroid
- * of nearby hostiles (closer threats repel more strongly), optionally rotated by `angleOffsetRad`
- * when retrying around steep cliffs or unwalkable terrain.
+ * BFS walkable indoor portal adjacency from `selfCell`, mapping each reachable cell ID to the
+ * strictly intermediate cells crossed on the shortest walkable route (excluding start & dest).
  */
-export function chooseFleeDestination(
+function buildIndoorRouteIntermediateCells(
+  topology: LiveApiSchemas["WorldCellsView"],
+  selfCell: number,
+): Map<number, Set<number>> {
+  const cellSet = new Set<number>();
+  const adjacency = new Map<number, Set<number>>();
+  const addEdge = (a: number, b: number): void => {
+    let neighbors = adjacency.get(a);
+    if (!neighbors) {
+      neighbors = new Set<number>();
+      adjacency.set(a, neighbors);
+    }
+    neighbors.add(b);
+  };
+  for (const cell of topology.cells) {
+    cellSet.add(toUint32(cell.cellId));
+  }
+  for (const cell of topology.cells) {
+    const a = toUint32(cell.cellId);
+    for (const portal of cell.portals) {
+      if (portal.isOutdoor || !portal.walkable || portal.otherCellId == null) continue;
+      const b = toUint32(portal.otherCellId);
+      if (b === a || !cellSet.has(b)) continue;
+      addEdge(a, b);
+      addEdge(b, a);
+    }
+  }
+  const routes = new Map<number, Set<number>>();
+  if (!adjacency.has(selfCell)) return routes;
+  const queue: number[] = [selfCell];
+  const parent = new Map<number, number | null>([[selfCell, null]]);
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i] as number;
+    const neighbors = adjacency.get(cur);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (parent.has(next)) continue;
+      parent.set(next, cur);
+      queue.push(next);
+      const intermediate = new Set<number>();
+      let step: number | null = cur;
+      while (step !== null && step !== selfCell) {
+        intermediate.add(step);
+        step = parent.get(step) ?? null;
+      }
+      routes.set(next, intermediate);
+    }
+  }
+  return routes;
+}
+
+function computeIndoorRoutePenalty(
+  hopStartPos: LiveApiSchemas["WorldPosition"],
+  destPos: LiveApiSchemas["WorldPosition"],
+  allHostiles: readonly LiveApiSchemas["EntitySummary"][],
+  routeIntermediateCells: ReadonlySet<number> | undefined,
+  activeThreatCells: ReadonlySet<number> | undefined,
+): number {
+  const selfZ = hopStartPos.coords.z;
+  let penalty = 0;
+  for (const h of allHostiles) {
+    if (!h.position) continue;
+    const hCell = toUint32(h.position.landblockId);
+    const isFresh =
+      activeThreatCells !== undefined &&
+      activeThreatCells.size > 0 &&
+      !activeThreatCells.has(hCell);
+    const unitPenalty = isFresh
+      ? INDOOR_FLEE_ROUTE_FRESH_PENALTY
+      : INDOOR_FLEE_ROUTE_ACTIVE_PENALTY;
+    if (routeIntermediateCells !== undefined) {
+      if (routeIntermediateCells.has(hCell)) {
+        penalty += unitPenalty;
+      }
+      continue;
+    }
+    if (Math.abs(h.position.coords.z - selfZ) > INDOOR_FLEE_SAME_FLOOR_DZ_M) continue;
+    if (distance3d(h.position.coords, destPos.coords) < 3.5) continue;
+    const { dist, t } = projectPointToSegment2d(
+      hopStartPos.coords.x,
+      hopStartPos.coords.y,
+      destPos.coords.x,
+      destPos.coords.y,
+      h.position.coords.x,
+      h.position.coords.y,
+    );
+    if (t < INDOOR_FLEE_CORRIDOR_MIN_T || dist >= INDOOR_FLEE_CORRIDOR_RADIUS_M) continue;
+    const proximity = 1 - dist / INDOOR_FLEE_CORRIDOR_RADIUS_M;
+    penalty += proximity * proximity * unitPenalty;
+  }
+  return penalty;
+}
+
+/**
+ * Decide whether fleeing reached a completely clear spot, became meaningfully safer than the
+ * starting baseline, or should keep hopping.
+ */
+export function evaluateFleeStop(
+  current: FleeThreatSnapshot,
+  baseline: FleeThreatSnapshot | null,
+  hopsCompleted: number,
+): { stop: boolean; escaped: boolean; mode: FleeStopMode } {
+  if (current.activeAttackers === 0 && !current.hpDropping && current.nearbyHostiles === 0) {
+    return { stop: true, escaped: true, mode: "clear" };
+  }
+  if (
+    hopsCompleted >= 1 &&
+    current.movedFromStartM >= MIN_FLEE_HOP_PROGRESS_M &&
+    !current.hpDropping
+  ) {
+    // Unaggroed bystanders inside `safeRadiusM` should not force cross-zone sprints once we
+    // broke LoS/aggro from every active attacker.
+    if (current.activeAttackers === 0) {
+      return { stop: true, escaped: true, mode: "safer" };
+    }
+    if (
+      baseline !== null &&
+      current.activeAttackers < baseline.activeAttackers &&
+      current.activeAttackers <= SAFER_MAX_ACTIVE_ATTACKERS &&
+      (current.closestAttackerM >= SAFER_MIN_ATTACKER_DIST_M ||
+        current.movedFromStartM >= SAFER_MIN_DISPLACEMENT_M)
+    ) {
+      return { stop: true, escaped: true, mode: "safer" };
+    }
+  }
+  return { stop: false, escaped: false, mode: "continue" };
+}
+
+/**
+ * Rank unvisited indoor cells within `maxDz` vertical delta, preferring recently cleared/visited
+ * retreat cells and nearby PVS/LoS-break pockets whose route avoids crossing fresh hostiles.
+ */
+export function selectIndoorFleeCandidates(
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+  hopStartPos: LiveApiSchemas["WorldPosition"],
+  allHostiles: readonly LiveApiSchemas["EntitySummary"][],
+  triedIndoorCellIds: ReadonlySet<number>,
+  maxDz: number,
+  activeThreatCells?: ReadonlySet<number>,
+  safeCellIds?: ReadonlySet<number>,
+): Array<{
+  cellId: number;
+  pos: LiveApiSchemas["WorldPosition"];
+  score: number;
+  breaksLos: boolean;
+  inSafeTrail: boolean;
+}> {
+  if (!topology) return [];
+  const selfCell = toUint32(hopStartPos.landblockId);
+  const selfZ = hopStartPos.coords.z;
+  const routeMap = buildIndoorRouteIntermediateCells(topology, selfCell);
+  const candidates: Array<{
+    cellId: number;
+    pos: LiveApiSchemas["WorldPosition"];
+    score: number;
+    breaksLos: boolean;
+    inSafeTrail: boolean;
+  }> = [];
+  for (const cell of topology.cells) {
+    const cid = toUint32(cell.cellId);
+    if (cid === selfCell || triedIndoorCellIds.has(cid)) continue;
+    if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > maxDz) continue;
+    const pos = resolveCellFloorPosition(cell);
+    const distFromSelf = worldDistance(hopStartPos, pos) ?? 0;
+    if (distFromSelf < 6.0) continue;
+    const minThreat = allHostiles.reduce(
+      (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
+      99,
+    );
+    const clampedSafety = Math.min(minThreat, INDOOR_FLEE_SAFE_THREAT_CAP_M);
+    const breaksLos =
+      activeThreatCells && activeThreatCells.size > 0
+        ? !cell.visibleCells.some((vc) => activeThreatCells.has(toUint32(vc)))
+        : false;
+    // Only reward LoS breaks or cleared-trail cells when the pocket itself stays clear of hostiles.
+    const losBonus =
+      breaksLos && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M ? INDOOR_FLEE_LOS_BREAK_BONUS : 0;
+    const inSafeTrail = Boolean(safeCellIds?.has(cid));
+    const safeTrailBonus =
+      inSafeTrail && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M ? INDOOR_FLEE_SAFE_TRAIL_BONUS : 0;
+    const routePenalty = computeIndoorRoutePenalty(
+      hopStartPos,
+      pos,
+      allHostiles,
+      routeMap.get(cid),
+      activeThreatCells,
+    );
+    const score =
+      clampedSafety -
+      distFromSelf * INDOOR_FLEE_DIST_PENALTY +
+      losBonus +
+      safeTrailBonus -
+      routePenalty;
+    candidates.push({ cellId: cid, pos, score, breaksLos, inSafeTrail });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.slice(0, 6);
+}
+
+/** Ranked outdoor flee candidate ray scored by corridor, endpoint, and anti-backtrack safety. */
+export interface OutdoorFleeCandidate {
+  pos: LiveApiSchemas["WorldPosition"];
+  angleOffsetRad: number;
+  score: number;
+  corridorThreat: number;
+  endpointThreat: number;
+  backtrackPenalty: number;
+}
+
+function computeOutdoorFleeBaseVector(
   selfPos: LiveApiSchemas["WorldPosition"],
   hostiles: readonly LiveApiSchemas["EntitySummary"][],
-  hopDistanceM = 85,
-  angleOffsetRad = 0,
-): LiveApiSchemas["WorldPosition"] {
+  fleeStartPos?: LiveApiSchemas["WorldPosition"] | null,
+): { ux: number; uy: number } {
   const selfGlobal = outdoorGlobalXY(selfPos);
   let rx = 0;
   let ry = 0;
@@ -1177,13 +1650,148 @@ export function chooseFleeDestination(
     rx += (dx / len) * weight;
     ry += (dy / len) * weight;
   }
+  if (fleeStartPos && !isIndoorLandblock(fleeStartPos.landblockId)) {
+    const startGlobal = outdoorGlobalXY(fleeStartPos);
+    const dx = selfGlobal.x - startGlobal.x;
+    const dy = selfGlobal.y - startGlobal.y;
+    const startDist = Math.hypot(dx, dy);
+    if (startDist >= OUTDOOR_FLEE_START_MIN_DIST_M) {
+      const weight = OUTDOOR_FLEE_START_REPEL_WEIGHT / Math.max(startDist, 8.0);
+      rx += (dx / startDist) * weight;
+      ry += (dy / startDist) * weight;
+    }
+  }
   const rLen = Math.hypot(rx, ry);
-  const baseUx = rLen > 0.05 ? rx / rLen : 0;
-  const baseUy = rLen > 0.05 ? ry / rLen : -1;
-  const cos = Math.cos(angleOffsetRad);
-  const sin = Math.sin(angleOffsetRad);
-  const ux = baseUx * cos - baseUy * sin;
-  const uy = baseUx * sin + baseUy * cos;
+  return rLen > 0.05 ? { ux: rx / rLen, uy: ry / rLen } : { ux: 0, uy: -1 };
+}
+
+/**
+ * Score all candidate outdoor flee rays (`FLEE_HEADING_OFFSETS_RAD`) against hostiles along the
+ * travel segment, hostiles near the landing endpoint, and backtracking toward `fleeStartPos`.
+ */
+export function rankOutdoorFleeDestinations(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  hostiles: readonly LiveApiSchemas["EntitySummary"][],
+  hopDistanceM = DEFAULT_OUTDOOR_FLEE_HOP_M,
+  fleeStartPos?: LiveApiSchemas["WorldPosition"] | null,
+): OutdoorFleeCandidate[] {
+  const selfGlobal = outdoorGlobalXY(selfPos);
+  const base = computeOutdoorFleeBaseVector(selfPos, hostiles, fleeStartPos);
+  const outdoorHostiles = hostiles
+    .filter((h) => h.position && !isIndoorLandblock(h.position.landblockId))
+    .map((h) => outdoorGlobalXY(h.position as LiveApiSchemas["WorldPosition"]));
+  const startGlobal =
+    fleeStartPos && !isIndoorLandblock(fleeStartPos.landblockId)
+      ? outdoorGlobalXY(fleeStartPos)
+      : null;
+  const checkStartBacktrack =
+    startGlobal !== null &&
+    Math.hypot(selfGlobal.x - startGlobal.x, selfGlobal.y - startGlobal.y) >=
+      OUTDOOR_FLEE_START_MIN_DIST_M;
+
+  const candidates: OutdoorFleeCandidate[] = [];
+  for (const angleOffsetRad of FLEE_HEADING_OFFSETS_RAD) {
+    const cos = Math.cos(angleOffsetRad);
+    const sin = Math.sin(angleOffsetRad);
+    const ux = base.ux * cos - base.uy * sin;
+    const uy = base.ux * sin + base.uy * cos;
+    const dest = offsetOutdoorPosition(
+      selfPos,
+      ux * hopDistanceM,
+      uy * hopDistanceM,
+      selfPos.coords.z,
+    );
+    const destGlobal = outdoorGlobalXY(dest);
+
+    let corridorThreat = 0;
+    let endpointThreat = 0;
+    for (const hPos of outdoorHostiles) {
+      const { dist: segDist, t } = projectPointToSegment2d(
+        selfGlobal.x,
+        selfGlobal.y,
+        destGlobal.x,
+        destGlobal.y,
+        hPos.x,
+        hPos.y,
+      );
+      if (t >= OUTDOOR_FLEE_CORRIDOR_MIN_T && segDist < OUTDOOR_FLEE_CORRIDOR_RADIUS_M) {
+        const prox = 1 - segDist / OUTDOOR_FLEE_CORRIDOR_RADIUS_M;
+        corridorThreat += prox * prox * OUTDOOR_FLEE_CORRIDOR_PENALTY;
+      }
+      const endDist = Math.hypot(hPos.x - destGlobal.x, hPos.y - destGlobal.y);
+      if (endDist < OUTDOOR_FLEE_ENDPOINT_RADIUS_M) {
+        const prox = 1 - endDist / OUTDOOR_FLEE_ENDPOINT_RADIUS_M;
+        endpointThreat += prox * prox * OUTDOOR_FLEE_ENDPOINT_PENALTY;
+      }
+    }
+
+    let backtrackPenalty = 0;
+    if (checkStartBacktrack && startGlobal !== null) {
+      const { dist: startSegDist, t: startT } = projectPointToSegment2d(
+        selfGlobal.x,
+        selfGlobal.y,
+        destGlobal.x,
+        destGlobal.y,
+        startGlobal.x,
+        startGlobal.y,
+      );
+      const startEndDist = Math.hypot(startGlobal.x - destGlobal.x, startGlobal.y - destGlobal.y);
+      if (
+        (startT >= OUTDOOR_FLEE_CORRIDOR_MIN_T &&
+          startSegDist < OUTDOOR_FLEE_START_REPEL_RADIUS_M) ||
+        startEndDist < OUTDOOR_FLEE_START_REPEL_RADIUS_M
+      ) {
+        const closest = Math.min(
+          startT >= OUTDOOR_FLEE_CORRIDOR_MIN_T ? startSegDist : Infinity,
+          startEndDist,
+        );
+        const prox = Math.max(0, 1 - closest / OUTDOOR_FLEE_START_REPEL_RADIUS_M);
+        backtrackPenalty = Math.max(0.5, prox) * OUTDOOR_FLEE_START_REPEL_PENALTY;
+      }
+    }
+
+    const score =
+      Math.cos(angleOffsetRad) * OUTDOOR_FLEE_HEADING_BONUS -
+      corridorThreat -
+      endpointThreat -
+      backtrackPenalty;
+    candidates.push({
+      pos: dest,
+      angleOffsetRad,
+      score,
+      corridorThreat,
+      endpointThreat,
+      backtrackPenalty,
+    });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates;
+}
+
+/**
+ * Compute an outdoor flee target `hopDistanceM` meters away from nearby hostiles (and optionally
+ * `fleeStartPos`). When `angleOffsetRad` is omitted, returns the safest ray across
+ * `FLEE_HEADING_OFFSETS_RAD` scored by corridor + endpoint threats; when specified, returns the
+ * exact heading rotated by `angleOffsetRad` from the weighted away vector.
+ */
+export function chooseFleeDestination(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  hostiles: readonly LiveApiSchemas["EntitySummary"][],
+  hopDistanceM = DEFAULT_OUTDOOR_FLEE_HOP_M,
+  angleOffsetRad?: number,
+  fleeStartPos?: LiveApiSchemas["WorldPosition"] | null,
+): LiveApiSchemas["WorldPosition"] {
+  if (angleOffsetRad === undefined) {
+    const ranked = rankOutdoorFleeDestinations(selfPos, hostiles, hopDistanceM, fleeStartPos);
+    const best = ranked[0];
+    if (best) return best.pos;
+  }
+  const base = computeOutdoorFleeBaseVector(selfPos, hostiles, fleeStartPos);
+  const offset = angleOffsetRad ?? 0;
+  const cos = Math.cos(offset);
+  const sin = Math.sin(offset);
+  const ux = base.ux * cos - base.uy * sin;
+  const uy = base.ux * sin + base.uy * cos;
   return offsetOutdoorPosition(selfPos, ux * hopDistanceM, uy * hopDistanceM, selfPos.coords.z);
 }
 
@@ -1246,15 +1854,11 @@ export async function restToRecoverVitals(
       .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
     const livingHostiles = monsters.filter((m) => m.isHostile && !m.isDead);
     if (livingHostiles.length === 0) return 0;
-    const indoor = s.position ? isIndoorLandblock(s.position.landblockId) : false;
-    if (!indoor) return livingHostiles.length;
-    const selfZ = s.position?.coords.z ?? 0;
-    const rampLos = await resolveRampHostileLos(ctx.client, livingHostiles, s.position, {
+    const threats = await assessNearbyThreats(ctx.client, s.position, livingHostiles, {
+      visibleRangeM: safeRadiusM,
       signal: ctx.signal,
     });
-    return hasSameFloorHostile(monsters, selfZ, { ...(rampLos ? { losMap: rampLos } : {}) })
-      ? livingHostiles.length
-      : 0;
+    return threats.visibleHostiles.length;
   };
 
   const initialSelf = await ctx.client.getSelf(ctx.signal);
@@ -1362,15 +1966,15 @@ export async function restToRecoverVitals(
 
 /**
  * Disengage from combat and sprint clear of aggro while preserving active combat defense stance,
- * repeating hops until attackers drop leash and no same-floor hostiles remain within `safeRadiusM`.
+ * stopping once completely clear or meaningfully safer than the starting threat baseline.
  */
 export async function fleeToSafety(
   ctx: TaskContext,
   options: FleeOptions = {},
 ): Promise<FleeResult> {
   const maxHops = Math.max(1, options.maxHops ?? 3);
-  const hopDistanceM = Math.max(25, options.hopDistanceM ?? 85);
-  const safeRadiusM = Math.max(15, options.safeRadiusM ?? 30);
+  const hopDistanceM = Math.max(20, options.hopDistanceM ?? DEFAULT_OUTDOOR_FLEE_HOP_M);
+  const safeRadiusM = Math.max(12, options.safeRadiusM ?? DEFAULT_FLEE_SAFE_RADIUS_M);
   const recoverVitals = options.recoverVitals !== false;
   const survivalConfig = options.survivalConfig ?? SPRINT_SURVIVAL_CONFIG;
   const survivalResources = await loadSurvivalResources(ctx);
@@ -1391,6 +1995,10 @@ export async function fleeToSafety(
   let hops = 0;
   let escaped = false;
   let remainingHostiles = 0;
+  let activeAttackers = 0;
+  let stopMode: FleeStopMode = "continue";
+  let baselineThreat: FleeThreatSnapshot | null = null;
+  let prevHp: number | null = null;
   const triedIndoorCellIds = new Set<number>();
 
   const didTeleportFromStart = (
@@ -1426,47 +2034,50 @@ export async function fleeToSafety(
     ]);
     if (!self.position || self.health <= 0 || didTeleportFromStart(self.position)) {
       escaped = false;
+      stopMode = "continue";
       break;
     }
     await runSurvivalReflex(ctx, self, survivalResources, survivalConfig);
 
     const indoor = isIndoorLandblock(self.position.landblockId);
-    const selfZ = self.position.coords.z;
-    const rampLos = indoor
-      ? await resolveRampHostileLos(ctx.client, monsters, self.position, {
-          maxDistance: safeRadiusM,
-          signal: ctx.signal,
-        })
-      : undefined;
-    const nearbyThreats = monsters.filter(
-      (m) =>
-        m.isHostile &&
-        !m.isDead &&
-        m.position != null &&
-        (m.distanceToSelf ?? 999) <= safeRadiusM &&
-        (!indoor ||
-          Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ ||
-          (Math.abs(m.position.coords.z - selfZ) <= OPEN_AIR_LOS_MAX_DZ &&
-            rampLos?.get(m.guid) === true)),
-    );
-    remainingHostiles = nearbyThreats.length;
-    // Count only recent attackers that are still alive and nearby (not stale ring-buffer entries
-    // whose owner has already been left far behind after breaking leash).
+    const hpDropping = prevHp !== null && self.health < prevHp;
+    prevHp = self.health;
     const recentAttackerSet = new Set(combat?.recentAttackers ?? []);
-    const activeNearbyAttackers = monsters.filter(
-      (m) =>
-        !m.isDead &&
-        m.isHostile &&
-        (m.isTargetingSelf || recentAttackerSet.has(m.guid)) &&
-        (!indoor ||
-          m.position == null ||
-          Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ ||
-          (Math.abs(m.position.coords.z - selfZ) <= OPEN_AIR_LOS_MAX_DZ &&
-            rampLos?.get(m.guid) === true)),
-    ).length;
+    // Flee breaks leash once no eligible hostile has LoS AND HP is no longer dropping (so shutting
+    // a door or rounding a corner actually escapes, while active non-LoS drains still keep us moving).
+    const threats = await assessNearbyThreats(ctx.client, self.position, monsters, {
+      indoor,
+      recentAttackers: recentAttackerSet,
+      visibleRangeM: safeRadiusM,
+      includeRecentWithoutLos: false,
+      hpDropping,
+      signal: ctx.signal,
+    });
+    const nearbyThreats = threats.visibleHostiles;
+    remainingHostiles = nearbyThreats.length;
+    activeAttackers = threats.immediateAttackers.length;
+    const closestAttackerM = threats.immediateAttackers.reduce((min, a) => {
+      const dist =
+        a.distanceToSelf ??
+        (self.position && a.position ? (worldDistance(self.position, a.position) ?? 0) : 0);
+      return Math.min(min, dist);
+    }, Number.POSITIVE_INFINITY);
+    const movedFromStartM = startPos ? (worldDistance(startPos, self.position) ?? 0) : 0;
+    const snapshot: FleeThreatSnapshot = {
+      activeAttackers,
+      nearbyHostiles: remainingHostiles,
+      closestAttackerM,
+      hpDropping,
+      movedFromStartM,
+    };
+    if (baselineThreat === null) {
+      baselineThreat = snapshot;
+    }
 
-    if (remainingHostiles === 0 && activeNearbyAttackers === 0) {
-      escaped = true;
+    const decision = evaluateFleeStop(snapshot, baselineThreat, hops);
+    if (decision.stop) {
+      escaped = decision.escaped;
+      stopMode = decision.mode;
       break;
     }
     if (hop >= maxHops) break;
@@ -1478,13 +2089,20 @@ export async function fleeToSafety(
 
     const hopStartPos = self.position;
     const tryFleeTargets = async (
-      targets: readonly { pos: LiveApiSchemas["WorldPosition"]; cellId?: number }[],
+      targets: readonly {
+        pos: LiveApiSchemas["WorldPosition"];
+        cellId?: number;
+        breaksLos?: boolean;
+      }[],
       arrivalDistance: number,
+      doorPolicy: DoorPolicy = "avoid",
+      markTried = true,
     ): Promise<boolean> => {
+      const fromCell = formatHexId(toUint32(hopStartPos.landblockId));
       for (const target of targets) {
         await ctx.checkpoint();
         if (ctx.signal.aborted) break;
-        if (target.cellId !== undefined) {
+        if (markTried && target.cellId !== undefined) {
           triedIndoorCellIds.add(target.cellId);
         }
         const nav = await navigateToPosition(ctx, target.pos, {
@@ -1492,21 +2110,43 @@ export async function fleeToSafety(
           ignoreHostileBlockers: true,
           survivalConfig,
           maxSteps: 12,
-          doorPolicy: "avoid",
+          doorPolicy,
         }).catch((err) => {
           if (err instanceof PausedInterruptedError || ctx.signal.aborted) throw err;
           return null;
         });
-        if (nav?.reached) return true;
         const afterHop = await ctx.client.getSelf(ctx.signal).catch(() => null);
         if (
-          !afterHop?.position ||
-          afterHop.health <= 0 ||
-          didTeleportFromStart(afterHop.position)
+          !nav?.reached &&
+          (!afterHop?.position || afterHop.health <= 0 || didTeleportFromStart(afterHop.position))
         ) {
           return false;
         }
-        if ((worldDistance(hopStartPos, afterHop.position) ?? 0) >= MIN_FLEE_HOP_PROGRESS_M) {
+        const progressM = afterHop?.position
+          ? (worldDistance(hopStartPos, afterHop.position) ?? 0)
+          : 0;
+        if (nav?.reached || progressM >= MIN_FLEE_HOP_PROGRESS_M) {
+          if (target.cellId !== undefined) {
+            triedIndoorCellIds.add(target.cellId);
+          }
+          const landedCell = afterHop?.position ? toUint32(afterHop.position.landblockId) : null;
+          if (landedCell !== null) {
+            triedIndoorCellIds.add(landedCell);
+          }
+          const toCell = formatHexId(landedCell ?? toUint32(target.pos.landblockId));
+          ctx.beat?.(
+            "nav",
+            `Flee hop ${hops}: ${fromCell} -> ${toCell} (${Math.round(progressM)}m, ${doorPolicy}${target.breaksLos ? ", LoS-break" : ""})`,
+            {
+              hop: hops,
+              fromCell,
+              toCell,
+              progressM: Math.round(progressM),
+              doorPolicy,
+              breaksLos: Boolean(target.breaksLos),
+              reached: Boolean(nav?.reached),
+            },
+          );
           return true;
         }
       }
@@ -1514,59 +2154,92 @@ export async function fleeToSafety(
     };
 
     if (indoor) {
-      const candidates: Array<{
-        cellId: number;
-        pos: LiveApiSchemas["WorldPosition"];
-        score: number;
-      }> = [];
-      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
-      if (topology) {
-        const selfCell = toUint32(hopStartPos.landblockId);
-        for (const cell of topology.cells) {
-          const cid = toUint32(cell.cellId);
-          if (cid === selfCell || triedIndoorCellIds.has(cid)) continue;
-          if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > 3.5) continue;
-          const pos = resolveCellFloorPosition(cell);
-          if ((worldDistance(hopStartPos, pos) ?? 0) < 6.0) continue;
-          const minThreat = nearbyThreats.reduce(
-            (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
-            99,
-          );
-          candidates.push({ cellId: cid, pos, score: minThreat });
+      const fromCellId = toUint32(hopStartPos.landblockId);
+      triedIndoorCellIds.add(fromCellId);
+      evictSafeIndoorCell(ctx.state, fromCellId);
+      const allHostiles = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
+      const threatPool = allHostiles.length > 0 ? allHostiles : nearbyThreats;
+      const activeThreatCells = new Set<number>();
+      for (const h of nearbyThreats) {
+        if (h.position != null) {
+          activeThreatCells.add(toUint32(h.position.landblockId));
         }
-        candidates.sort((a, b) => b.score - a.score);
       }
-      const selected = candidates.slice(0, 6);
-      if (selected.length === 0 || !(await tryFleeTargets(selected, 2.0))) {
+      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+      const safeCellIds = loadSafeIndoorCells(ctx.state, hopStartPos.landblockId);
+      const sameFloor = selectIndoorFleeCandidates(
+        topology,
+        hopStartPos,
+        threatPool,
+        triedIndoorCellIds,
+        INDOOR_FLEE_SAME_FLOOR_DZ_M,
+        activeThreatCells,
+        safeCellIds,
+      );
+      let moved = sameFloor.length > 0 && (await tryFleeTargets(sameFloor, 2.0, "avoid", false));
+      if (!moved && !ctx.signal.aborted) {
+        // Closed doors or steep ramps can trap pure same-floor `avoid` flees (e.g. LVL -4 rooms).
+        // Retry same-floor cells opening unlocked doors first, then expand vertically to ramps/stairs.
+        if (sameFloor.length > 0) {
+          moved = await tryFleeTargets(sameFloor, 2.0, "open-only", true);
+        }
+        if (!moved && !ctx.signal.aborted) {
+          const rampCandidates = selectIndoorFleeCandidates(
+            topology,
+            hopStartPos,
+            threatPool,
+            triedIndoorCellIds,
+            INDOOR_FLEE_RAMP_DZ_M,
+            activeThreatCells,
+            safeCellIds,
+          );
+          if (rampCandidates.length > 0) {
+            moved = await tryFleeTargets(rampCandidates, 2.0, "open-only", true);
+          }
+        }
+      }
+      if (!moved) {
         break;
       }
     } else {
       const repellers = monsters.filter((m) => m.isHostile && !m.isDead && m.position != null);
-      const escapeTargets = FLEE_HEADING_OFFSETS_RAD.map((angleOffset) => ({
-        pos: chooseFleeDestination(hopStartPos, repellers, hopDistanceM, angleOffset),
-      }));
+      const escapeTargets = rankOutdoorFleeDestinations(
+        hopStartPos,
+        repellers,
+        hopDistanceM,
+        startPos,
+      );
       if (!(await tryFleeTargets(escapeTargets, 12.0))) {
         break;
       }
     }
   }
 
-  // Brief recovery pause once safe so standby-defense or follow-up fights don't catch us limping.
+  // Brief recovery pause once safe: lie down only when fully clear; when merely safer (unaggroed
+  // bystanders or distant attackers remain), stay standing in combat stance and run reflex heals.
   if (escaped && recoverVitals) {
-    const restRes = await restToRecoverVitals(ctx, {
-      safeRadiusM,
-      targetHpFrac: 0.8,
-      targetStamFrac: 0.65,
-      maxWaitMs: 12_000,
-      hudPrefix: "Escaped aggro — recovering vitals",
-    });
-    if (restRes.threatened) {
-      escaped = false;
-      remainingHostiles = restRes.remainingHostiles;
-    } else if (!restRes.recovered) {
-      const postRestSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
-      if (postRestSelf) {
-        await runSurvivalReflex(ctx, postRestSelf, survivalResources, DEFAULT_SURVIVAL_CONFIG);
+    if (stopMode === "clear") {
+      const restRes = await restToRecoverVitals(ctx, {
+        safeRadiusM,
+        targetHpFrac: 0.8,
+        targetStamFrac: 0.65,
+        maxWaitMs: 12_000,
+        hudPrefix: "Escaped aggro — recovering vitals",
+      });
+      if (restRes.threatened) {
+        escaped = false;
+        stopMode = "continue";
+        remainingHostiles = restRes.remainingHostiles;
+      } else if (!restRes.recovered) {
+        const postRestSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+        if (postRestSelf) {
+          await runSurvivalReflex(ctx, postRestSelf, survivalResources, DEFAULT_SURVIVAL_CONFIG);
+        }
+      }
+    } else {
+      const postFleeSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      if (postFleeSelf) {
+        await runSurvivalReflex(ctx, postFleeSelf, survivalResources, DEFAULT_SURVIVAL_CONFIG);
       }
     }
   }
@@ -1577,20 +2250,45 @@ export async function fleeToSafety(
   const teleported = didTeleportFromStart(endSelf?.position);
   if (teleported || (endSelf !== null && endSelf.health <= 0)) {
     escaped = false;
+    stopMode = "continue";
   }
+  // Only mark the destination safe when fully clear; `stopMode === "safer"` still has active
+  // attackers or nearby hostiles and would poison future flees into ping-ponging back to it.
+  if (
+    escaped &&
+    stopMode === "clear" &&
+    endSelf?.position &&
+    isIndoorLandblock(endSelf.position.landblockId)
+  ) {
+    recordSafeIndoorCell(ctx.state, endSelf.position.landblockId);
+  }
+  const baselineAttackers = baselineThreat?.activeAttackers ?? activeAttackers;
   ctx.beat?.(
     "nav",
     teleported
       ? `Flee interrupted by teleport/death (${Math.round(distanceMoved)}m)`
       : escaped
-        ? `Fled to safety in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
+        ? stopMode === "safer"
+          ? `Fled to safety (safer: ${baselineAttackers}->${activeAttackers} attackers, ${remainingHostiles} nearby) in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
+          : `Fled to safety in ${hops} hop(s) (${Math.round(distanceMoved)}m)`
         : `Flee incomplete after ${hops} hop(s) (${remainingHostiles} hostiles still nearby)`,
-    { escaped, hops, distanceMoved: Math.round(distanceMoved), remainingHostiles, teleported },
+    {
+      escaped,
+      stopMode,
+      hops,
+      distanceMoved: Math.round(distanceMoved),
+      remainingHostiles,
+      activeAttackers,
+      baselineAttackers,
+      teleported,
+    },
   );
   return {
     escaped,
     hops,
     distanceMoved: Math.round(distanceMoved),
     remainingHostiles,
+    activeAttackers,
+    stopMode,
   };
 }

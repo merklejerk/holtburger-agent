@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
-import { PausedInterruptedError } from "../src/sdk/index.js";
+import {
+  HIGH_BURDEN_WARNING_THRESHOLD,
+  OVERBURDENED_THRESHOLD,
+  PausedInterruptedError,
+} from "../src/sdk/index.js";
 import { PORTAL_RECALL_SPELL_IDS, type PortalTiesDocument } from "../src/sdk/portal-ties.js";
 import {
+  enforceTravelBurdenGuard,
   pickupWorldEntity,
   resolveIndoorCellDestination,
   resolveTravelEntityTarget,
@@ -155,6 +160,49 @@ describe("resolveIndoorCellDestination", () => {
     if (okRes.ok) {
       expect(okRes.position.landblockId).toBe(0x0165011f);
       expect(okRes.position.coords).toEqual({ x: 10, y: 10, z: -12 });
+    }
+  });
+
+  it("suggests multi-hop/non-walkable portal floor cells and falls back to same-column floor cells", () => {
+    const upperAir = {
+      cellId: 0x027d015d,
+      origin: { x: 20, y: 20, z: 12 },
+      floorPoint: null,
+      portals: [{ otherCellId: 0x027d015e, walkable: false, traversal: "none" }],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const midAir = {
+      cellId: 0x027d015e,
+      origin: { x: 20, y: 20, z: 6 },
+      floorPoint: null,
+      portals: [{ otherCellId: 0x027d010e, walkable: false, traversal: "drop" }],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const roomFloor = {
+      cellId: 0x027d010e,
+      origin: { x: 20, y: 20, z: 0 },
+      floorPoint: { x: 20, y: 20, z: 0 },
+      portals: [],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+
+    const bfsRes = resolveIndoorCellDestination(upperAir, [upperAir, midAir, roomFloor]);
+    expect(bfsRes.ok).toBe(false);
+    if (!bfsRes.ok) {
+      expect(bfsRes.walkableNeighbors).toEqual([]);
+      expect(bfsRes.nearbyFloorCells).toEqual(["0x027D010E"]);
+      expect(bfsRes.reason).toContain("vertical/stacked portals: 0x027D010E");
+    }
+
+    const isolatedAir = {
+      cellId: 0x027d015a,
+      origin: { x: 20, y: 21, z: 12 },
+      floorPoint: null,
+      portals: [],
+    } as unknown as LiveApiSchemas["CellTopologyView"];
+    const colRes = resolveIndoorCellDestination(isolatedAir, [isolatedAir, roomFloor]);
+    expect(colRes.ok).toBe(false);
+    if (!colRes.ok) {
+      expect(colRes.walkableNeighbors).toEqual([]);
+      expect(colRes.nearbyFloorCells).toEqual(["0x027D010E"]);
+      expect(colRes.reason).toContain("near origin: 0x027D010E");
     }
   });
 });
@@ -326,5 +374,78 @@ describe("pickupWorldEntity", () => {
       },
     });
     await expect(pickupWorldEntity(pausedCtx, book)).rejects.toBeInstanceOf(PausedInterruptedError);
+  });
+});
+
+describe("enforceTravelBurdenGuard", () => {
+  it("proceeds silently below high-burden threshold", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ burden: HIGH_BURDEN_WARNING_THRESHOLD - 0.05 })),
+      },
+    });
+    const res = await enforceTravelBurdenGuard(ctx, { allowOverburdened: false, fleeMode: false });
+    expect(res).toBeNull();
+    expect(ctx.hud.toast).not.toHaveBeenCalled();
+    expect(ctx.escalate).not.toHaveBeenCalled();
+  });
+
+  it("warns with a HUD toast at high burden without blocking travel", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ burden: HIGH_BURDEN_WARNING_THRESHOLD })),
+      },
+    });
+    const res = await enforceTravelBurdenGuard(ctx, { allowOverburdened: false, fleeMode: false });
+    expect(res).toBeNull();
+    expect(ctx.hud.toast).toHaveBeenCalledWith(expect.stringContaining("High burden:"), "warn");
+    expect(ctx.escalate).not.toHaveBeenCalled();
+  });
+
+  it("refuses and escalates when overburdened unless --allow-overburdened or --flee is set", async () => {
+    const blockedCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ burden: OVERBURDENED_THRESHOLD + 0.24 })),
+      },
+    });
+    const blocked = await enforceTravelBurdenGuard(blockedCtx, {
+      allowOverburdened: false,
+      fleeMode: false,
+    });
+    expect(blocked).not.toBeNull();
+    expect(blocked?.data).toMatchObject({ overburdened: true });
+    expect(blockedCtx.hud.toast).toHaveBeenCalledWith(
+      expect.stringContaining("OVERBURDENED:"),
+      "error",
+    );
+    expect(blockedCtx.escalate).toHaveBeenCalledOnce();
+
+    const allowedCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ burden: OVERBURDENED_THRESHOLD + 0.24 })),
+      },
+    });
+    expect(
+      await enforceTravelBurdenGuard(allowedCtx, { allowOverburdened: true, fleeMode: false }),
+    ).toBeNull();
+    expect(allowedCtx.hud.toast).toHaveBeenCalledWith(
+      expect.stringContaining("OVERBURDENED:"),
+      "warn",
+    );
+    expect(allowedCtx.escalate).not.toHaveBeenCalled();
+
+    const fleeCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ burden: OVERBURDENED_THRESHOLD + 0.24 })),
+      },
+    });
+    expect(
+      await enforceTravelBurdenGuard(fleeCtx, { allowOverburdened: false, fleeMode: true }),
+    ).toBeNull();
+    expect(fleeCtx.hud.toast).toHaveBeenCalledWith(
+      expect.stringContaining("OVERBURDENED:"),
+      "warn",
+    );
+    expect(fleeCtx.escalate).not.toHaveBeenCalled();
   });
 });

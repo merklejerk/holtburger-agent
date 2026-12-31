@@ -34,7 +34,8 @@ export type StruggleCategory =
   | "error-notice"
   | "task-escalated"
   | "task-failed"
-  | "user-takeover";
+  | "user-takeover"
+  | "brain-stall";
 
 /** Compact line-level diff summary recorded when a task file changes between runs. */
 export interface CompactFileDiff {
@@ -133,6 +134,8 @@ export type SessionEvent =
       command?: Record<string, unknown>;
       outcome?: unknown;
       error?: string | null;
+      accepted?: boolean;
+      timedOut?: boolean;
     })
   | (SessionEventBase & {
       kind: "struggle";
@@ -639,6 +642,8 @@ export class SessionRecorder {
     command?: Record<string, unknown>;
     outcome?: unknown;
     error?: string | null;
+    accepted?: boolean;
+    timedOut?: boolean;
   }): SessionEvent {
     return this.append({
       ...this.stamp(),
@@ -649,6 +654,8 @@ export class SessionRecorder {
       ...(entry.command !== undefined ? { command: entry.command } : {}),
       ...(entry.outcome !== undefined ? { outcome: entry.outcome } : {}),
       ...(entry.error !== undefined ? { error: entry.error } : {}),
+      ...(entry.accepted !== undefined ? { accepted: entry.accepted } : {}),
+      ...(entry.timedOut !== undefined ? { timedOut: entry.timedOut } : {}),
     });
   }
 
@@ -796,6 +803,17 @@ export class SessionRecorder {
       category: "task-escalated",
       summary: `${task} escalated: ${reason}`,
       details: { task, reason, ...(details ?? {}) },
+    });
+  }
+
+  recordBrainStall(idleMs: number): SessionEvent {
+    const secs = Math.round(idleMs / 1000);
+    return this.append({
+      ...this.stamp(),
+      kind: "struggle",
+      category: "brain-stall",
+      summary: `Brain stall: no active task and no ./bot wait listener for ${secs}s`,
+      details: { idleMs, idleSeconds: secs },
     });
   }
 

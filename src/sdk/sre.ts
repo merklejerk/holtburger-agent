@@ -13,7 +13,7 @@ export const SRE_REPROS_REL_PATH = path.join(".bot", "h3d-repros.json");
 /** Default passive background SRE check-in cadence when env var is unset (35 min). */
 export const DEFAULT_SRE_CADENCE_MS = 35 * 60_000;
 
-export const SRE_TRIGGER_REASONS = ["urgent", "anomaly-spike", "cadence"] as const;
+export const SRE_TRIGGER_REASONS = ["urgent", "anomaly-spike", "cadence", "critic"] as const;
 export type SreTriggerReason = (typeof SRE_TRIGGER_REASONS)[number];
 
 export function isSreTriggerReason(value: string): value is SreTriggerReason {
@@ -56,15 +56,16 @@ export function buildSreBrief(input: SreBriefInput): string {
     "1. Read `SRE.md` for your exact engineering & knowledge-curation charter.",
     "2. Run `./bot sre context" +
       (input.lastReviewedTs > 0 ? ` --since ${input.lastReviewedTs}` : "") +
-      "` to inspect the deterministic `sessionDigest` (grouped anomalies + repro tuples) and existing `h3dRepros` ledger.",
-    "3. Diagnose root causes AND check for operational inefficiencies/Tactical mistakes empirically (check code + targeted raw JSONL lines around repro timestamps, skipped loot logs, repeated manual `./bot cmd` workarounds, and missing `snapshot` warnings — never guess).",
-    "4. Classify each issue by layer:",
+      "` to inspect the deterministic `sessionDigest`, chronological `timeline`, `openCriticFindings`, and existing `h3dRepros` ledger.",
+    '3. Evaluate EVERY open item in `openCriticFindings` and close it via `./bot critic resolve <id> --status addressed|dismissed --by sre --note "..."` once verified/fixed.',
+    "4. Diagnose root causes AND spot-check the `timeline` for operational friction empirically (check code + targeted raw JSONL lines around repro/`evidenceTs` timestamps — never guess).",
+    "5. Classify each issue by layer:",
     "   - Harness bug (`src/sdk/`, `src/tasks/`, `src/daemon/`, `test/`): patch cleanly inside the worktree.",
     "   - Operational habit / missing guard: tighten `snapshot` warnings, default guards, or a 1-line `AGENTS.md` rule (report suggested live `loot-rules` tweaks for Tactical/Strategist).",
     "   - Confirmed `h3d` Live API / navmesh bug: record a crisp repro in `.bot/h3d-repros.json` (in the main repo root, or return the JSON entry for Tactical).",
     "   - Stale doc / recurring Vanilla EoR footgun: update `knowledge/*.md` / `GAME_KNOWLEDGE.md` only if it passes the 3-gate bar.",
-    `5. Run \`npm run typecheck && npm run lint && npm test\` inside \`${input.worktreePath}\` and ensure 0 errors/warnings.`,
-    "6. Return: root cause(s), exact files changed in the worktree, test summary, whether `src/daemon/` changed (needs detach/reattach), and any new `h3d` repro entries. Tell Tactical to run `./bot sre apply` when ready.",
+    `6. Run \`npm run typecheck && npm run lint && npm test\` inside \`${input.worktreePath}\` and ensure 0 errors/warnings.`,
+    "7. Return: root cause(s), exact files changed in the worktree, resolved Critic findings, test summary, whether `src/daemon/` changed (needs detach/reattach), and any new `h3d` repro entries. Tell Tactical to run `./bot sre apply` when ready.",
   );
   return lines.join("\n");
 }

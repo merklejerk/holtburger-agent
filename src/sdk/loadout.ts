@@ -1,6 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import type { LiveApiClient } from "./client.js";
-import { formatHexId } from "./spatial.js";
+import { formatHexId, worldDistance } from "./spatial.js";
 import { getOwnedInventoryItems } from "./spell-helpers.js";
 import type { StateStore } from "./state.js";
 import { ensureCombatMode, type TaskContext } from "./task-runtime.js";
@@ -821,6 +821,10 @@ export interface LoadoutSwapSession {
   lastCheckedAt: number;
   /** Local wall-clock timestamp (ms) before which shared summon cooldown is known to be active. */
   nextSummonReadyAt: number;
+  /** Position where the last async `"Couldn't spawn"` summon failure occurred; retries wait until moved. */
+  summonBlockedPos: LiveApiSchemas["WorldPosition"] | null;
+  /** Most recent summon attempt accepted by `use-entity`, used to attribute async chat rejections. */
+  lastSummonAttempt: { guid: number; name: string; atMs: number } | null;
 }
 
 /** Construct a fresh runtime `LoadoutSwapSession` from character state (or an explicit loadout). */
@@ -839,6 +843,8 @@ export function createLoadoutSwapSession(
     lastCheckedTargetKey: null,
     lastCheckedAt: 0,
     nextSummonReadyAt: 0,
+    summonBlockedPos: null,
+    lastSummonAttempt: null,
   };
 }
 
@@ -973,6 +979,7 @@ export async function ensureOptimalCombatLoadout(
   intel: ResolvedCreatureIntel | null,
   session: LoadoutSwapSession,
   signal?: AbortSignal,
+  options?: { outOfAmmo?: boolean },
 ): Promise<{ swapped: boolean; description?: string }> {
   const hasRelevantWeapons = session.loadout.weapons.some((w) => w.style === style);
   const hasWhitelistedAmmo = style === "missile" && session.loadout.ammo.length > 0;
@@ -1074,7 +1081,9 @@ export async function ensureOptimalCombatLoadout(
         if (!isAmmoSlot || !eq.name) continue;
         const eqNameLower = eq.name.toLowerCase();
         for (const a of ammoPool) {
-          if (a.name.toLowerCase() === eqNameLower) {
+          // When server reported out-of-ammo, don't let a stale equipped slot suppress swapping
+          // to a backup bundle in pack or to a different ammo stack.
+          if (a.name.toLowerCase() === eqNameLower && !options?.outOfAmmo) {
             equippedWcids.add(a.wcid >>> 0);
             availableWcids.add(a.wcid >>> 0);
           }
@@ -1179,6 +1188,20 @@ async function readEssenceRemainingCharges(
   return typeof appraisedStructure === "number" ? appraisedStructure : null;
 }
 
+function collectOutcomeMessages(
+  res: LiveApiSchemas["CommandResponse"] | null | undefined,
+): string[] {
+  const outcome = res?.outcome;
+  if (!outcome) return [];
+  if (outcome.kind === "item-use") {
+    return outcome.messages;
+  }
+  if (outcome.kind === "busy" && "messages" in outcome && Array.isArray(outcome.messages)) {
+    return outcome.messages.filter((m): m is string => typeof m === "string");
+  }
+  return [];
+}
+
 /** Return true when a settled `use-item` / `use-entity` command succeeded without protocol refusal. */
 function isItemUseCompletedOk(
   res: LiveApiSchemas["CommandResponse"] | null | undefined,
@@ -1191,14 +1214,36 @@ function isItemUseCompletedOk(
     if (outcome.completion.kind !== "completed" || outcome.completion.weenieError) {
       return false;
     }
-    if (rejectMessageRe && outcome.messages.some((m) => rejectMessageRe.test(m))) {
+  }
+  if (rejectMessageRe) {
+    const messages = collectOutcomeMessages(res);
+    if (messages.some((m) => rejectMessageRe.test(m))) {
       return false;
     }
   }
   return true;
 }
 
-const SUMMON_REJECT_MSG_RE = /must have .+ trained|cannot use|too low/i;
+const SUMMON_ALREADY_ACTIVE_RE = /is already active/i;
+/** Matches ACE system chat notices when a summoning essence fails to spawn (e.g., no room). */
+export const SUMMON_TRANSIENT_FAIL_RE = /couldn't spawn|cannot spawn|failed to spawn/i;
+/** Cooldown backoff (ms) after an async `"Couldn't spawn"` failure before retrying at a new spot. */
+export const SUMMON_NO_ROOM_BACKOFF_MS = 30_000;
+/** Minimum distance (m) to move away from a failed spawn spot before retrying early. */
+export const SUMMON_BLOCKED_MOVE_M = 5.0;
+/** Max window (ms) to correlate an async system chat rejection notice with `lastSummonAttempt`. */
+export const SUMMON_REJECT_WINDOW_MS = 10_000;
+export const SUMMON_REJECT_MSG_RE =
+  /must have .+ trained|must be (?:a |an )?.+ to use|cannot use|too low|do not meet|requires/i;
+const SUMMON_REJECT_CONTEXT_RE =
+  /\bessence\b|\bsummon(?:ing)?\b|\b(?:primalist|naturalist|necromancer)\b/i;
+
+/** Return true when a system chat notice is a summoning essence rejection (safe for async logs). */
+export function isSummonRejectNotice(message: string, itemName?: string): boolean {
+  if (!SUMMON_REJECT_MSG_RE.test(message)) return false;
+  if (itemName && message.toLowerCase().includes(itemName.toLowerCase())) return true;
+  return SUMMON_REJECT_CONTEXT_RE.test(message);
+}
 
 async function rechargeEssenceWithSpirit(
   ctx: TaskContext,
@@ -1255,6 +1300,16 @@ export async function ensureActiveCombatSummon(
     return { summoned: false };
   }
   const now = Date.now();
+  if (session.summonBlockedPos) {
+    const moved = self.position ? worldDistance(session.summonBlockedPos, self.position) : null;
+    if (moved !== null && moved >= SUMMON_BLOCKED_MOVE_M) {
+      session.summonBlockedPos = null;
+    } else if (now < session.nextSummonReadyAt) {
+      return { summoned: false };
+    } else {
+      session.summonBlockedPos = null;
+    }
+  }
   if (now < session.nextSummonReadyAt) {
     return { summoned: false };
   }
@@ -1349,11 +1404,35 @@ export async function ensureActiveCombatSummon(
         ctx.signal,
       )
       .catch(() => null);
+    const messages = collectOutcomeMessages(useRes);
+    if (messages.some((m) => SUMMON_ALREADY_ACTIVE_RE.test(m))) {
+      session.nextSummonReadyAt = Date.now() + 10_000;
+      return { summoned: false };
+    }
+    if (messages.some((m) => SUMMON_TRANSIENT_FAIL_RE.test(m))) {
+      session.summonBlockedPos = self.position ?? null;
+      session.nextSummonReadyAt = Date.now() + SUMMON_NO_ROOM_BACKOFF_MS;
+      session.lastSummonAttempt = null;
+      return { summoned: false };
+    }
     if (isItemUseCompletedOk(useRes, SUMMON_REJECT_MSG_RE)) {
-      session.nextSummonReadyAt = Date.now() + best.cooldownSeconds * 1_000;
+      const attemptAt = Date.now();
+      session.nextSummonReadyAt = attemptAt + best.cooldownSeconds * 1_000;
+      session.lastSummonAttempt = { guid: best.guid >>> 0, name: best.name, atMs: attemptAt };
       return { summoned: true, name: best.name, ...(recharged ? { recharged: true } : {}) };
     }
 
+    session.lastSummonAttempt = null;
+    const rejectMsg = messages.find((m) => SUMMON_REJECT_MSG_RE.test(m));
+    if (rejectMsg) {
+      session.failedSummonGuids.add(best.guid >>> 0);
+      ctx.beat?.("combat", `Rejected ${best.name}: ${rejectMsg}`, {
+        essence: best.name,
+        guid: formatHexId(best.guid),
+        message: rejectMsg,
+      });
+      continue;
+    }
     session.failedSummonGuids.add(best.guid >>> 0);
   }
 }

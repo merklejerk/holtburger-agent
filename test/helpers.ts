@@ -191,12 +191,15 @@ export function makeTaskContext(options?: {
     escalate,
     hud: {
       setProgress,
-      toast: vi.fn(),
+      toast: vi.fn(async () => {}),
       markers: vi.fn(async () => {}),
       clearMarkers: vi.fn(async () => {}),
     },
+    sayLocal: vi.fn(async () => {}),
+    sayFellowship: vi.fn(async () => {}),
     client: {
       getSelf: vi.fn(async () => makeSelfView()),
+      getCombat: vi.fn(async () => ({ recentAttackers: [] })),
       getEntities: vi.fn(async () => []),
       getEquipment: vi.fn(async () => ({ items: [] })),
       getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),

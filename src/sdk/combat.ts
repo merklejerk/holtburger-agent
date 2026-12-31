@@ -5,8 +5,13 @@ import {
   createLoadoutSwapSession,
   ensureActiveCombatSummon,
   ensureOptimalCombatLoadout,
+  inferOwnedAmmoFromItem,
+  isSummonRejectNotice,
   type LoadoutSwapSession,
   resolveEffectiveCombatLoadout,
+  SUMMON_NO_ROOM_BACKOFF_MS,
+  SUMMON_REJECT_WINDOW_MS,
+  SUMMON_TRANSIENT_FAIL_RE,
 } from "./loadout.js";
 import { navigateToEntity } from "./nav.js";
 import {
@@ -14,18 +19,27 @@ import {
   makePathGoal,
   offsetOutdoorPosition,
   offsetPosition,
+  recordSafeIndoorCell,
   resolveCellFloorPosition,
 } from "./nav-primitives.js";
 import {
   DEFAULT_SURVIVAL_CONFIG,
   formatOverwhelmedVerdict,
+  hasStrongStaminaRecovery,
   inferEquipmentCombatMode,
   loadSurvivalResources,
   runSurvivalReflex,
   type SurvivalConfig,
   VitalVelocityTracker,
 } from "./reflex.js";
-import { distance2d, formatHexId, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
+import {
+  distance2d,
+  formatHexId,
+  forwardUnit2d,
+  isIndoorLandblock,
+  toUint32,
+  worldDistance,
+} from "./spatial.js";
 import { extractSkillLevels, filterSpellsBySkill, pickBestSpell } from "./spell-helpers.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 import {
@@ -64,16 +78,45 @@ const MIN_BACKPEDAL_CLEARANCE_M = 3.5;
 const STRAFE_PROBE_DIST_M = 5.5;
 /** Minimum entity scan radius so kiting detects nearby unaggroed packs even when `--radius` is small. */
 const ADD_AVOID_SCAN_RADIUS_M = 40;
+/** Wider scan cap used when an explicit `--target <guid|name>` was just spotted at PVS range. */
+const EXPLICIT_TARGET_SCAN_RADIUS_M = 90;
 /** Aggro buffer around unaggroed hostiles that kiting avoids stepping closer into. */
 export const UNAGGROED_ADD_BUFFER_M = 22;
 /** Distance from fight anchor beyond which kiting bends back toward cleared ground instead of drifting further out. */
 export const KITE_ANCHOR_SOFT_LEASH_M = 18;
 const ORBIT_FLIP_INTERVAL_MS = 12_000;
+/** How long after an incoming spell hit or resist a missile fight stays in caster-kite mode. */
+export const CASTER_THREAT_MEMORY_MS = 12_000;
+/** Consecutive environment-blocked shots before missile combat forces a lateral reposition. */
+export const MISSILE_ENV_HIT_REPOSITION_THRESHOLD = 2;
+/** Total environment-blocked shots with no target damage before suppressing an obstructed missile target. */
+export const MISSILE_ENV_HIT_ABORT_THRESHOLD = 5;
+const MISSILE_ENV_HIT_VERTICAL_DZ_M = 3.5;
+const MISSILE_ENV_HIT_RE = /your missile attack hit the environment/i;
+const OUT_OF_AMMO_RE = /you are out of ammunition/i;
+/** Default initial missile aim accuracy sent on `begin-combat`. */
+export const DEFAULT_MISSILE_ACCURACY = 0.85;
+/** Consecutive missile evades against the current target before raising accuracy to `1.0`. */
+export const MISSILE_MISS_ACCURACY_STEP_THRESHOLD = 2;
+/** Draw/cast time lost when a survival reflex cancels an in-flight attack, refunded to stall watchdog. */
+export const REFLEX_CANCEL_RECOVERY_MS = 1_500;
+const SPELL_RESIST_CASTER_RE = /\bcast by\s+(.+?)\.?$/i;
 const COVER_HP_THRESHOLD = 0.6;
 const HOLLOW_COVER_HP_THRESHOLD = 0.75;
 const HOLLOW_HEAL_THRESHOLD = 0.85;
 const COMBAT_TICK_MS = 260;
 const OBSTRUCTED_COOLDOWN_MS = 8_000;
+/** Default consecutive LoS-miss ticks before an already-engaged target may be swapped off. */
+export const ENGAGED_LOS_MISS_STREAK_LIMIT = 3;
+/** Health fraction at/below which an already-engaged target stays sticky across brief LoS dips. */
+export const LOW_HP_STICKY_FRACTION = 0.5;
+/** Distance (m) within which an already-engaged target stays sticky across brief LoS dips. */
+export const ENGAGED_STICKY_CLOSE_DIST_M = 5.0;
+/** Consecutive LoS-miss ticks tolerated for sticky (low-HP or close) already-engaged targets. */
+export const LOW_HP_LOS_MISS_STREAK_LIMIT = 6;
+/** Per-target cooldown (ms) between LoS re-acquire nudge/approach attempts. */
+export const LOS_REACQUIRE_COOLDOWN_MS = 4_000;
+const LOS_REACQUIRE_STRAFE_PULSE_MS = 350;
 /** Default watchdog window with no kills or target HP drops before combat escalates as `"stalled"`. */
 export const DEFAULT_NO_PROGRESS_TIMEOUT_MS = 20_000;
 /** Consecutive `attack-done: ActionCancelled` events (with zero swings commenced/landed) before melee stalls early. */
@@ -87,6 +130,8 @@ const MELEE_ARRIVAL_DIST_M = 1.8;
 const MELEE_APPROACH_THRESHOLD_M = 2.8;
 const MISSILE_ARRIVAL_DIST_M = 20;
 const MISSILE_APPROACH_THRESHOLD_M = 24;
+/** Minimum dot product (`cos(20°)`) between forward vector and target bearing before missile snaps facing. */
+export const MISSILE_FACING_MIN_COS = 0.94;
 const APPROACH_STALL_MIN_CLOSING_M = 0.5;
 const APPROACH_STALL_MAX_TICKS = 4;
 const PHYSICAL_STEER_THROTTLE_MS = 900;
@@ -113,8 +158,153 @@ export function hasSameFloorHostile(
     const mZ = m.position?.coords.z;
     if (mZ === undefined) return true;
     const dz = Math.abs(mZ - selfZ);
-    if (dz <= SAME_FLOOR_MAX_DZ) return true;
+    if (dz <= SAME_FLOOR_MAX_DZ) {
+      return options?.losMap?.get(m.guid) !== false;
+    }
     return dz <= OPEN_AIR_LOS_MAX_DZ && options?.losMap?.get(m.guid) === true;
+  });
+}
+
+export interface ThreatAssessmentOptions {
+  indoor: boolean;
+  recentAttackers?: ReadonlySet<number>;
+  losMap?: ReadonlyMap<number, boolean>;
+  maxDistance?: number;
+  /** Include `recentAttackers` lacking LoS (default `true`; covers non-LoS drains and recent hits). */
+  includeRecentWithoutLos?: boolean;
+  /** True when self HP fell since the last observation (catches unseen non-LoS drains/DOTs). */
+  hpDropping?: boolean;
+  /** Distance filter for `visibleHostiles` (defaults to `maxDistance` when omitted). */
+  visibleRangeM?: number;
+}
+
+export interface ThreatAssessment {
+  /** Alive floor-eligible hostiles targeting self or in `recentAttackers`. */
+  trackedAttackers: LiveApiSchemas["EntitySummary"][];
+  /** Alive floor-eligible hostiles actively threatening self (LoS, or recent attacker when enabled). */
+  immediateAttackers: LiveApiSchemas["EntitySummary"][];
+  /** Alive floor-eligible hostiles with clear LoS within `visibleRangeM`. */
+  visibleHostiles: LiveApiSchemas["EntitySummary"][];
+  /** True when immediate attackers are present or self HP is actively dropping. */
+  isThreatened: boolean;
+}
+
+function isFloorEligibleHostile(
+  m: LiveApiSchemas["EntitySummary"],
+  selfZ: number,
+  indoor: boolean,
+  hasLos: boolean,
+): boolean {
+  if (!indoor) return true;
+  const mZ = m.position?.coords.z;
+  if (mZ === undefined) return true;
+  const dz = Math.abs(mZ - selfZ);
+  if (dz <= SAME_FLOOR_MAX_DZ) return true;
+  return dz <= OPEN_AIR_LOS_MAX_DZ && hasLos;
+}
+
+/**
+ * Pure threat classifier combining line-of-sight, server `recentAttackers`, and active HP-drop
+ * signals into one shared contract for combat, traversal, fleeing, resting, and looting.
+ */
+export function classifyThreatHostiles(
+  monsters: readonly LiveApiSchemas["EntitySummary"][],
+  selfZ: number,
+  options: ThreatAssessmentOptions,
+): ThreatAssessment {
+  const includeRecentWithoutLos = options.includeRecentWithoutLos !== false;
+  const visibleLimit = options.visibleRangeM ?? options.maxDistance;
+  const trackedAttackers: LiveApiSchemas["EntitySummary"][] = [];
+  const immediateAttackers: LiveApiSchemas["EntitySummary"][] = [];
+  const visibleHostiles: LiveApiSchemas["EntitySummary"][] = [];
+
+  for (const m of monsters) {
+    if (m.isDead || !m.isHostile) continue;
+    const dist = m.distanceToSelf ?? Number.POSITIVE_INFINITY;
+    if (options.maxDistance !== undefined && dist > options.maxDistance) continue;
+
+    const hasLos = options.losMap ? options.losMap.get(m.guid) !== false : true;
+    if (!isFloorEligibleHostile(m, selfZ, options.indoor, hasLos)) continue;
+
+    if (hasLos && (visibleLimit === undefined || dist <= visibleLimit)) {
+      visibleHostiles.push(m);
+    }
+
+    const isRecent = Boolean(options.recentAttackers?.has(m.guid));
+    if (m.isTargetingSelf || isRecent) {
+      trackedAttackers.push(m);
+      if (hasLos || (includeRecentWithoutLos && isRecent)) {
+        immediateAttackers.push(m);
+      }
+    }
+  }
+
+  return {
+    trackedAttackers,
+    immediateAttackers,
+    visibleHostiles,
+    isThreatened: immediateAttackers.length > 0 || Boolean(options.hpDropping),
+  };
+}
+
+/**
+ * Batch-verify line-of-sight (static geometry + closed dynamic doors, with ramp-lip fallback)
+ * for eligible hostiles not already in `existingLosMap`, then classify threats via
+ * `classifyThreatHostiles`. Makes zero preview RPCs when no uncached candidates exist.
+ */
+export async function assessNearbyThreats(
+  client: Pick<LiveApiClient, "preview">,
+  selfPosition: LiveApiSchemas["WorldPosition"] | null | undefined,
+  monsters: readonly LiveApiSchemas["EntitySummary"][],
+  options?: Omit<ThreatAssessmentOptions, "indoor" | "losMap"> & {
+    indoor?: boolean;
+    existingLosMap?: ReadonlyMap<number, boolean>;
+    signal?: AbortSignal;
+  },
+): Promise<ThreatAssessment> {
+  const indoor =
+    options?.indoor ?? (selfPosition ? isIndoorLandblock(selfPosition.landblockId) : false);
+  const selfZ = selfPosition?.coords.z ?? 0;
+  const losMap = new Map<number, boolean>(options?.existingLosMap);
+
+  if (selfPosition) {
+    const visibleLimit = options?.visibleRangeM ?? options?.maxDistance;
+    const candidates = monsters.filter((m) => {
+      if (m.isDead || !m.isHostile || m.position == null) return false;
+      if (losMap.has(m.guid)) return false;
+      const dist = m.distanceToSelf ?? Number.POSITIVE_INFINITY;
+      if (options?.maxDistance !== undefined && dist > options.maxDistance) return false;
+      if (indoor) {
+        const dz = Math.abs(m.position.coords.z - selfZ);
+        if (dz > OPEN_AIR_LOS_MAX_DZ) return false;
+      }
+      const isAttacker = m.isTargetingSelf || Boolean(options?.recentAttackers?.has(m.guid));
+      if (isAttacker) return true;
+      return visibleLimit === undefined || dist <= visibleLimit;
+    });
+    if (candidates.length > 0) {
+      const freshLos = await checkTargetsLineOfSightWithClient(
+        client,
+        candidates,
+        selfPosition,
+        options?.signal,
+      ).catch(() => new Map<number, boolean>());
+      for (const [guid, clear] of freshLos) {
+        losMap.set(guid, clear);
+      }
+    }
+  }
+
+  return classifyThreatHostiles(monsters, selfZ, {
+    indoor,
+    losMap,
+    ...(options?.recentAttackers ? { recentAttackers: options.recentAttackers } : {}),
+    ...(options?.maxDistance !== undefined ? { maxDistance: options.maxDistance } : {}),
+    ...(options?.includeRecentWithoutLos !== undefined
+      ? { includeRecentWithoutLos: options.includeRecentWithoutLos }
+      : {}),
+    ...(options?.hpDropping !== undefined ? { hpDropping: options.hpDropping } : {}),
+    ...(options?.visibleRangeM !== undefined ? { visibleRangeM: options.visibleRangeM } : {}),
   });
 }
 
@@ -450,11 +640,15 @@ export interface EngageCombatResult {
     | "timed-out"
     | "no-spell"
     | "stalled"
+    | "obstructed"
     | "flee-needed"
+    | "died"
     | "aborted";
   lastTargetGuid: number | null;
-  /** Present when `reason === "flee-needed"` (`"overwhelmed"` or `"exhausted"`). */
-  fleeReason?: "overwhelmed" | "exhausted";
+  /** Present when `style === "missile"` and finite ammo deltas were observed across the encounter. */
+  arrowsUsed?: number;
+  /** Present when `reason === "flee-needed"` (`"overwhelmed"`, `"exhausted"`, or `"outleveled"`). */
+  fleeReason?: CombatFleeReason;
   /** Rich diagnostic snapshot recorded when `reason === "stalled"`. */
   stallDetails?: {
     targetGuid: number;
@@ -468,24 +662,75 @@ export interface EngageCombatResult {
     actionCancelledCount?: number;
     /** Last `WeenieError` name reported by `attack-done` when aborted on combat feedback errors. */
     lastAttackError?: string;
+    /** Survival reflex actions executed since the last real kill or target HP drop. */
+    reflexInterrupts?: number;
   };
 }
+
+/** Reason combat exited with `reason: "flee-needed"`. */
+export type CombatFleeReason = "overwhelmed" | "exhausted" | "outleveled";
 
 /** Default active attacker threshold that triggers a disengage/flee when HP drops below `OVERWHELMED_HP_THRESHOLD`. */
 export const DEFAULT_FLEE_ATTACKER_THRESHOLD = 5;
 /** Health fraction below which `maxActiveAttackers` triggers an `"overwhelmed"` disengage. */
 export const OVERWHELMED_HP_THRESHOLD = 0.6;
+/**
+ * Conservative level gap above `selfLevel` that triggers an `"outleveled"` disengage when a
+ * target's level is known from appraisal (avoids false bails on normal buffed quests like Lv 52 vs
+ * Lv 80–100 Olthoi while catching extreme seasonal/event spawns like Lv 240).
+ */
+export const OUTLEVELED_LEVEL_GAP = 100;
+
+/** Optional self/target level inputs for `shouldFleeCombat`'s `"outleveled"` check. */
+export interface CombatLevelCheck {
+  selfLevel?: number | null;
+  targetLevel?: number | null;
+}
+
+function toPositiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Extract a creature's server-reported level from cached/appraised `EntityDetail`, checking
+ * `inspection.level`, raw `properties.ints.Level`, and `creatureProfile.level`.
+ */
+export function extractEntityLevel(
+  detail: LiveApiSchemas["EntityDetail"] | null | undefined,
+): number | null {
+  if (!detail) return null;
+  const fromInspection = toPositiveInt(detail.inspection?.level);
+  if (fromInspection !== null) return fromInspection;
+  const fromProps = toPositiveInt(detail.properties?.ints?.Level);
+  if (fromProps !== null) return fromProps;
+  const profile = detail.creatureProfile;
+  if (profile && typeof profile === "object") {
+    const fromProfile = toPositiveInt((profile as Record<string, unknown>).level);
+    if (fromProfile !== null) return fromProfile;
+  }
+  return null;
+}
 
 /**
  * Pure disengage predicate deciding whether combat should flee to break aggro rather than
- * fighting to the death in a dogpile or stamina-starved kite.
+ * fighting to the death in a dogpile, stamina-starved kite, or extreme level-gap spawn.
  */
 export function shouldFleeCombat(
   self: Pick<LiveApiSchemas["SelfView"], "health" | "healthMax" | "stamina" | "staminaMax">,
   activeAttackerCount: number,
   hasStaminaRecovery: boolean,
   maxActiveAttackers = DEFAULT_FLEE_ATTACKER_THRESHOLD,
-): "overwhelmed" | "exhausted" | null {
+  levelCheck?: CombatLevelCheck,
+): CombatFleeReason | null {
+  const selfLevel = toPositiveInt(levelCheck?.selfLevel);
+  const targetLevel = toPositiveInt(levelCheck?.targetLevel);
+  if (
+    selfLevel !== null &&
+    targetLevel !== null &&
+    targetLevel >= selfLevel + OUTLEVELED_LEVEL_GAP
+  ) {
+    return "outleveled";
+  }
   const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
   const stamFrac = self.staminaMax > 0 ? self.stamina / self.staminaMax : 1;
   if (activeAttackerCount >= maxActiveAttackers && hpFrac < OVERWHELMED_HP_THRESHOLD) {
@@ -677,6 +922,218 @@ export function resolveCombatTactic(
   if (style === "melee") return "stand";
   if (hasIndoorAnchor && nearbyHostileCount >= 4) return "pull";
   return "kite";
+}
+
+function matchHostileKeyByName(
+  sortedHostiles: readonly Pick<LiveApiSchemas["EntitySummary"], "wcid" | "name">[],
+  message: string,
+  mode: "prefix" | "exact-or-includes",
+): string | null {
+  const lowerMsg = message.trim().toLowerCase();
+  if (mode === "exact-or-includes") {
+    const exact = sortedHostiles.find((h) => h.name.toLowerCase() === lowerMsg);
+    if (exact) return targetIneffectiveKey(exact);
+    const contained = sortedHostiles.find((h) => lowerMsg.includes(h.name.toLowerCase()));
+    return contained ? targetIneffectiveKey(contained) : null;
+  }
+  for (const h of sortedHostiles) {
+    const lowerName = h.name.toLowerCase();
+    if (lowerMsg.startsWith(`${lowerName} `) || lowerMsg.startsWith(`${lowerName}'s `)) {
+      return targetIneffectiveKey(h);
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure reducer over `combat-feedback` envelopes that identifies incoming caster threats
+ * (`spell-resisted` with `selfResisted: true`, or incoming `spell-damage` targeting `"you"`).
+ */
+export function recordObservedCasterThreat(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+  aliveHostiles: readonly Pick<LiveApiSchemas["EntitySummary"], "wcid" | "name">[],
+  lastIncomingSpellAt: number,
+): { matchedCasterKeys: string[]; lastIncomingSpellAt: number } {
+  const sortedHostiles = [...aliveHostiles].sort((a, b) => b.name.length - a.name.length);
+  const matchedCasterKeys: string[] = [];
+  let nextLastIncomingSpellAt = lastIncomingSpellAt;
+
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "combat-feedback") continue;
+    const detail = env.event.detail;
+    if (detail.kind === "spell-resisted" && detail.selfResisted) {
+      nextLastIncomingSpellAt = Math.max(nextLastIncomingSpellAt, env.timestampMs);
+      const resistMatch = SPELL_RESIST_CASTER_RE.exec(detail.message);
+      const key =
+        (resistMatch?.[1] &&
+          matchHostileKeyByName(sortedHostiles, resistMatch[1], "exact-or-includes")) ||
+        matchHostileKeyByName(sortedHostiles, detail.message, "exact-or-includes");
+      if (key) matchedCasterKeys.push(key);
+      continue;
+    }
+    if (detail.kind === "spell-damage") {
+      // Ignore outgoing spell messages (e.g. "You burn...", "Your spell...").
+      if (/^\s*you(?:r)?\b/i.test(detail.message) || !/\byou\b/i.test(detail.message)) {
+        continue;
+      }
+      nextLastIncomingSpellAt = Math.max(nextLastIncomingSpellAt, env.timestampMs);
+      const key = matchHostileKeyByName(sortedHostiles, detail.message, "prefix");
+      if (key) matchedCasterKeys.push(key);
+    }
+  }
+
+  return { matchedCasterKeys, lastIncomingSpellAt: nextLastIncomingSpellAt };
+}
+
+/**
+ * Pure reducer over `chat` envelopes counting `"Your missile attack hit the environment."`
+ * system messages since `sinceTs`. Returns the updated streak count.
+ */
+export function countMissileEnvironmentHits(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+  streak: number,
+): number {
+  let next = streak;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "chat") continue;
+    if (env.event.channel === "system" && MISSILE_ENV_HIT_RE.test(env.event.message)) {
+      next++;
+    }
+  }
+  return next;
+}
+
+/**
+ * Pure reducer over `chat` envelopes returning the latest timestamp of a
+ * `"You are out of ammunition!"` system notice at or after `sinceTs`, or `null`.
+ */
+export function findLatestOutOfAmmoTs(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+): number | null {
+  let latest: number | null = null;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "chat") continue;
+    if (env.event.channel === "system" && OUT_OF_AMMO_RE.test(env.event.message)) {
+      latest = latest === null ? env.timestampMs : Math.max(latest, env.timestampMs);
+    }
+  }
+  return latest;
+}
+
+/**
+ * Pure reducer detecting local-player death from `combat-feedback` envelopes (`victim-notification`
+ * or `player-killed` targeting `selfGuid`) so combat exits immediately during AC's ~2s death
+ * animation instead of consuming another healing potion or reporting a missing target.
+ */
+export function hasSelfDeathEvent(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+  selfGuid: number,
+): boolean {
+  const selfU32 = toUint32(selfGuid);
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "combat-feedback") continue;
+    const d = env.event.detail;
+    if (d.kind === "victim-notification") return true;
+    if (d.kind === "player-killed" && toUint32(d.victimId) === selfU32) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure reducer over `chat` envelopes returning the latest timestamp of an async
+ * `"Couldn't spawn"` summon failure notice at or after `sinceTs`, or `null`.
+ */
+export function findLatestSummonFailTs(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+): number | null {
+  let latest: number | null = null;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "chat") continue;
+    if (env.event.channel === "system" && SUMMON_TRANSIENT_FAIL_RE.test(env.event.message)) {
+      latest = latest === null ? env.timestampMs : Math.max(latest, env.timestampMs);
+    }
+  }
+  return latest;
+}
+
+/**
+ * Pure reducer over `chat` envelopes returning the latest async summoning rejection notice
+ * (e.g. `"You must be a Primalist to use the Lightning Wisp Essence (50)"`) at or after `sinceTs`.
+ */
+export function findLatestSummonRejectEvent(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+  itemName?: string,
+): { timestampMs: number; message: string } | null {
+  let latest: { timestampMs: number; message: string } | null = null;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs || env.event.kind !== "chat") continue;
+    if (env.event.channel === "system" && isSummonRejectNotice(env.event.message, itemName)) {
+      if (!latest || env.timestampMs >= latest.timestampMs) {
+        latest = { timestampMs: env.timestampMs, message: env.event.message };
+      }
+    }
+  }
+  return latest;
+}
+
+/**
+ * Pure reducer over `combat` envelopes tracking consecutive `evasion-attacker` misses against
+ * `targetName` strictly after `afterTs` (resetting to `0` on `attacker-notification` hits).
+ */
+export function updateMissileMissStreak(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  afterTs: number,
+  targetName: string,
+  currentStreak: number,
+): { streak: number; latestTs: number } {
+  const needle = targetName.toLowerCase();
+  let streak = currentStreak;
+  let latestTs = afterTs;
+  for (const env of events) {
+    if (env.timestampMs <= afterTs || env.event.kind !== "combat-feedback") continue;
+    const detail = env.event.detail;
+    if (detail.kind === "evasion-attacker") {
+      if (detail.defenderName.toLowerCase() === needle) {
+        streak++;
+        latestTs = Math.max(latestTs, env.timestampMs);
+      }
+    } else if (detail.kind === "attacker-notification") {
+      if (detail.defenderName.toLowerCase() === needle) {
+        streak = 0;
+        latestTs = Math.max(latestTs, env.timestampMs);
+      }
+    }
+  }
+  return { streak, latestTs };
+}
+
+/**
+ * Decide whether a ranged combatant (`missile` or `magic`) should circle-strafe on the current tick.
+ * Both styles only strafe when explicitly requested (`kite`) or when facing an observed caster /
+ * recent incoming spell; pure melee packs hold position or back into indoor corners.
+ */
+export function shouldStrafeRangedTarget(
+  style: CombatStyle,
+  requestedTactic: CombatTactic,
+  target: Pick<LiveApiSchemas["EntitySummary"], "wcid" | "name">,
+  activeAttackers: readonly Pick<LiveApiSchemas["EntitySummary"], "wcid" | "name">[],
+  observedCasterKeys: ReadonlySet<string>,
+  lastIncomingSpellAt: number,
+  now: number,
+): boolean {
+  if (requestedTactic === "kite") return true;
+  if (requestedTactic === "stand" || style === "melee") return false;
+  if (lastIncomingSpellAt > 0 && now - lastIncomingSpellAt < CASTER_THREAT_MEMORY_MS) {
+    return true;
+  }
+  if (observedCasterKeys.has(targetIneffectiveKey(target))) return true;
+  return activeAttackers.some((a) => observedCasterKeys.has(targetIneffectiveKey(a)));
 }
 
 /**
@@ -1158,6 +1615,7 @@ interface CombatSessionConfig {
   readonly disableSummon: boolean;
   readonly noProgressTimeoutMs: number;
   readonly excludeGuids: ReadonlySet<number> | undefined;
+  readonly selfLevel: number | null;
 }
 
 interface DamageProbe {
@@ -1190,26 +1648,50 @@ interface CancelWatchState {
 
 interface ProgressWatchdogState {
   lastProgressAt: number;
+  lastRealProgressAt: number;
+  reflexInterrupts: number;
   lastTargetEngagedAt: number;
   lastMeleeReengageAt: number;
   lastObservedTargetHp: { guid: number; hp: number } | null;
 }
 
 interface CombatSessionState {
+  sessionStartMs: number;
   visitedCellIds: Set<number>;
   obstructedCooldowns: Map<number, number>;
   losMissStreaks: Map<number, number>;
+  losReacquireCooldowns: Map<number, number>;
+  lastLosMap: Map<number, boolean>;
   engagedGuids: Set<number>;
   /** Target GUIDs that have already received at least one opening nuke (for empirical vuln gating). */
   probedGuids: Set<number>;
   vulnedGuids: Set<number>;
   ineffectiveKindsByTarget: Map<string, Set<DamageElement | "nether">>;
+  observedCasterKeys: Set<string>;
+  lastIncomingSpellAt: number;
+  missileEnvHitStreak: number;
+  missileEnvHitTotal: number;
+  missileEnvNudgeCooldownUntil: number;
+  lastOutOfAmmoTs: number;
+  outOfAmmoPending: boolean;
+  /** Last finite total carried+equipped ammo snapshot for missile `arrowsUsed` deltas. */
+  lastAmmoCount: number | null;
+  /** Cumulative finite arrows expended across confirmed kills in this session. */
+  totalArrowsUsed: number | null;
+  lastSummonFailTs: number;
+  lastSummonRejectTs: number;
+  missileAccuracy: number;
+  missileMissStreak: number;
+  lastMissileAccuracyEventTs: number;
   intelByGuid: Map<number, ResolvedCreatureIntel | null>;
+  targetLevelByGuid: Map<number, number | null>;
   creatureTypeCache: Map<number, number | null>;
   loadoutSession: LoadoutSwapSession;
   lastDamageProbe: DamageProbe | null;
   currentTargetGuid: number | null;
   currentTargetName: string | null;
+  /** Tracks which target GUID most recently emitted an `Engaged` beat (initialized `null` so explicit `--target <guid>` still logs tick 1). */
+  announcedTargetGuid: number | null;
   lastTargetGuid: number | null;
   kills: number;
   orbitSign: 1 | -1;
@@ -1230,6 +1712,8 @@ function resetCancelWatch(state: CombatSessionState, now: number): void {
   state.cancelWatch.streak = 0;
   state.cancelWatch.failed = false;
   state.cancelWatch.lastError = null;
+  state.missileEnvHitStreak = 0;
+  state.missileEnvHitTotal = 0;
 }
 
 function recordCombatProgress(
@@ -1238,6 +1722,8 @@ function recordCombatProgress(
   observedHp: { guid: number; hp: number } | null,
 ): void {
   state.watchdog.lastProgressAt = now;
+  state.watchdog.lastRealProgressAt = now;
+  state.watchdog.reflexInterrupts = 0;
   state.watchdog.lastMeleeReengageAt = 0;
   state.watchdog.lastObservedTargetHp = observedHp;
   resetCancelWatch(state, now);
@@ -1300,12 +1786,12 @@ async function fetchCombatFeedbackPage(
   ctx: TaskContext,
   state: CombatSessionState,
 ): Promise<LiveApiSchemas["ApiEventEnvelope"][] | null> {
-  // Lazily advance to the live event head on first melee tick so pre-fight history is never replayed.
+  // Lazily advance to the live event head on first polled tick so pre-fight history is never replayed.
   if (state.cancelWatch.seq === null) {
     let cursor = 0;
     for (;;) {
       const page = await ctx.client
-        .getEvents({ since: cursor, topics: "combat", limit: 500 }, ctx.signal)
+        .getEvents({ since: cursor, topics: "combat,chat", limit: 500 }, ctx.signal)
         .catch(() => null);
       if (!page) return null;
       const next = page.nextSeq;
@@ -1319,7 +1805,7 @@ async function fetchCombatFeedbackPage(
     return null;
   }
   const page = await ctx.client
-    .getEvents({ since: state.cancelWatch.seq, topics: "combat", limit: 100 }, ctx.signal)
+    .getEvents({ since: state.cancelWatch.seq, topics: "combat,chat", limit: 100 }, ctx.signal)
     .catch(() => null);
   if (!page) return null;
   state.cancelWatch.seq = page.nextSeq;
@@ -1342,13 +1828,55 @@ async function getTargetIntel(
   if (state.intelByGuid.has(target.guid)) {
     return state.intelByGuid.get(target.guid) ?? null;
   }
-  const intel = await resolveCreatureIntel(ctx.client, target, {
+  const intelClient: Pick<typeof ctx.client, "appraiseEntityProperties"> = {
+    appraiseEntityProperties: async (guid, signal, opts) => {
+      const detail = await ctx.client.appraiseEntityProperties(guid, signal, opts);
+      if (guid === target.guid && !state.targetLevelByGuid.has(guid)) {
+        state.targetLevelByGuid.set(guid, extractEntityLevel(detail));
+      }
+      return detail;
+    },
+  };
+  const intel = await resolveCreatureIntel(intelClient, target, {
     sessionCache: state.creatureTypeCache,
     state: ctx.state,
     signal: ctx.signal,
   }).catch(() => null);
   state.intelByGuid.set(target.guid, intel);
   return intel;
+}
+
+/**
+ * Resolve and cache a target's level once per combat session so RNG-gated appraisals never spam
+ * `request-appraisal` every tick. Checks cached `EntityDetail` first, then falls back to one
+ * silent `request-appraisal` when the entity has not been appraised yet.
+ */
+async function resolveTargetLevel(
+  ctx: TaskContext,
+  target: Pick<LiveApiSchemas["EntitySummary"], "guid">,
+  state: CombatSessionState,
+): Promise<number | null> {
+  if (state.targetLevelByGuid.has(target.guid)) {
+    return state.targetLevelByGuid.get(target.guid) ?? null;
+  }
+  const cachedDetail = await ctx.client
+    .getEntityDetail(target.guid, { properties: true }, ctx.signal)
+    .catch(() => null);
+  let level = extractEntityLevel(cachedDetail);
+  const alreadyAppraised =
+    cachedDetail?.inspection != null || cachedDetail?.properties?.ints?.CreatureType != null;
+  if (
+    level === null &&
+    !alreadyAppraised &&
+    typeof ctx.client.appraiseEntityProperties === "function"
+  ) {
+    const appraisedDetail = await ctx.client
+      .appraiseEntityProperties(target.guid, ctx.signal)
+      .catch(() => null);
+    level = extractEntityLevel(appraisedDetail);
+  }
+  state.targetLevelByGuid.set(target.guid, level);
+  return level;
 }
 
 function effectiveSurvivalConfig(
@@ -1381,6 +1909,80 @@ function formatTargetTacticalBadges(
   return badges.length > 0 ? ` [${badges.join(" | ")}]` : "";
 }
 
+/** Return the non-negative finite ammo delta (`prev - cur`), or `undefined` if unknown or increased. */
+export function computeAmmoDelta(prev: number | null, cur: number | null): number | undefined {
+  if (prev === null || cur === null) return undefined;
+  if (!Number.isFinite(prev) || !Number.isFinite(cur)) return undefined;
+  const delta = prev - cur;
+  return delta >= 0 && Number.isFinite(delta) ? delta : undefined;
+}
+
+/**
+ * Count total carried ammo across player containers (excluding `openWorldContainer`) plus
+ * currently equipped ammo slots (absent from container listings). Returns `null` when
+ * inventory/equipment cannot be read or an equipped ammo stack lacks a finite `stackCount`,
+ * preventing fabricated ammo deltas.
+ */
+export async function readCarriedAmmoCount(
+  ctx: Pick<TaskContext, "client" | "signal">,
+): Promise<number | null> {
+  if (
+    typeof ctx.client.getInventory !== "function" ||
+    typeof ctx.client.getEquipment !== "function"
+  ) {
+    return null;
+  }
+  const [inventory, equipment] = await Promise.all([
+    ctx.client.getInventory(ctx.signal).catch(() => null),
+    ctx.client.getEquipment(ctx.signal).catch(() => null),
+  ]);
+  if (!inventory || !equipment) return null;
+
+  const openWorld =
+    inventory.openWorldContainer !== null && inventory.openWorldContainer !== undefined
+      ? toUint32(inventory.openWorldContainer)
+      : null;
+  const seenGuids = new Set<number>();
+  let total = 0;
+
+  for (const container of inventory.containers) {
+    if (openWorld !== null && toUint32(container.guid) === openWorld) continue;
+    for (const item of container.items) {
+      const guid = toUint32(item.guid);
+      if (seenGuids.has(guid)) continue;
+      const isAmmo =
+        item.category.toLowerCase() === "ammo" || inferOwnedAmmoFromItem(item) !== null;
+      if (!isAmmo) continue;
+      seenGuids.add(guid);
+      const count =
+        typeof item.stackCount === "number" &&
+        Number.isFinite(item.stackCount) &&
+        item.stackCount >= 0
+          ? item.stackCount
+          : 1;
+      total += count;
+    }
+  }
+
+  for (const eq of equipment.items) {
+    if (!eq.slots.some((s) => /ammo/i.test(s))) continue;
+    const guid = toUint32(eq.guid);
+    if (seenGuids.has(guid)) continue;
+    seenGuids.add(guid);
+    if (typeof ctx.client.getEntityDetail !== "function") return null;
+    const detail = await ctx.client
+      .getEntityDetail(eq.guid, undefined, ctx.signal)
+      .catch(() => null);
+    const count = detail?.stackCount;
+    if (typeof count !== "number" || !Number.isFinite(count) || count < 0) {
+      return null;
+    }
+    total += count;
+  }
+
+  return total;
+}
+
 /**
  * Confirm whether the previously engaged target died (vs merely walking past `maxRange`).
  * Returns `"single-done" | "max-kills"` when the kill quota has been reached.
@@ -1401,6 +2003,7 @@ async function checkTargetKilled(
   }
 
   // If the target disappeared from the `maxRange` scan, distinguish death/despawn from kiting out of range.
+  let detailPos: LiveApiSchemas["WorldPosition"] | null | undefined = null;
   if (!prev) {
     const detail = await ctx.client
       .getEntityDetail(prevGuid, undefined, ctx.signal)
@@ -1410,16 +2013,36 @@ async function checkTargetKilled(
       state.pullRetreating = false;
       return null;
     }
+    detailPos = detail?.position;
   }
 
   state.kills++;
+  const killedPos = prev?.position ?? detailPos;
+  if (killedPos && isIndoorLandblock(killedPos.landblockId)) {
+    recordSafeIndoorCell(ctx.state, killedPos.landblockId);
+  }
   const killedName = prev?.name ?? state.currentTargetName ?? formatHexId(prevGuid);
+  let arrowsUsed: number | undefined;
+  if (cfg.style === "missile") {
+    const curAmmo = await readCarriedAmmoCount(ctx);
+    arrowsUsed = computeAmmoDelta(state.lastAmmoCount, curAmmo);
+    if (curAmmo !== null) {
+      state.lastAmmoCount = curAmmo;
+    }
+    if (arrowsUsed !== undefined) {
+      state.totalArrowsUsed = (state.totalArrowsUsed ?? 0) + arrowsUsed;
+    }
+  }
   ctx.beat?.("combat", `Cleared ${killedName} (kill #${state.kills})`, {
     targetGuid: formatHexId(prevGuid),
+    targetName: killedName,
     target: killedName,
     kills: state.kills,
+    ...(arrowsUsed !== undefined ? { arrowsUsed } : {}),
   });
   state.engagedGuids.delete(prevGuid);
+  state.losMissStreaks.delete(prevGuid);
+  state.losReacquireCooldowns.delete(prevGuid);
   state.currentTargetGuid = null;
   state.currentTargetName = null;
   state.pullRetreating = false;
@@ -1477,10 +2100,122 @@ async function tryApproachObstructedTarget(
   return null;
 }
 
+/** Return true when an already-engaged target should be kept sticky (low HP or close quarters). */
+export function isStickyEngagedTarget(
+  target: Pick<LiveApiSchemas["EntitySummary"], "healthFraction" | "distanceToSelf">,
+): boolean {
+  if (
+    target.healthFraction !== null &&
+    target.healthFraction !== undefined &&
+    target.healthFraction <= LOW_HP_STICKY_FRACTION
+  ) {
+    return true;
+  }
+  return (
+    target.distanceToSelf !== null &&
+    target.distanceToSelf !== undefined &&
+    target.distanceToSelf <= ENGAGED_STICKY_CLOSE_DIST_M
+  );
+}
+
+/**
+ * Attempt to re-acquire LoS on an already-engaged target before blacklisting it onto
+ * `OBSTRUCTED_COOLDOWN_MS`. Close-range pillar/jamb clips get a quick lateral strafe nudge and
+ * empirical LoS re-raycast; mid-range blocks fall back to `tryApproachObstructedTarget`.
+ */
+async function attemptReacquireEngagedLos(
+  ctx: TaskContext,
+  self: LiveApiSchemas["SelfView"],
+  primary: LiveApiSchemas["EntitySummary"],
+  cfg: CombatSessionConfig,
+  state: CombatSessionState,
+): Promise<{ status: "reacquired" | "dead" | "failed" }> {
+  const now = Date.now();
+  const cooldownUntil = state.losReacquireCooldowns.get(primary.guid) ?? 0;
+  if (!self.position || now < cooldownUntil) {
+    return { status: "failed" };
+  }
+  state.losReacquireCooldowns.set(primary.guid, now + LOS_REACQUIRE_COOLDOWN_MS);
+  const dist = primary.distanceToSelf ?? Number.POSITIVE_INFINITY;
+
+  if (dist <= ENGAGED_STICKY_CLOSE_DIST_M && primary.position) {
+    const strafe = await chooseClearStrafeDirection(
+      ctx,
+      self.position,
+      primary.position,
+      state.orbitSign,
+    );
+    state.orbitSign = strafe.nextSign;
+    if (strafe.lateral) {
+      await ctx.client
+        .command(
+          {
+            kind: "snap-facing",
+            target: primary.guid,
+            targetPosition: null,
+            heading: null,
+          },
+          { until: "accepted" },
+          ctx.signal,
+        )
+        .catch(() => {});
+      await ctx.client
+        .command(
+          {
+            kind: "drive-pulse",
+            lateral: strafe.lateral,
+            longitudinal: null,
+            turning: null,
+            durationMs: LOS_REACQUIRE_STRAFE_PULSE_MS,
+            gait: "run",
+          },
+          { until: "accepted" },
+          ctx.signal,
+        )
+        .catch(() => {});
+      await ctx.sleep(LOS_REACQUIRE_STRAFE_PULSE_MS + 30);
+      const freshSelf = await ctx.client.getSelf(ctx.signal).catch(() => self);
+      const recheck = await checkTargetsLineOfSight(ctx, [primary], freshSelf.position).catch(
+        () => new Map<number, boolean>(),
+      );
+      if (recheck.get(primary.guid) === true) {
+        state.losMissStreaks.delete(primary.guid);
+        state.lastLosMap.set(primary.guid, true);
+        return { status: "reacquired" };
+      }
+    }
+  }
+
+  const approached = await tryApproachObstructedTarget(
+    ctx,
+    primary,
+    {
+      arrivalDistance:
+        cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : Math.min(4.5, Math.max(1.5, dist - 1.5)),
+      ignoreHostileBlockers: true,
+      allowPartialClose: true,
+    },
+    cfg,
+    state,
+  );
+  if (approached) {
+    return { status: "reacquired" };
+  }
+  // `tryApproachObstructedTarget` sets `engagedGuids` + `currentTargetGuid` when target died/despawned.
+  const detail = await ctx.client
+    .getEntityDetail(primary.guid, undefined, ctx.signal)
+    .catch(() => null);
+  if (!detail || detail.isDead) {
+    return { status: "dead" };
+  }
+  return { status: "failed" };
+}
+
 /**
  * Pick the highest-priority target and verify ranged/magic chest-height LoS.
  * Newly acquired targets require clear LoS immediately (zero-tick tolerance) so we never cast into
- * floors/walls at mobs on other dungeon levels; already-engaged targets get 3-tick streak tolerance.
+ * floors/walls at mobs on other dungeon levels; already-engaged targets keep sticky retention
+ * (longer tolerance when low-HP or close) and attempt LoS re-acquire before blacklisting.
  */
 async function selectCombatTarget(
   ctx: TaskContext,
@@ -1502,11 +2237,12 @@ async function selectCombatTarget(
       ? entities.filter((e) => e.guid === cfg.explicitGuid)
       : entities;
 
+  const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
   const ranked = rankHostileCandidates(candidateEntities, {
     selfGuid: self.guid,
     preferredGuid,
     preferredName: cfg.explicitName,
-    maxDistance: cfg.maxRange,
+    maxDistance: isExplicit ? Math.max(cfg.maxRange, EXPLICIT_TARGET_SCAN_RADIUS_M) : cfg.maxRange,
     obstructedCooldowns: state.obstructedCooldowns,
     ...(cfg.excludeGuids ? { excludeGuids: cfg.excludeGuids } : {}),
     defensiveOnly: cfg.defensiveOnly,
@@ -1523,39 +2259,59 @@ async function selectCombatTarget(
   // targets behind a door/corner, navigate into range (opening doors) instead of dropping them.
   const batch = ranked.slice(0, 16);
   const losMap = await checkTargetsLineOfSight(ctx, batch, self.position);
+  state.lastLosMap = losMap;
   if (losMap.get(primary.guid) !== false) {
     state.losMissStreaks.delete(primary.guid);
     return primary;
   }
 
-  const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
-  if (isExplicit) {
-    const approached = await tryApproachObstructedTarget(
-      ctx,
-      primary,
-      {
-        arrivalDistance: cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : 4.5,
-        ignoreHostileBlockers: false,
-        allowPartialClose: false,
-      },
-      cfg,
-      state,
-    );
-    if (approached) return approached;
-    if (state.currentTargetGuid !== primary.guid) {
-      state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
-      state.currentTargetGuid = null;
-    }
-    return null;
-  }
-
   const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
+  const stickyEngaged = isAlreadyEngaged && isStickyEngagedTarget(primary);
   if (isAlreadyEngaged) {
+    const missLimit =
+      stickyEngaged || (isExplicit && recentAttackers.has(primary.guid))
+        ? LOW_HP_LOS_MISS_STREAK_LIMIT
+        : ENGAGED_LOS_MISS_STREAK_LIMIT;
     const streak = (state.losMissStreaks.get(primary.guid) ?? 0) + 1;
     state.losMissStreaks.set(primary.guid, streak);
-    if (streak < 3) {
+    if (streak < missLimit) {
       return primary;
     }
+    // Attempt LoS re-acquire (lateral nudge / approach) on explicit, sticky, or actively-attacking
+    // targets before blacklisting them onto OBSTRUCTED_COOLDOWN_MS.
+    if (self.position && (isExplicit || stickyEngaged || recentAttackers.has(primary.guid))) {
+      const reacquire = await attemptReacquireEngagedLos(ctx, self, primary, cfg, state);
+      if (reacquire.status === "reacquired") {
+        return primary;
+      }
+      if (reacquire.status === "dead") {
+        return null;
+      }
+    }
+  }
+
+  if (isExplicit) {
+    if (!isAlreadyEngaged) {
+      const approached = await tryApproachObstructedTarget(
+        ctx,
+        primary,
+        {
+          arrivalDistance: cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : 4.5,
+          ignoreHostileBlockers: true,
+          allowPartialClose: true,
+        },
+        cfg,
+        state,
+      );
+      if (approached) return approached;
+      if (state.currentTargetGuid === primary.guid) {
+        return null;
+      }
+    }
+    state.losMissStreaks.delete(primary.guid);
+    state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+    state.currentTargetGuid = null;
+    return null;
   }
 
   for (const candidate of batch) {
@@ -1763,10 +2519,12 @@ async function stepCombatMovement(
   activeAttackers: readonly LiveApiSchemas["EntitySummary"][],
   combatState: LiveApiSchemas["CombatView"] | null,
   tactic: "stand" | "kite" | "pull",
+  shouldStrafe: boolean,
+  forceEnvReposition: boolean,
   indoor: boolean,
   cfg: CombatSessionConfig,
   state: CombatSessionState,
-): Promise<void> {
+): Promise<boolean> {
   const now = Date.now();
   // Only timer-flip orbit outdoors; indoors, hold one continuous direction until the wall feeler bounces.
   if (!indoor && now - state.lastOrbitFlipAt >= ORBIT_FLIP_INTERVAL_MS) {
@@ -1774,13 +2532,17 @@ async function stepCombatMovement(
     state.lastOrbitFlipAt = now;
   }
 
-  // Indoor melee corner-tanking: raycast an 8-direction ring to locate a TRUE corner (two
-  // orthogonal walls meeting with open room opposite — never mistaking a flat wall for a corner).
-  // Back into the corner while facing straight out into the room so rear flanks stay blocked.
-  // Require a live non-active `combatState` so a transient `getCombat()` error never cancels an
-  // in-flight swing (`Action cancelled.`) or fights `steer(approach)` when closing on a pack.
+  // Indoor corner-tanking for melee and non-strafing missile fights: raycast an 8-direction ring
+  // to locate a TRUE corner (two orthogonal walls meeting with open room opposite — never mistaking
+  // a flat wall for a corner). Back into the corner while facing straight out into the room so rear
+  // flanks stay blocked. Skip while actively pulling back to an anchor cell, and require a live
+  // non-active `combatState` so a transient `getCombat()` error never cancels an in-flight swing or
+  // shot (`Action cancelled.`) or fights `steer(approach)` when closing on a pack.
+  const allowCornerBack =
+    (cfg.style === "melee" || !shouldStrafe) &&
+    !(tactic === "pull" && state.pullRetreating && cfg.anchorPos !== null);
   if (
-    cfg.style === "melee" &&
+    allowCornerBack &&
     indoor &&
     self.position &&
     activeAttackers.length >= 2 &&
@@ -1822,7 +2584,7 @@ async function stepCombatMovement(
           // Secure in a true corner: stop backing/raycasting in this cell and leave facing to
           // `begin-combat` so we never override target orientation or swing at empty air.
           state.cornerBack.count = MAX_MELEE_WALL_BACK_PULSES;
-          return;
+          return false;
         }
         if (corner) {
           const facePos: LiveApiSchemas["WorldPosition"] = {
@@ -1860,11 +2622,11 @@ async function stepCombatMovement(
         }
       }
     }
-    return;
+    return false;
   }
 
   if (tactic === "stand" || cfg.style === "melee" || !self.position || !target.position) {
-    return;
+    return false;
   }
 
   const hpFrac = self.healthMax > 0 ? self.health / self.healthMax : 1;
@@ -1898,9 +2660,10 @@ async function stepCombatMovement(
       );
       if (coverPos && (await issueCombatSteer(ctx, coverPos, true))) {
         state.lastSteerAt = now;
+        return true;
       }
     }
-    return;
+    return false;
   }
 
   if (shouldPullRetreat && cfg.anchorPos && (isIdleStanding || canInterruptActiveSteer)) {
@@ -1908,19 +2671,21 @@ async function stepCombatMovement(
     if (anchorDist > 3.5) {
       if (await issueCombatSteer(ctx, cfg.anchorPos, indoor)) {
         state.lastSteerAt = now;
+        return true;
       }
     } else {
       state.pullRetreating = false;
     }
-    return;
+    return false;
   }
 
   const inActiveEscape =
     !isIdleStanding && now - state.lastEscapeSteerAt < KITE_INTERRUPT_COOLDOWN_MS;
   if (
+    shouldStrafe &&
     !inActiveEscape &&
     (cfg.style === "magic" || cfg.style === "missile") &&
-    now - state.lastSteerAt >= RANGED_STRAFE_REFRESH_MS
+    (forceEnvReposition || now - state.lastSteerAt >= RANGED_STRAFE_REFRESH_MS)
   ) {
     // Closed-loop circle-strafing: snap-facing + overlapping lateral/backpedal drive-pulse keeps
     // the nose pointed at the target while steering away from unaggroed adds and bounding drift.
@@ -1942,7 +2707,8 @@ async function stepCombatMovement(
       },
     );
     state.orbitSign = strafe.nextSign;
-    const wantBackpedal = closestThreatDist < 6.5 && strafe.canBackpedal;
+    const wantBackpedal =
+      (closestThreatDist < 6.5 || (forceEnvReposition && !strafe.lateral)) && strafe.canBackpedal;
     if (strafe.lateral || wantBackpedal) {
       await ctx.client
         .command(
@@ -1971,7 +2737,8 @@ async function stepCombatMovement(
         )
         .catch(() => {});
       state.lastSteerAt = now;
-    } else if (closestThreatDist < 6.5) {
+      return true;
+    } else if (closestThreatDist < 6.5 || forceEnvReposition) {
       if (isIdleStanding || canInterruptActiveSteer) {
         const escapeDest = pickCornerEscapePoint(
           self.position,
@@ -1982,19 +2749,23 @@ async function stepCombatMovement(
           aliveHostiles,
           state.orbitSign,
         );
-        if (escapeDest && (await issueCombatSteer(ctx, escapeDest, indoor))) {
+        const escaped = Boolean(escapeDest && (await issueCombatSteer(ctx, escapeDest, indoor)));
+        if (escaped) {
           state.lastEscapeSteerAt = now;
         }
         // Advance lastSteerAt even when corner-escape fails so failed previews don't spam at 4 Hz.
         state.lastSteerAt = now;
+        return escaped;
       }
+      return false;
     } else {
       // Narrow corridor at safe distance with no lateral clearance: stand-cast/shoot cleanly
       // instead of spamming no-op snap-facing / drive-pulse in place.
       state.lastSteerAt = now;
+      return false;
     }
-    return;
   }
+  return false;
 }
 
 /** Pick the offensive spell for `target`, rotating away from an element after 2 zero-damage casts. */
@@ -2092,6 +2863,18 @@ async function stepMagicAttack(
     { until: "accepted" },
     ctx.signal,
   );
+  if (
+    !self.navigation &&
+    (!self.position || !target.position || !isFacingTarget(self.position, target.position))
+  ) {
+    await ctx.client
+      .command(
+        { kind: "snap-facing", target: target.guid, targetPosition: null, heading: null },
+        { until: "accepted" },
+        ctx.signal,
+      )
+      .catch(() => {});
+  }
 
   // Fire an opening nuke first; only cast Elemental Vulnerability on cast #2 if the target is
   // still tanky (>65% HP left) so low-level/1-2 shot mobs never waste a cast cycle on vuln.
@@ -2162,9 +2945,30 @@ async function stepMagicAttack(
   }
 }
 
+/** Return true when `selfPos` is horizontally facing `targetPos` within `MISSILE_FACING_MIN_COS` (~20°). */
+export function isFacingTarget(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  targetPos: LiveApiSchemas["WorldPosition"],
+): boolean {
+  if (
+    !isIndoorLandblock(selfPos.landblockId) &&
+    !isIndoorLandblock(targetPos.landblockId) &&
+    toUint32(selfPos.landblockId) !== toUint32(targetPos.landblockId)
+  ) {
+    return false;
+  }
+  const dx = targetPos.coords.x - selfPos.coords.x;
+  const dy = targetPos.coords.y - selfPos.coords.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-3) return true;
+  const fwd = forwardUnit2d(selfPos.rotation);
+  return (fwd.x * dx + fwd.y * dy) / len >= MISSILE_FACING_MIN_COS;
+}
+
 /** Dispatch a melee or missile attack (closing to attack range when needed). */
 async function stepPhysicalAttack(
   ctx: TaskContext,
+  self: LiveApiSchemas["SelfView"],
   target: LiveApiSchemas["EntitySummary"],
   dist: number,
   combatState: LiveApiSchemas["CombatView"] | null,
@@ -2217,6 +3021,19 @@ async function stepPhysicalAttack(
 
   const alreadyEngagingTarget =
     !forceReengage && combatState?.target === target.guid && isCombatSequenceActive(combatState);
+  const needsMissileFace =
+    cfg.style === "missile" &&
+    !self.navigation &&
+    (!self.position || !target.position || !isFacingTarget(self.position, target.position));
+  if (needsMissileFace) {
+    await ctx.client
+      .command(
+        { kind: "snap-facing", target: target.guid, targetPosition: null, heading: null },
+        { until: "accepted" },
+        ctx.signal,
+      )
+      .catch(() => {});
+  }
   if (alreadyEngagingTarget) {
     return;
   }
@@ -2224,7 +3041,7 @@ async function stepPhysicalAttack(
   const profile: LiveApiSchemas["AttackProfileSpec"] =
     cfg.style === "melee"
       ? { kind: "melee", height: "medium", power: 0.7 }
-      : { kind: "missile", height: "medium", accuracy: 0.85 };
+      : { kind: "missile", height: "medium", accuracy: state.missileAccuracy };
 
   await ctx.client.command(
     { kind: "begin-combat", target: target.guid, profile },
@@ -2299,25 +3116,45 @@ export async function engageCombat(
     disableSummon: options.disableSummon === true,
     noProgressTimeoutMs: options.noProgressTimeoutMs ?? DEFAULT_NO_PROGRESS_TIMEOUT_MS,
     excludeGuids: options.excludeGuids,
+    selfLevel: toPositiveInt(sheet?.level?.level),
   };
 
   const sessionStartMs = Date.now();
   const state: CombatSessionState = {
+    sessionStartMs,
     visitedCellIds: new Set<number>(
       initialSelf.position && indoorStart ? [toUint32(initialSelf.position.landblockId)] : [],
     ),
     obstructedCooldowns: new Map(),
     losMissStreaks: new Map(),
+    losReacquireCooldowns: new Map(),
+    lastLosMap: new Map(),
     engagedGuids: new Set(cfg.explicitGuid !== null ? [cfg.explicitGuid] : []),
     probedGuids: new Set(),
     vulnedGuids: new Set(),
     ineffectiveKindsByTarget: new Map(),
+    observedCasterKeys: new Set(),
+    lastIncomingSpellAt: 0,
+    missileEnvHitStreak: 0,
+    missileEnvHitTotal: 0,
+    missileEnvNudgeCooldownUntil: 0,
+    lastOutOfAmmoTs: 0,
+    outOfAmmoPending: false,
+    lastAmmoCount: style === "missile" ? await readCarriedAmmoCount(ctx) : null,
+    totalArrowsUsed: null,
+    lastSummonFailTs: 0,
+    lastSummonRejectTs: 0,
+    missileAccuracy: DEFAULT_MISSILE_ACCURACY,
+    missileMissStreak: 0,
+    lastMissileAccuracyEventTs: sessionStartMs,
     intelByGuid: new Map(),
+    targetLevelByGuid: new Map(),
     creatureTypeCache: new Map(),
     loadoutSession: createLoadoutSwapSession(effectiveLoadout ?? ctx.state),
     lastDamageProbe: null,
     currentTargetGuid: cfg.explicitGuid,
     currentTargetName: cfg.explicitName,
+    announcedTargetGuid: null,
     lastTargetGuid: cfg.explicitGuid,
     kills: 0,
     orbitSign: 1,
@@ -2329,6 +3166,8 @@ export async function engageCombat(
     approachStall: null,
     watchdog: {
       lastProgressAt: sessionStartMs,
+      lastRealProgressAt: sessionStartMs,
+      reflexInterrupts: 0,
       lastTargetEngagedAt: sessionStartMs,
       lastMeleeReengageAt: 0,
       lastObservedTargetHp: null,
@@ -2359,6 +3198,7 @@ export async function engageCombat(
 
     try {
       const watchMeleeFeedback = style === "melee" && cfg.noProgressTimeoutMs > 0;
+      const pollCombatFeedback = watchMeleeFeedback || style === "missile" || style === "magic";
       const [self, selection, combatState, entities, feedbackEvents] = await Promise.all([
         ctx.client.getSelf(ctx.signal),
         ctx.client.getSelection(ctx.signal),
@@ -2366,18 +3206,27 @@ export async function engageCombat(
         ctx.client.getEntities(
           {
             category: "monster",
-            maxDistance: Math.max(cfg.maxRange, ADD_AVOID_SCAN_RADIUS_M),
+            maxDistance: Math.max(
+              cfg.maxRange,
+              cfg.explicitGuid !== null || cfg.explicitName !== null
+                ? EXPLICIT_TARGET_SCAN_RADIUS_M
+                : ADD_AVOID_SCAN_RADIUS_M,
+            ),
             limit: 100,
             includeFacts: true,
             worldOnly: true,
           },
           ctx.signal,
         ),
-        watchMeleeFeedback ? fetchCombatFeedbackPage(ctx, state) : Promise.resolve(null),
+        pollCombatFeedback ? fetchCombatFeedbackPage(ctx, state) : Promise.resolve(null),
       ]);
       const recentAttackers = new Set(combatState?.recentAttackers ?? []);
-      if (self.health <= 0) {
-        exitReason = "aborted";
+      if (
+        self.health <= 0 ||
+        (feedbackEvents !== null &&
+          hasSelfDeathEvent(feedbackEvents, state.sessionStartMs, self.guid))
+      ) {
+        exitReason = "died";
         break;
       }
       const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
@@ -2406,15 +3255,51 @@ export async function engageCombat(
       );
       if (!target) {
         const postQuota = await checkTargetKilled(ctx, [], cfg, state);
-        exitReason = postQuota ?? "cleared";
+        if (postQuota) {
+          exitReason = postQuota;
+          break;
+        }
+        const explicitNameLower = cfg.explicitName?.toLowerCase() ?? null;
+        const aliveExplicit =
+          cfg.explicitGuid !== null || explicitNameLower !== null
+            ? entities.find(
+                (e) =>
+                  !e.isDead &&
+                  e.isHostile &&
+                  e.container === null &&
+                  e.wielder === null &&
+                  ((cfg.explicitGuid !== null && e.guid === cfg.explicitGuid) ||
+                    (cfg.explicitGuid === null &&
+                      explicitNameLower !== null &&
+                      e.name.toLowerCase().includes(explicitNameLower))),
+              )
+            : undefined;
+        if (aliveExplicit) {
+          state.lastTargetGuid = aliveExplicit.guid;
+          ctx.beat?.(
+            "combat",
+            `Explicit target ${aliveExplicit.name} (${formatHexId(aliveExplicit.guid)}) is still alive but obstructed/unreachable`,
+            {
+              targetGuid: formatHexId(aliveExplicit.guid),
+              targetName: aliveExplicit.name,
+              distanceM: aliveExplicit.distanceToSelf ?? null,
+            },
+          );
+          exitReason = "obstructed";
+          break;
+        }
+        exitReason = "cleared";
         break;
       }
 
-      const isNewTarget = state.currentTargetGuid !== target.guid;
+      const isNewTarget = state.announcedTargetGuid !== target.guid;
       if (isNewTarget) {
         const now = Date.now();
+        state.announcedTargetGuid = target.guid;
         state.watchdog.lastTargetEngagedAt = now;
         state.watchdog.lastMeleeReengageAt = 0;
+        state.missileMissStreak = 0;
+        state.lastMissileAccuracyEventTs = now;
         resetCancelWatch(state, now);
       }
       state.currentTargetGuid = target.guid;
@@ -2472,16 +3357,21 @@ export async function engageCombat(
                 lastAttackError,
               }
             : {}),
+          ...(state.watchdog.reflexInterrupts > 0
+            ? { reflexInterrupts: state.watchdog.reflexInterrupts }
+            : {}),
         };
         const hpPctLabel =
           target.healthFraction !== null && target.healthFraction !== undefined
             ? Math.round(target.healthFraction * 100)
             : "?";
+        const reflexSuffix =
+          state.watchdog.reflexInterrupts > 0 ? `, reflex x${state.watchdog.reflexInterrupts}` : "";
         ctx.beat?.(
           "combat",
           actionCancelledStall
-            ? `Combat stalled on ${target.name} (${formatHexId(target.guid)}): ${lastAttackError} x${state.cancelWatch.streak} (0 attacks landed) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%)`
-            : `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%)`,
+            ? `Combat stalled on ${target.name} (${formatHexId(target.guid)}): ${lastAttackError} x${state.cancelWatch.streak} (0 attacks landed) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix})`
+            : `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix})`,
           stallDetails,
         );
         exitReason = "stalled";
@@ -2493,9 +3383,110 @@ export async function engageCombat(
       const aliveHostiles = entities.filter(
         (e) => e.guid !== self.guid && e.isHostile && !e.isDead && e.position,
       );
-      const activeAttackers = aliveHostiles.filter(
-        (e) => e.isTargetingSelf || recentAttackers.has(e.guid),
-      );
+      const threats = await assessNearbyThreats(ctx.client, self.position, aliveHostiles, {
+        indoor,
+        recentAttackers,
+        existingLosMap: state.lastLosMap,
+        signal: ctx.signal,
+      });
+      const activeAttackers = threats.immediateAttackers;
+      if (feedbackEvents && feedbackEvents.length > 0) {
+        const summonFailTs = findLatestSummonFailTs(feedbackEvents, state.sessionStartMs);
+        if (summonFailTs !== null && summonFailTs > state.lastSummonFailTs) {
+          state.lastSummonFailTs = summonFailTs;
+          state.loadoutSession.summonBlockedPos = self.position ?? null;
+          state.loadoutSession.nextSummonReadyAt = Date.now() + SUMMON_NO_ROOM_BACKOFF_MS;
+          state.loadoutSession.lastSummonAttempt = null;
+          ctx.beat?.("combat", "Summon spawn failed (no room) — pausing retries until moved 5m", {
+            summonFailTs,
+          });
+        }
+        const attempt = state.loadoutSession.lastSummonAttempt;
+        const rejectEv = findLatestSummonRejectEvent(
+          feedbackEvents,
+          state.sessionStartMs,
+          attempt?.name,
+        );
+        if (
+          rejectEv &&
+          rejectEv.timestampMs > state.lastSummonRejectTs &&
+          attempt &&
+          rejectEv.timestampMs >= attempt.atMs - 1_000 &&
+          rejectEv.timestampMs - attempt.atMs <= SUMMON_REJECT_WINDOW_MS
+        ) {
+          state.lastSummonRejectTs = rejectEv.timestampMs;
+          state.loadoutSession.failedSummonGuids.add(attempt.guid >>> 0);
+          state.loadoutSession.nextSummonReadyAt = 0;
+          state.loadoutSession.lastSummonAttempt = null;
+          ctx.beat?.("combat", `Rejected ${attempt.name}: ${rejectEv.message}`, {
+            essence: attempt.name,
+            guid: formatHexId(attempt.guid),
+            message: rejectEv.message,
+            async: true,
+          });
+        }
+      }
+      if (style !== "melee" && feedbackEvents && feedbackEvents.length > 0) {
+        const threat = recordObservedCasterThreat(
+          feedbackEvents,
+          state.sessionStartMs,
+          aliveHostiles,
+          state.lastIncomingSpellAt,
+        );
+        for (const key of threat.matchedCasterKeys) {
+          state.observedCasterKeys.add(key);
+        }
+        state.lastIncomingSpellAt = threat.lastIncomingSpellAt;
+        if (style === "missile") {
+          const prevStreak = state.missileEnvHitStreak;
+          state.missileEnvHitStreak = countMissileEnvironmentHits(
+            feedbackEvents,
+            state.cancelWatch.sinceTs,
+            prevStreak,
+          );
+          if (state.missileEnvHitStreak > prevStreak) {
+            state.missileEnvHitTotal += state.missileEnvHitStreak - prevStreak;
+          }
+          const outOfAmmoTs = findLatestOutOfAmmoTs(feedbackEvents, state.sessionStartMs);
+          if (outOfAmmoTs !== null && outOfAmmoTs > state.lastOutOfAmmoTs) {
+            state.lastOutOfAmmoTs = outOfAmmoTs;
+            state.loadoutSession.lastCheckedTargetKey = null;
+            state.loadoutSession.lastCheckedAt = 0;
+            state.loadoutSession.lastSwapAt = 0;
+            state.outOfAmmoPending = true;
+          }
+          if (state.currentTargetName && state.missileAccuracy < 1.0) {
+            const missRes = updateMissileMissStreak(
+              feedbackEvents,
+              state.lastMissileAccuracyEventTs,
+              state.currentTargetName,
+              state.missileMissStreak,
+            );
+            state.missileMissStreak = missRes.streak;
+            state.lastMissileAccuracyEventTs = missRes.latestTs;
+            if (state.missileMissStreak >= MISSILE_MISS_ACCURACY_STEP_THRESHOLD) {
+              const prevAcc = Math.round(state.missileAccuracy * 100);
+              state.missileAccuracy = 1.0;
+              state.missileMissStreak = 0;
+              await ctx.client
+                .command(
+                  {
+                    kind: "update-combat-profile",
+                    profile: { kind: "missile", height: "medium", accuracy: 1.0 },
+                  },
+                  { until: "accepted" },
+                  ctx.signal,
+                )
+                .catch(() => {});
+              ctx.beat?.(
+                "combat",
+                `Missile evaded x${MISSILE_MISS_ACCURACY_STEP_THRESHOLD} — raising accuracy slider ${prevAcc}% -> 100%`,
+                { target: state.currentTargetName, prevAccuracy: prevAcc / 100, accuracy: 1.0 },
+              );
+            }
+          }
+        }
+      }
       if (fleeOnOverwhelmed) {
         const velocityVerdict = velocityTracker.record(self);
         if (velocityVerdict) {
@@ -2516,23 +3507,41 @@ export async function engageCombat(
           );
           break;
         }
-        const hasStaminaRecovery = Boolean(
-          survivalResources.revitalizeSelfSpell || survivalResources.staminaPotion,
-        );
+        const hasStaminaRecovery = hasStrongStaminaRecovery(survivalResources);
+        const targetLevel =
+          cfg.selfLevel !== null ? await resolveTargetLevel(ctx, target, state) : null;
         const trigger = shouldFleeCombat(
           self,
           activeAttackers.length,
           hasStaminaRecovery,
           maxActiveAttackers,
+          { selfLevel: cfg.selfLevel, targetLevel },
         );
         if (trigger) {
           fleeReason = trigger;
           exitReason = "flee-needed";
-          ctx.beat?.(
-            "combat",
-            `Disengaging (${trigger}: ${activeAttackers.length} attackers, HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})`,
-            { trigger, attackers: activeAttackers.length },
-          );
+          if (trigger === "outleveled" && targetLevel !== null && cfg.selfLevel !== null) {
+            const levelGap = targetLevel - cfg.selfLevel;
+            ctx.beat?.(
+              "combat",
+              `Disengaging (outleveled: ${target.name} Lv ${targetLevel} vs self Lv ${cfg.selfLevel}, gap +${levelGap})`,
+              {
+                trigger,
+                targetGuid: formatHexId(target.guid),
+                targetName: target.name,
+                targetLevel,
+                selfLevel: cfg.selfLevel,
+                levelGap,
+                attackers: activeAttackers.length,
+              },
+            );
+          } else {
+            ctx.beat?.(
+              "combat",
+              `Disengaging (${trigger}: ${activeAttackers.length} attackers, HP ${self.health}/${self.healthMax}, Stam ${self.stamina}/${self.staminaMax})`,
+              { trigger, attackers: activeAttackers.length },
+            );
+          }
           break;
         }
       }
@@ -2542,9 +3551,25 @@ export async function engageCombat(
         aliveHostiles.length,
         Boolean(indoor && cfg.anchorPos && cfg.topology),
       );
-      const isMobile = tactic !== "stand" && style !== "melee";
+      const nowMs = Date.now();
+      const envBlockedReposition =
+        style === "missile" &&
+        state.missileEnvHitStreak >= MISSILE_ENV_HIT_REPOSITION_THRESHOLD &&
+        nowMs >= state.missileEnvNudgeCooldownUntil;
+      const shouldStrafe =
+        envBlockedReposition ||
+        shouldStrafeRangedTarget(
+          style,
+          cfg.requestedTactic,
+          target,
+          activeAttackers,
+          state.observedCasterKeys,
+          state.lastIncomingSpellAt,
+          nowMs,
+        );
+      const isMobile = tactic !== "stand" && style !== "melee" && shouldStrafe;
 
-      await stepCombatMovement(
+      const repositioned = await stepCombatMovement(
         ctx,
         self,
         target,
@@ -2553,10 +3578,54 @@ export async function engageCombat(
         activeAttackers,
         combatState,
         tactic,
+        shouldStrafe,
+        envBlockedReposition,
         indoor,
         cfg,
         state,
       );
+      if (envBlockedReposition) {
+        const deltaZ =
+          self.position && target.position
+            ? Math.abs(target.position.coords.z - self.position.coords.z)
+            : 0;
+        const hardVerticalBlock = !repositioned && deltaZ >= MISSILE_ENV_HIT_VERTICAL_DZ_M;
+        if (state.missileEnvHitTotal >= MISSILE_ENV_HIT_ABORT_THRESHOLD || hardVerticalBlock) {
+          // Stop burning arrows into floors, catwalks, or solid walls when lateral nudges fail.
+          ctx.beat?.(
+            "combat",
+            `Missile blocked by environment x${state.missileEnvHitTotal} (dz=${deltaZ.toFixed(1)}m) — suppressing ${target.name} (${formatHexId(target.guid)})`,
+            {
+              targetGuid: formatHexId(target.guid),
+              targetName: target.name,
+              envHits: state.missileEnvHitTotal,
+              deltaZ: Number(deltaZ.toFixed(2)),
+              repositioned,
+            },
+          );
+          await ctx.client
+            .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
+            .catch(() => {});
+          state.obstructedCooldowns.set(target.guid, nowMs + OBSTRUCTED_COOLDOWN_MS);
+          state.currentTargetGuid = null;
+          state.missileEnvHitStreak = 0;
+          state.missileEnvHitTotal = 0;
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
+        if (repositioned) {
+          state.missileEnvHitStreak = 0;
+          state.missileEnvNudgeCooldownUntil = nowMs + 2_000;
+          ctx.beat?.(
+            "combat",
+            `Missile hit environment x${MISSILE_ENV_HIT_REPOSITION_THRESHOLD} — nudging sideways for clear LoS`,
+            { targetGuid: formatHexId(target.guid), targetName: target.name },
+          );
+        } else {
+          // Keep streak intact when movement was suppressed/blocked, but back off raycast retries.
+          state.missileEnvNudgeCooldownUntil = nowMs + 1_000;
+        }
+      }
 
       const hpLabel =
         target.healthFraction !== null && target.healthFraction !== undefined
@@ -2569,6 +3638,7 @@ export async function engageCombat(
           `Engaged ${target.name} (${style}/${tactic}, ${dist.toFixed(1)}m${tacticalBadges})`,
           {
             targetGuid: formatHexId(target.guid),
+            targetName: target.name,
             target: target.name,
             style,
             tactic,
@@ -2609,9 +3679,22 @@ export async function engageCombat(
         nonBlocking: isMobile,
       });
       if (reflex.acted) {
-        // Don't count intentional reflex heal/recovery time or its swing cancel against stall watchdogs.
-        state.watchdog.lastProgressAt += Math.min(Date.now() - reflexStartMs, 5_000);
-        resetCancelWatch(state, Date.now());
+        // Refund reflex recovery + cancelled draw time against the stall watchdog, bounded by a
+        // 2x ceiling from lastRealProgressAt so a genuinely wall-stuck fight still escalates.
+        state.watchdog.reflexInterrupts += 1;
+        const reflexNow = Date.now();
+        const reflexElapsedMs = Math.max(0, reflexNow - reflexStartMs);
+        const refundMs = Math.min(reflexElapsedMs + REFLEX_CANCEL_RECOVERY_MS, 5_000);
+        if (
+          cfg.noProgressTimeoutMs > 0 &&
+          reflexNow - state.watchdog.lastRealProgressAt < cfg.noProgressTimeoutMs * 2
+        ) {
+          state.watchdog.lastProgressAt = Math.min(
+            state.watchdog.lastProgressAt + refundMs,
+            reflexNow,
+          );
+        }
+        resetCancelWatch(state, reflexNow);
         ctx.hud.setProgress([
           `${cfg.hudPrefix}Style: **${style}** (${tactic}) | Kills: **${state.kills}**`,
           `Reflex: ${reflex.action ?? "recovered"}`,
@@ -2627,14 +3710,27 @@ export async function engageCombat(
           targetIntel,
           state.loadoutSession,
           ctx.signal,
+          state.outOfAmmoPending ? { outOfAmmo: true } : undefined,
         ).catch(() => ({ swapped: false as const, description: undefined }));
         if (swap.swapped) {
+          state.outOfAmmoPending = false;
           ctx.beat?.("combat", `Loadout swap: ${swap.description ?? "adjusted gear"}`, {
+            targetGuid: formatHexId(target.guid),
+            targetName: target.name,
             target: target.name,
             style,
           });
           await ctx.sleep(COMBAT_TICK_MS);
           continue;
+        }
+        if (state.outOfAmmoPending) {
+          state.outOfAmmoPending = false;
+          ctx.beat?.("combat", "Out of ammunition with no replacement ammo stack found", {
+            targetGuid: formatHexId(target.guid),
+            targetName: target.name,
+            target: target.name,
+            style,
+          });
         }
       }
 
@@ -2699,7 +3795,8 @@ export async function engageCombat(
             "combat",
             `Re-engaging stalled melee target ${target.name} (${formatHexId(target.guid)}) at ${dist.toFixed(1)}m (dz=${deltaZ.toFixed(2)})`,
             {
-              targetGuid: target.guid,
+              targetGuid: formatHexId(target.guid),
+              targetName: target.name,
               distanceM: Number(dist.toFixed(1)),
               deltaZ: Number(deltaZ.toFixed(2)),
               noProgressMs: nowMs - state.watchdog.lastProgressAt,
@@ -2735,6 +3832,7 @@ export async function engageCombat(
         }
         await stepPhysicalAttack(
           ctx,
+          self,
           target,
           dist,
           combatState,
@@ -2773,6 +3871,7 @@ export async function engageCombat(
     style,
     reason: exitReason,
     lastTargetGuid: state.lastTargetGuid,
+    ...(state.totalArrowsUsed !== null ? { arrowsUsed: state.totalArrowsUsed } : {}),
     ...(fleeReason ? { fleeReason } : {}),
     ...(stallDetails ? { stallDetails } : {}),
   };

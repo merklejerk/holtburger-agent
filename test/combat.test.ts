@@ -3,27 +3,48 @@ import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   ACTION_CANCELLED_FAILED_MIN_COUNT,
   ACTION_CANCELLED_STALL_COUNT,
+  assessNearbyThreats,
   buildCurvedOrbitArc,
+  CASTER_THREAT_MEMORY_MS,
   checkTargetsLineOfSight,
   chooseClearStrafeDirection,
+  classifyThreatHostiles,
   collectIndoorSafeCandidates,
+  computeAmmoDelta,
   computeAttackerCentroid,
+  countMissileEnvironmentHits,
   DEFAULT_FLEE_ATTACKER_THRESHOLD,
+  ENGAGED_LOS_MISS_STREAK_LIMIT,
   engageCombat,
   evaluateMeleeCornerRays,
+  extractEntityLevel,
+  findLatestOutOfAmmoTs,
+  findLatestSummonFailTs,
+  findLatestSummonRejectEvent,
   findLoSCoverDestination,
   hasSameFloorHostile,
+  hasSelfDeathEvent,
   inferCombatStyle,
+  isFacingTarget,
+  isStickyEngagedTarget,
   KITE_ANCHOR_SOFT_LEASH_M,
+  LOW_HP_LOS_MISS_STREAK_LIMIT,
   MELEE_CORNER_MAX_WALL_DIST_M,
+  MISSILE_ENV_HIT_ABORT_THRESHOLD,
+  MISSILE_ENV_HIT_REPOSITION_THRESHOLD,
+  OUTLEVELED_LEVEL_GAP,
   OVERWHELMED_HP_THRESHOLD,
   rankHostileCandidates,
+  readCarriedAmmoCount,
+  recordObservedCasterThreat,
   reduceCombatActionCancelledStreak,
   resolveCombatTactic,
   selectOffensiveSpell,
   shouldCastVulnAfterOpeningHit,
   shouldFleeCombat,
+  shouldStrafeRangedTarget,
   UNAGGROED_ADD_BUFFER_M,
+  updateMissileMissStreak,
   VULN_MIN_HP_FRACTION,
 } from "../src/sdk/combat.js";
 import { distance2d } from "../src/sdk/spatial.js";
@@ -656,6 +677,169 @@ describe("dynamic combat positioning", () => {
     expect(res.reason).toBe("single-done");
   });
 
+  it("scans beyond default maxRange when given an explicit targetGuid spotted at PVS range", async () => {
+    const requestedMaxDistances: number[] = [];
+    const farBoss = makeEntity({
+      guid: 0x813b3fca,
+      name: "Master Alizari",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 55,
+      position: makeWorldPos(0x00400117, 55, 0, 0),
+    });
+    let calls = 0;
+    const { ctx } = makeMagicCombatContext({
+      getEntities: async () => {
+        calls++;
+        return calls <= 2 ? [farBoss] : [];
+      },
+      raycastResults: [{ hit: false, distance: 55 }],
+    });
+    const origGetEntities = ctx.client.getEntities;
+    ctx.client.getEntities = vi.fn(async (opts, signal) => {
+      if (typeof opts?.maxDistance === "number") {
+        requestedMaxDistances.push(opts.maxDistance);
+      }
+      return origGetEntities(opts, signal);
+    });
+
+    const res = await engageCombat(ctx, {
+      targetGuid: farBoss.guid,
+      singleOnly: true,
+      tactic: "stand",
+      maxRange: 30,
+    });
+    expect(requestedMaxDistances.some((d) => d >= 55)).toBe(true);
+    expect(res.lastTargetGuid).toBe(farBoss.guid);
+    expect(res.kills).toBe(1);
+    expect(res.reason).toBe("single-done");
+  });
+
+  it("emits Engaged beat on tick 1 and retains an explicit targetGuid across a brief LoS dip", async () => {
+    const boss = makeEntity({
+      guid: 0x81ad81f8,
+      name: "Northern Overseer",
+      category: "monster",
+      isHostile: true,
+      isTargetingSelf: true,
+      healthFraction: 0.9,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x0004031d, 10, 0, 0),
+    });
+    const hps = [0.9, 0.6, 0.3];
+    const beats: string[] = [];
+    let tick = 0;
+    const { ctx } = makeMagicCombatContext({
+      getEntities: async () => {
+        tick++;
+        const hp = hps[tick - 1];
+        return hp !== undefined ? [{ ...boss, healthFraction: hp }] : [];
+      },
+      // Tick 1 clear, Tick 2 brief LoS dip (e.g. pillar clip), Tick 3 clear again.
+      raycastResults: [{ hit: false, distance: 10 }],
+    });
+    let rayCall = 0;
+    ctx.client.preview = vi.fn(async (spec) => {
+      if (spec.kind === "raycast") {
+        rayCall++;
+        const blocked = rayCall === 2;
+        return {
+          kind: "raycast" as const,
+          results: spec.rays.map(() => ({ hit: blocked, distance: blocked ? 4 : 10 })),
+        };
+      }
+      return {
+        kind: "path" as const,
+        reachable: false,
+        reachedGoal: false,
+        totalDistance: 0,
+        failureReason: "goal-unreachable" as const,
+        waypoints: [],
+      };
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+
+    const res = await engageCombat(ctx, {
+      targetGuid: boss.guid,
+      singleOnly: true,
+      tactic: "stand",
+      maxRange: 30,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res).toMatchObject({ kills: 1, reason: "single-done" });
+    expect(beats.some((b) => /Engaged Northern Overseer/i.test(b))).toBe(true);
+  });
+
+  it("returns reason 'obstructed' (not 'cleared') when a sole explicit targetGuid is alive but suppressed by env hits", async () => {
+    const boss = makeEntity({
+      guid: 0x81ad81f8,
+      name: "Northern Overseer",
+      category: "monster",
+      isHostile: true,
+      isTargetingSelf: true,
+      healthFraction: 0.85,
+      distanceToSelf: 12,
+      position: makeWorldPos(0x0004031d, 12, 0, 0),
+    });
+    const envHitEvents = Array.from({ length: MISSILE_ENV_HIT_ABORT_THRESHOLD }, (_, i) => ({
+      seq: i + 1,
+      timestampMs: Date.now() + 100 + i,
+      topic: "chat" as const,
+      event: {
+        kind: "chat" as const,
+        channel: "system",
+        speaker: null,
+        message: "Your missile attack hit the environment.",
+      },
+    }));
+    const beats: string[] = [];
+    const { ctx } = makeMagicCombatContext({
+      getEntities: async () => [boss],
+      raycastResults: [{ hit: false, distance: 12 }],
+    });
+    ctx.client.getEvents = vi
+      .fn()
+      .mockResolvedValueOnce({ events: [], nextSeq: 1 })
+      .mockResolvedValue({ events: envHitEvents, nextSeq: envHitEvents.length + 1 });
+    ctx.client.preview = vi.fn(async (spec) => {
+      if (spec.kind === "raycast") {
+        // Force vertical/corridor block so reposition returns false and triggers abort threshold.
+        return {
+          kind: "raycast" as const,
+          results: spec.rays.map(() => ({ hit: true, distance: 1 })),
+        };
+      }
+      return {
+        kind: "path" as const,
+        reachable: false,
+        reachedGoal: false,
+        totalDistance: 0,
+        failureReason: "goal-unreachable" as const,
+        waypoints: [],
+      };
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "missile",
+      targetGuid: boss.guid,
+      singleOnly: true,
+      tactic: "kite",
+      maxRange: 30,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.kills).toBe(0);
+    expect(res.reason).toBe("obstructed");
+    expect(res.lastTargetGuid).toBe(boss.guid);
+    expect(beats.some((b) => /still alive but obstructed\/unreachable/i.test(b))).toBe(true);
+  });
+
   it("gates Elemental Vulnerability on remaining target HP after the opening nuke", () => {
     // Opening cast (unprobed) always fires a direct nuke first.
     expect(shouldCastVulnAfterOpeningHit(false, 1.0)).toBe(false);
@@ -1152,5 +1336,1720 @@ describe("evaluateMeleeCornerRays", () => {
     const idleCmds = await runScenario("idle");
     expect(idleCmds.some((c) => c.kind === "drive-pulse")).toBe(true);
     expect(idleCmds.some((c) => c.kind === "snap-facing")).toBe(true);
+  });
+
+  it("extracts entity levels from inspection, raw ints, or creatureProfile", () => {
+    const base = makeEntity({
+      guid: 4001,
+      name: "Mosswart Cynic",
+    }) as unknown as LiveApiSchemas["EntityDetail"];
+    expect(extractEntityLevel(null)).toBeNull();
+    expect(
+      extractEntityLevel({ ...base, inspection: null, properties: null, creatureProfile: null }),
+    ).toBeNull();
+    expect(
+      extractEntityLevel({
+        ...base,
+        inspection: {
+          guid: 4001,
+          kind: "creature",
+          name: "Mosswart Cynic",
+          level: 240,
+          details: {},
+        },
+      }),
+    ).toBe(240);
+    expect(
+      extractEntityLevel({
+        ...base,
+        inspection: null,
+        properties: {
+          ints: { Level: 180 },
+          int64s: {},
+          floats: {},
+          bools: {},
+          strings: {},
+          dids: {},
+          iids: {},
+        },
+      }),
+    ).toBe(180);
+    expect(
+      extractEntityLevel({
+        ...base,
+        inspection: null,
+        properties: null,
+        creatureProfile: { level: 95 },
+      }),
+    ).toBe(95);
+    expect(
+      extractEntityLevel({
+        ...base,
+        inspection: { guid: 4001, kind: "creature", name: "Mosswart Cynic", level: 0, details: {} },
+      }),
+    ).toBeNull();
+  });
+
+  it("bails with outleveled only when known target level exceeds selfLevel by OUTLEVELED_LEVEL_GAP", () => {
+    const healthySelf = { health: 215, healthMax: 215, stamina: 240, staminaMax: 240 };
+    const selfLevel = 52;
+    // Extreme seasonal spawn (Lv 240 vs Lv 52) -> outleveled immediately even at full HP.
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel,
+        targetLevel: 240,
+      }),
+    ).toBe("outleveled");
+    // Exact boundary -> outleveled.
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel,
+        targetLevel: selfLevel + OUTLEVELED_LEVEL_GAP,
+      }),
+    ).toBe("outleveled");
+    // Below boundary (normal buffed quests like Lv 52 vs Lv 100 Olthoi) -> stay and fight.
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel,
+        targetLevel: 100,
+      }),
+    ).toBeNull();
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel,
+        targetLevel: selfLevel + OUTLEVELED_LEVEL_GAP - 1,
+      }),
+    ).toBeNull();
+    // Missing level from appraisal RNG -> stay and rely on attacker/burst detectors.
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel,
+        targetLevel: null,
+      }),
+    ).toBeNull();
+    expect(
+      shouldFleeCombat(healthySelf, 1, true, DEFAULT_FLEE_ATTACKER_THRESHOLD, {
+        selfLevel: null,
+        targetLevel: 240,
+      }),
+    ).toBeNull();
+  });
+
+  it("engageCombat appraises once per target and flees immediately on extreme level gap", async () => {
+    const mob = makeEntity({
+      guid: 9601,
+      wcid: 99999,
+      name: "Mosswart Cynic",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0xc95b001e, 10, 10, 0),
+    });
+    const appraiseEntityProperties = vi.fn(async () => ({
+      ...mob,
+      inspection: { guid: mob.guid, kind: "creature", name: mob.name, level: 240, details: {} },
+      properties: null,
+      creatureProfile: null,
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            position: makeWorldPos(0xc95b001e, 0, 10, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelection: vi.fn(async () => ({ guid: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        appraiseEntityProperties,
+        getSelfSheet: vi.fn(async () => ({ level: { level: 52 }, skills: [] })),
+        getWorldCells: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        preview: vi.fn(async () => ({ kind: "raycast" as const, results: [] })),
+        command: vi.fn(async () => ({ accepted: true, outcome: null })),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "missile",
+      fleeOnOverwhelmed: true,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.reason).toBe("flee-needed");
+    expect(res.fleeReason).toBe("outleveled");
+    expect(appraiseEntityProperties).toHaveBeenCalledTimes(1);
+  });
+
+  it("engageCombat caches null target level so RNG appraisal misses are not spammed", async () => {
+    const mob = makeEntity({
+      guid: 9602,
+      wcid: 99998,
+      name: "Mystery Event Mob",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0xc95b001e, 10, 10, 0),
+    });
+    let ticks = 0;
+    const appraiseEntityProperties = vi.fn(async () => ({
+      ...mob,
+      inspection: { guid: mob.guid, kind: "creature", name: mob.name, level: null, details: {} },
+      properties: { ints: { CreatureType: 1 } },
+      creatureProfile: null,
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "melee",
+            position: makeWorldPos(0xc95b001e, 0, 10, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelection: vi.fn(async () => ({ guid: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => {
+          ticks++;
+          if (ticks >= 4) return [{ ...mob, isDead: true }];
+          return [mob];
+        }),
+        getEntityDetail: vi.fn(async () => null),
+        appraiseEntityProperties,
+        getSelfSheet: vi.fn(async () => ({ level: { level: 52 }, skills: [] })),
+        getWorldCells: vi.fn(async () => null),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        preview: vi.fn(async () => ({ kind: "raycast" as const, results: [] })),
+        command: vi.fn(async () => ({ accepted: true, outcome: null })),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "melee",
+      fleeOnOverwhelmed: true,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.reason).toBe("cleared");
+    expect(appraiseEntityProperties).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("melee-vs-caster auto-strafe gate", () => {
+  const makeFeedbackEnvelope = (
+    timestampMs: number,
+    detail: Extract<
+      LiveApiSchemas["ApiEventEnvelope"]["event"],
+      { kind: "combat-feedback" }
+    >["detail"],
+  ): LiveApiSchemas["ApiEventEnvelope"] => ({
+    seq: timestampMs,
+    timestampMs,
+    topic: "combat",
+    event: { kind: "combat-feedback", detail },
+  });
+
+  it("records caster keys from self-resisted spells and incoming spell damage only", () => {
+    const witch = makeEntity({ guid: 1, wcid: 5001, name: "Mosswart Mire-Witch" });
+    const cynic = makeEntity({ guid: 2, wcid: 5002, name: "Mosswart Cynic" });
+    const shortName = makeEntity({ guid: 3, wcid: 5003, name: "Mosswart" });
+
+    const res = recordObservedCasterThreat(
+      [
+        makeFeedbackEnvelope(1_000, {
+          kind: "spell-resisted",
+          message: "You resist the spell cast by Mosswart Mire-Witch",
+          selfResisted: true,
+        }),
+        makeFeedbackEnvelope(1_100, {
+          kind: "spell-resisted",
+          message: "Mosswart resists your spell",
+          selfResisted: false,
+        }),
+        makeFeedbackEnvelope(1_200, {
+          kind: "spell-damage",
+          amount: 52,
+          criticalHit: false,
+          message: "Mosswart Cynic chills you for 52 points with Incantation of Frost Bolt.",
+        }),
+        makeFeedbackEnvelope(1_300, {
+          kind: "spell-damage",
+          amount: 90,
+          criticalHit: false,
+          message: "You burn Mosswart for 90 points with Flame Bolt.",
+        }),
+        makeFeedbackEnvelope(900, {
+          kind: "spell-damage",
+          amount: 40,
+          criticalHit: false,
+          message: "Mosswart hits you for 40 points with Frost Bolt.",
+        }),
+      ],
+      1_000,
+      [shortName, witch, cynic],
+      0,
+    );
+
+    expect(res.matchedCasterKeys).toEqual(["wcid:5001", "wcid:5002"]);
+    expect(res.lastIncomingSpellAt).toBe(1_200);
+  });
+
+  it("gates missile strafing behind explicit kite, observed casters, or recent spell memory", () => {
+    const meleeMob = makeEntity({ guid: 10, wcid: 6001, name: "Olthoi Eviscerator" });
+    const casterMob = makeEntity({ guid: 11, wcid: 6002, name: "Mosswart Mire-Witch" });
+    const observed = new Set(["wcid:6002"]);
+    const now = 50_000;
+
+    expect(
+      shouldStrafeRangedTarget("missile", "kite", meleeMob, [meleeMob], new Set(), 0, now),
+    ).toBe(true);
+    expect(
+      shouldStrafeRangedTarget("missile", "stand", casterMob, [casterMob], observed, now, now),
+    ).toBe(false);
+    expect(
+      shouldStrafeRangedTarget("melee", "auto", casterMob, [casterMob], observed, now, now),
+    ).toBe(false);
+    expect(shouldStrafeRangedTarget("magic", "auto", meleeMob, [meleeMob], new Set(), 0, now)).toBe(
+      false,
+    );
+    expect(
+      shouldStrafeRangedTarget("magic", "auto", casterMob, [casterMob], observed, 0, now),
+    ).toBe(true);
+    expect(
+      shouldStrafeRangedTarget("missile", "auto", meleeMob, [meleeMob], new Set(), 0, now),
+    ).toBe(false);
+    expect(
+      shouldStrafeRangedTarget("missile", "auto", casterMob, [casterMob], observed, 0, now),
+    ).toBe(true);
+    expect(
+      shouldStrafeRangedTarget(
+        "missile",
+        "auto",
+        meleeMob,
+        [meleeMob, casterMob],
+        observed,
+        0,
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      shouldStrafeRangedTarget(
+        "missile",
+        "auto",
+        meleeMob,
+        [meleeMob],
+        new Set(),
+        now - CASTER_THREAT_MEMORY_MS + 1,
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      shouldStrafeRangedTarget(
+        "missile",
+        "auto",
+        meleeMob,
+        [meleeMob],
+        new Set(),
+        now - CASTER_THREAT_MEMORY_MS,
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("counts only recent system chat missile-environment hits", () => {
+    const makeChat = (
+      timestampMs: number,
+      channel: string,
+      message: string,
+    ): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq: timestampMs,
+      timestampMs,
+      topic: "chat",
+      event: { kind: "chat", channel, speaker: null, message, chatTypeId: 0 },
+    });
+
+    const count = countMissileEnvironmentHits(
+      [
+        makeChat(900, "system", "Your missile attack hit the environment."),
+        makeChat(1_000, "system", "Your missile attack hit the environment."),
+        makeChat(1_100, "general", "Your missile attack hit the environment."),
+        makeChat(1_200, "system", "Your missile attack hit the environment."),
+      ],
+      1_000,
+      0,
+    );
+    expect(count).toBe(MISSILE_ENV_HIT_REPOSITION_THRESHOLD);
+  });
+
+  it("engageCombat only clears missile env-hit streak and emits nudge beat after a movement command fires", async () => {
+    const mob = makeEntity({
+      guid: 9701,
+      wcid: 11111,
+      name: "Copper Golem",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x5d47011f, 10, 10, 6),
+    });
+    const makeEnvHit = (seq: number, timestampMs: number): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq,
+      timestampMs,
+      topic: "chat",
+      event: {
+        kind: "chat",
+        channel: "system",
+        speaker: null,
+        message: "Your missile attack hit the environment.",
+        chatTypeId: 0,
+      },
+    });
+    let eventPoll = 0;
+    const runScenario = async (tactic: "stand" | "kite") => {
+      eventPoll = 0;
+      const beats: string[] = [];
+      const commands: LiveApiSchemas["ApiCommand"][] = [];
+      const ctx = makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () =>
+            makeSelfView({
+              combatMode: "missile",
+              position: makeWorldPos(0x5d47011f, 0, 10, 6),
+            }),
+          ),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelection: vi.fn(async () => ({ guid: mob.guid })),
+          getCombat: vi.fn(async () => ({
+            state: "idle",
+            target: mob.guid,
+            recentAttackers: [mob.guid],
+          })),
+          getEntities: vi.fn(async () => [mob]),
+          getEntityDetail: vi.fn(async () => null),
+          getSelfSheet: vi.fn(async () => ({ level: { level: 52 }, skills: [] })),
+          getWorldCells: vi.fn(async () => ({ cells: [] })),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: null,
+            projectileSupply: { kind: "not-applicable" },
+            containers: [],
+          })),
+          getSpells: vi.fn(async () => []),
+          getEvents: vi.fn(async () => {
+            eventPoll++;
+            if (eventPoll === 1) return { nextSeq: 10, events: [] };
+            if (eventPoll === 2) {
+              const t = Date.now();
+              return {
+                nextSeq: 12,
+                events: [makeEnvHit(11, t + 10), makeEnvHit(12, t + 20)],
+              };
+            }
+            return { nextSeq: 12, events: [] };
+          }),
+          preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) =>
+            req.kind === "raycast"
+              ? {
+                  kind: "raycast" as const,
+                  results: req.rays.map(() => ({ hit: false, distance: null })),
+                }
+              : { kind: "path" as const, reachable: false, waypoints: [] },
+          ),
+          command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+            commands.push(cmd);
+            return { accepted: true, outcome: null };
+          }),
+        },
+      });
+      ctx.beat = (_cat, summary) => {
+        beats.push(summary);
+      };
+      vi.spyOn(ctx, "sleep").mockResolvedValue();
+      await engageCombat(ctx, {
+        explicitMode: "missile",
+        tactic,
+        maxDurationMs: 600,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+      return { beats, commands };
+    };
+
+    const standRes = await runScenario("stand");
+    expect(standRes.commands.some((c) => c.kind === "drive-pulse")).toBe(false);
+    expect(standRes.beats.some((b) => b.includes("nudging sideways"))).toBe(false);
+
+    const kiteRes = await runScenario("kite");
+    expect(kiteRes.commands.some((c) => c.kind === "drive-pulse")).toBe(true);
+    expect(kiteRes.beats.some((b) => b.includes("nudging sideways"))).toBe(true);
+  });
+
+  it("checks horizontal missile facing accurately across same-cell and cross-block positions", () => {
+    // Identity quaternion faces +Y.
+    const selfPos = makeWorldPos(0x01550106, 10, 10, 0);
+    expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 10, 20, 0))).toBe(true);
+    expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 12, 20, 0))).toBe(true);
+    expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 20, 10, 0))).toBe(false);
+    expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 10, 0, 0))).toBe(false);
+    // Cross-landblock outdoor shot forces snap-facing instead of comparing wrapped local coords.
+    expect(
+      isFacingTarget(makeWorldPos(0x977b0010, 10, 10, 0), makeWorldPos(0x977c0010, 10, 20, 0)),
+    ).toBe(false);
+  });
+
+  it("classifies threats by LoS, recentAttackers, and active HP drop", async () => {
+    const behindWall = makeEntity({
+      guid: 101,
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 8,
+      position: makeWorldPos(0x01550106, 8, 0, 0),
+    });
+    const visibleAttacker = makeEntity({
+      guid: 102,
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x01550106, 0, 10, 0),
+    });
+    const recentBehindDoor = makeEntity({
+      guid: 103,
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 7,
+      position: makeWorldPos(0x01550106, -7, 0, 0),
+    });
+    const losMap = new Map<number, boolean>([
+      [101, false],
+      [102, true],
+      [103, false],
+    ]);
+
+    // Default (combat/loot): walled-off un-hitting mob is dropped; recent attacker behind door stays.
+    const combatView = classifyThreatHostiles([behindWall, visibleAttacker, recentBehindDoor], 0, {
+      indoor: true,
+      recentAttackers: new Set([103]),
+      losMap,
+    });
+    expect(combatView.trackedAttackers.map((e) => e.guid)).toEqual([101, 102, 103]);
+    expect(combatView.immediateAttackers.map((e) => e.guid)).toEqual([102, 103]);
+    expect(combatView.visibleHostiles.map((e) => e.guid)).toEqual([102]);
+    expect(combatView.isThreatened).toBe(true);
+
+    // Flee exit mode: breaking LoS clears recentBehindDoor when HP is NOT dropping,
+    // but an active unseen HP drop keeps isThreatened true.
+    const escapedView = classifyThreatHostiles([behindWall, recentBehindDoor], 0, {
+      indoor: true,
+      recentAttackers: new Set([103]),
+      losMap,
+      includeRecentWithoutLos: false,
+      hpDropping: false,
+    });
+    expect(escapedView.immediateAttackers).toEqual([]);
+    expect(escapedView.visibleHostiles).toEqual([]);
+    expect(escapedView.isThreatened).toBe(false);
+
+    const drainView = classifyThreatHostiles([behindWall, recentBehindDoor], 0, {
+      indoor: true,
+      recentAttackers: new Set([103]),
+      losMap,
+      includeRecentWithoutLos: false,
+      hpDropping: true,
+    });
+    expect(drainView.isThreatened).toBe(true);
+
+    // Same-floor hasSameFloorHostile respects explicit false in losMap.
+    expect(hasSameFloorHostile([behindWall], 0, { losMap })).toBe(false);
+    expect(hasSameFloorHostile([visibleAttacker], 0, { losMap })).toBe(true);
+
+    // assessNearbyThreats skips preview RPC when every candidate is already in existingLosMap.
+    const preview = vi.fn(async () => ({ kind: "raycast" as const, results: [] }));
+    const cached = await assessNearbyThreats(
+      { preview },
+      makeWorldPos(0x01550106, 0, 0, 0),
+      [behindWall],
+      { existingLosMap: losMap },
+    );
+    expect(preview).toHaveBeenCalledTimes(0);
+    expect(cached.immediateAttackers).toEqual([]);
+  });
+
+  it("engageCombat suppresses a vertically obstructed missile target after repeated env-hits with no lateral escape", async () => {
+    const mob = makeEntity({
+      guid: 9702,
+      wcid: 11112,
+      name: "K'nath Di'vda",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 8,
+      position: makeWorldPos(0x0164018f, 5, 5, 0),
+    });
+    const makeEnvHit = (seq: number, timestampMs: number): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq,
+      timestampMs,
+      topic: "chat",
+      event: {
+        kind: "chat",
+        channel: "system",
+        speaker: null,
+        message: "Your missile attack hit the environment.",
+        chatTypeId: 0,
+      },
+    });
+    let poll = 0;
+    const beats: string[] = [];
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            position: makeWorldPos(0x0164018f, 0, 0, 6),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelection: vi.fn(async () => ({ guid: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [],
+        })),
+        getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+        getSpells: vi.fn(async () => []),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) =>
+          req.kind === "raycast"
+            ? {
+                kind: "raycast" as const,
+                results: req.rays.map(() => ({ hit: false, distance: null })),
+              }
+            : { kind: "path" as const, reachable: false, waypoints: [] },
+        ),
+        getEvents: vi.fn(async () => {
+          poll += 1;
+          const now = Date.now();
+          if (poll === 1) return { nextSeq: 10, events: [] };
+          if (poll === 2) {
+            return {
+              nextSeq: 12,
+              events: Array.from({ length: MISSILE_ENV_HIT_ABORT_THRESHOLD }, (_, idx) =>
+                makeEnvHit(10 + idx, now + idx),
+              ),
+            };
+          }
+          return { nextSeq: 12, events: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "missile",
+      tactic: "stand",
+      maxDurationMs: 2_000,
+      noProgressTimeoutMs: 10_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.reason).toBe("cleared");
+    expect(
+      beats.some((b) => /Missile blocked by environment.*suppressing K'nath Di'vda/i.test(b)),
+    ).toBe(true);
+    expect(commands.some((c) => c.kind === "stop-combat")).toBe(true);
+  });
+
+  it("findLatestOutOfAmmoTs returns the latest system out-of-ammo chat timestamp >= sinceTs", () => {
+    const makeChat = (
+      timestampMs: number,
+      channel: string,
+      message: string,
+    ): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq: timestampMs,
+      timestampMs,
+      topic: "chat",
+      event: { kind: "chat", channel, speaker: null, message, chatTypeId: 0 },
+    });
+
+    expect(
+      findLatestOutOfAmmoTs(
+        [
+          makeChat(900, "system", "You are out of ammunition!"),
+          makeChat(1_000, "system", "You are out of ammunition!"),
+          makeChat(1_400, "general", "You are out of ammunition!"),
+          makeChat(1_250, "system", "You are out of ammunition!"),
+        ],
+        1_000,
+      ),
+    ).toBe(1_250);
+    expect(
+      findLatestOutOfAmmoTs([makeChat(900, "system", "You are out of ammunition!")], 1_000),
+    ).toBeNull();
+  });
+
+  it("engageCombat bypasses loadout recheck cache on out-of-ammo and swaps immediately", async () => {
+    const mob = makeEntity({
+      guid: 9801,
+      wcid: 22222,
+      name: "Viamontian Knight",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x00400165, 10, 10, 6),
+    });
+    const bow = { guid: 4001, name: "Composite Bow", slots: ["missile-weapon"] };
+    let equippedAmmo = { guid: 4002, name: "Broadhead Arrow", slots: ["ammo"] };
+    const packAmmo = {
+      guid: 4003,
+      wcid: 55002,
+      name: "Armor Piercing Arrow",
+      category: "ammo",
+      slots: ["ammo"],
+    };
+    const beats: string[] = [];
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    let poll = 0;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            position: makeWorldPos(0x00400165, 2, 10, 6),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [bow, equippedAmmo] })),
+        getSelection: vi.fn(async () => ({ selected: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [{ guid: 100, items: [packAmmo] }],
+        })),
+        getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+        getSpells: vi.fn(async () => []),
+        appraiseEntityProperties: vi.fn(async () => null),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: null }],
+        })),
+        getEvents: vi.fn(async () => {
+          poll += 1;
+          const now = Date.now();
+          if (poll === 1) return { nextSeq: 10, events: [] };
+          if (poll === 3) {
+            return {
+              nextSeq: 11,
+              events: [
+                {
+                  seq: 10,
+                  timestampMs: now,
+                  topic: "chat",
+                  event: {
+                    kind: "chat",
+                    channel: "system",
+                    speaker: null,
+                    message: "You are out of ammunition!",
+                    chatTypeId: 0,
+                  },
+                },
+              ],
+            };
+          }
+          return { nextSeq: 11, events: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          if (cmd.kind === "inventory" && cmd.target.kind === "equip-preferred") {
+            equippedAmmo = { guid: packAmmo.guid, name: packAmmo.name, slots: ["ammo"] };
+          }
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+    ctx.state.set("character", "loadout", {
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [
+        {
+          wcid: 55001,
+          name: "Broadhead Arrow",
+          damageTypes: ["pierce"],
+          ammoType: 1,
+          preferred: true,
+        },
+        { wcid: 55002, name: "Armor Piercing Arrow", damageTypes: ["pierce"], ammoType: 1 },
+      ],
+      shield: null,
+      summons: [],
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    await engageCombat(ctx, {
+      explicitMode: "missile",
+      tactic: "stand",
+      maxDurationMs: 1_500,
+      noProgressTimeoutMs: 10_000,
+      disableSummon: true,
+    });
+
+    expect(
+      commands.some(
+        (c) =>
+          c.kind === "inventory" && c.target.kind === "equip-preferred" && c.item === packAmmo.guid,
+      ),
+    ).toBe(true);
+    expect(beats.some((b) => /Loadout swap: Armor Piercing Arrow/i.test(b))).toBe(true);
+  });
+
+  it("engageCombat emits a one-time beat when out of ammo with no replacement stack", async () => {
+    const mob = makeEntity({
+      guid: 9802,
+      wcid: 22223,
+      name: "Viamontian Knight",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x00400165, 10, 10, 6),
+    });
+    const bow = { guid: 4101, name: "Composite Bow", slots: ["missile-weapon"] };
+    const equippedAmmo = { guid: 4102, name: "Broadhead Arrow", slots: ["ammo"] };
+    const beats: string[] = [];
+    let poll = 0;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            position: makeWorldPos(0x00400165, 2, 10, 6),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [bow, equippedAmmo] })),
+        getSelection: vi.fn(async () => ({ selected: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({ openWorldContainer: null, containers: [] })),
+        getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+        getSpells: vi.fn(async () => []),
+        appraiseEntityProperties: vi.fn(async () => null),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: null }],
+        })),
+        getEvents: vi.fn(async () => {
+          poll += 1;
+          if (poll === 1) return { nextSeq: 10, events: [] };
+          if (poll === 2) {
+            return {
+              nextSeq: 11,
+              events: [
+                {
+                  seq: 10,
+                  timestampMs: Date.now(),
+                  topic: "chat",
+                  event: {
+                    kind: "chat",
+                    channel: "system",
+                    speaker: null,
+                    message: "You are out of ammunition!",
+                    chatTypeId: 0,
+                  },
+                },
+              ],
+            };
+          }
+          return { nextSeq: 11, events: [] };
+        }),
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 1,
+        })),
+      },
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    await engageCombat(ctx, {
+      explicitMode: "missile",
+      tactic: "stand",
+      maxDurationMs: 1_000,
+      noProgressTimeoutMs: 10_000,
+      disableSummon: true,
+    });
+
+    const outBeats = beats.filter((b) => /Out of ammunition with no replacement ammo/i.test(b));
+    expect(outBeats).toHaveLength(1);
+  });
+
+  it("engageCombat reports reflexInterrupts when a fight stalls after survival reflex heals", async () => {
+    const mob = makeEntity({
+      guid: 9803,
+      wcid: 22224,
+      name: "Viamontian Knight",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 1.8,
+      healthFraction: 0.16,
+      position: makeWorldPos(0x00400165, 3, 10, 6),
+    });
+    const bow = { guid: 4201, name: "Composite Bow", slots: ["missile-weapon"] };
+    const kit = { guid: 4202, name: "Treated Healing Kit", category: "healing_kit" };
+    const beats: string[] = [];
+    let nowMs = 100_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    let healed = false;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            health: healed ? 190 : 110,
+            healthMax: 219,
+            stamina: 200,
+            staminaMax: 280,
+            position: makeWorldPos(0x00400165, 2, 10, 6),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [bow] })),
+        getSelection: vi.fn(async () => ({ selected: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [{ guid: 100, items: [kit] }],
+        })),
+        getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+        getSpells: vi.fn(async () => []),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: null }],
+        })),
+        getEvents: vi.fn(async () => ({ nextSeq: 1, events: [] })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "use-item") {
+            healed = true;
+            nowMs += 1_000;
+            return {
+              accepted: true,
+              settled: true,
+              timedOut: false,
+              latestEventSeq: 1,
+              outcome: {
+                kind: "item-use",
+                messages: [
+                  "You heal yourself for 80 Health points. Your Treated Healing Kit has 3 uses left.",
+                ],
+                removedItems: [],
+                completion: { kind: "completed" },
+              },
+            };
+          }
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    ctx.beat = (_cat, msg) => {
+      beats.push(msg);
+    };
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      nowMs += 500;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "missile",
+        tactic: "stand",
+        maxDurationMs: 20_000,
+        noProgressTimeoutMs: 5_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+      expect(res.reason).toBe("stalled");
+      expect(res.stallDetails?.reflexInterrupts).toBe(1);
+      expect(beats.some((b) => /Combat stalled .*reflex x1\)/i.test(b))).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});
+
+describe("findLatestSummonFailTs & updateMissileMissStreak", () => {
+  it("detects async ACE 'Couldn't spawn' system notices after sinceTs", () => {
+    const events: LiveApiSchemas["ApiEventEnvelope"][] = [
+      {
+        seq: 1,
+        timestampMs: 1_000,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "system",
+          speaker: null,
+          message: "Couldn't spawn Clank Hill's Spectre",
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 2_500,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "system",
+          speaker: null,
+          message: "Couldn't spawn Clank Hill's Spectre",
+        },
+      },
+    ];
+    expect(findLatestSummonFailTs(events, 2_000)).toBe(2_500);
+    expect(findLatestSummonFailTs(events, 3_000)).toBeNull();
+  });
+
+  it("detects async summoning mastery rejection notices and ignores unrelated chat", () => {
+    const events: LiveApiSchemas["ApiEventEnvelope"][] = [
+      {
+        seq: 1,
+        timestampMs: 1_500,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "system",
+          speaker: null,
+          message: "You cannot use this door.",
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 2_200,
+        topic: "chat",
+        event: {
+          kind: "chat",
+          channel: "system",
+          speaker: null,
+          message: "You must be a Primalist to use the Lightning Wisp Essence (50)",
+        },
+      },
+    ];
+    expect(findLatestSummonRejectEvent(events, 1_000)).toEqual({
+      timestampMs: 2_200,
+      message: "You must be a Primalist to use the Lightning Wisp Essence (50)",
+    });
+    expect(findLatestSummonRejectEvent(events, 2_500)).toBeNull();
+  });
+
+  it("tracks consecutive evasion-attacker misses and resets on hit for the active target", () => {
+    const events: LiveApiSchemas["ApiEventEnvelope"][] = [
+      {
+        seq: 1,
+        timestampMs: 1_100,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "evasion-attacker", defenderName: "Viamontian Knight" },
+        },
+      },
+      {
+        seq: 2,
+        timestampMs: 1_200,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "evasion-attacker", defenderName: "Other Mob" },
+        },
+      },
+      {
+        seq: 3,
+        timestampMs: 1_300,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: { kind: "evasion-attacker", defenderName: "Viamontian Knight" },
+        },
+      },
+    ];
+    const r1 = updateMissileMissStreak(events, 1_000, "Viamontian Knight", 0);
+    expect(r1).toEqual({ streak: 2, latestTs: 1_300 });
+
+    const hitEvents: LiveApiSchemas["ApiEventEnvelope"][] = [
+      {
+        seq: 4,
+        timestampMs: 1_500,
+        topic: "combat",
+        event: {
+          kind: "combat-feedback",
+          detail: {
+            kind: "attacker-notification",
+            defenderName: "Viamontian Knight",
+            damage: 24,
+            damageType: "pierce",
+            criticalHit: true,
+            healthPercent: 0.4,
+          },
+        },
+      },
+    ];
+    const r2 = updateMissileMissStreak(hitEvents, r1.latestTs, "Viamontian Knight", r1.streak);
+    expect(r2).toEqual({ streak: 0, latestTs: 1_500 });
+  });
+
+  it("hasSelfDeathEvent detects victim-notification and self player-killed only after sinceTs", () => {
+    const selfGuid = 0x80001234;
+    const otherGuid = 0x80005678;
+    const makeDeath = (
+      timestampMs: number,
+      detail: LiveApiSchemas["CombatFeedbackDetail"],
+    ): LiveApiSchemas["ApiEventEnvelope"] => ({
+      seq: 1,
+      timestampMs,
+      topic: "combat",
+      event: { kind: "combat-feedback", detail },
+    });
+
+    expect(
+      hasSelfDeathEvent(
+        [
+          makeDeath(900, { kind: "victim-notification", deathMessage: "old death" }),
+          makeDeath(1_100, {
+            kind: "player-killed",
+            killerId: 1,
+            victimId: otherGuid,
+            deathMessage: "other player died",
+          }),
+        ],
+        1_000,
+        selfGuid,
+      ),
+    ).toBe(false);
+    expect(
+      hasSelfDeathEvent(
+        [
+          makeDeath(1_050, {
+            kind: "victim-notification",
+            deathMessage: "You are utterly destroyed!",
+          }),
+        ],
+        1_000,
+        selfGuid,
+      ),
+    ).toBe(true);
+    expect(
+      hasSelfDeathEvent(
+        [
+          makeDeath(1_050, {
+            kind: "player-killed",
+            killerId: 1,
+            victimId: selfGuid,
+            deathMessage: "slain",
+          }),
+        ],
+        1_000,
+        selfGuid,
+      ),
+    ).toBe(true);
+  });
+
+  it("engageCombat exits with reason died without running reflex heals after victim-notification", async () => {
+    const selfGuid = 0x50000001;
+    const mob = makeEntity({
+      guid: 0x80000010,
+      name: "Viamontian Man-at-Arms",
+      isHostile: true,
+      distanceToSelf: 2,
+      position: makeWorldPos(0x001802b7, 1, 0, 0),
+    });
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    let poll = 0;
+    const potion = {
+      guid: 0x80000099,
+      name: "Potion of Healing",
+      category: "consumable",
+      containerGuid: 100,
+      stackSize: 3,
+      wcid: 100,
+      slots: [],
+    };
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            guid: selfGuid,
+            health: poll >= 1 ? 9 : 219,
+            healthMax: 219,
+            combatMode: "missile",
+            position: makeWorldPos(0x001802b7, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({
+          items: [{ guid: 1, name: "Bow", slots: ["missile-weapon"] }],
+        })),
+        getSelection: vi.fn(async () => ({ selected: mob.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: mob.guid,
+          recentAttackers: [mob.guid],
+        })),
+        getEntities: vi.fn(async () => [mob]),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [{ guid: 100, items: [potion] }],
+        })),
+        getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+        getSpells: vi.fn(async () => []),
+        appraiseEntityProperties: vi.fn(async () => null),
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: null }],
+        })),
+        getEvents: vi.fn(async () => {
+          poll += 1;
+          if (poll === 1) return { nextSeq: 1, events: [] };
+          return {
+            nextSeq: 2,
+            events: [
+              {
+                seq: 1,
+                timestampMs: Date.now(),
+                topic: "combat",
+                event: {
+                  kind: "combat-feedback",
+                  detail: {
+                    kind: "victim-notification",
+                    deathMessage: "You are utterly destroyed!",
+                  },
+                },
+              },
+            ],
+          };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const result = await engageCombat(ctx, { targetGuid: mob.guid, singleOnly: true });
+    expect(result.reason).toBe("died");
+    expect(commands.some((c) => c.kind === "use-entity")).toBe(false);
+    expect(commands.some((c) => c.kind === "use-item")).toBe(false);
+  });
+
+  it("keeps a close/low-HP engaged target sticky and re-acquires LoS before switching to a distant add", async () => {
+    const boss = makeEntity({
+      guid: 0x81a1ddaf,
+      name: "Northern Overseer",
+      distanceToSelf: 2.1,
+      healthFraction: 0.4,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x0004033f, 2, 0, 0),
+    });
+    const distantAdd = makeEntity({
+      guid: 0x81a1e3e7,
+      name: "Augmented Drudge",
+      distanceToSelf: 20.4,
+      healthFraction: 1.0,
+      isTargetingSelf: true,
+      position: makeWorldPos(0x0004033f, 20.4, 0, 0),
+    });
+    expect(isStickyEngagedTarget(boss)).toBe(true);
+    expect(isStickyEngagedTarget(distantAdd)).toBe(false);
+
+    let raycastBatchCalls = 0;
+    let nudged = false;
+    let bossDead = false;
+    const engagedTargets: number[] = [];
+    const sentCommands: LiveApiSchemas["ApiCommand"][] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "missile",
+            position: makeWorldPos(0x0004033f, 0, nudged ? 1.5 : 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({
+          items: [{ guid: 1, name: "Bow", slots: ["missile-weapon"] }],
+        })),
+        getSelection: vi.fn(async () => ({ guid: boss.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          target: null,
+          recentAttackers: [boss.guid, distantAdd.guid],
+        })),
+        getEntities: vi.fn(async () => [bossDead ? { ...boss, isDead: true } : boss, distantAdd]),
+        getEntityDetail: vi.fn(async (guid: number) =>
+          guid === boss.guid ? (bossDead ? { ...boss, isDead: true } : boss) : distantAdd,
+        ),
+        getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [],
+        })),
+        getSpells: vi.fn(async () => []),
+        getEvents: vi.fn(async () => ({ nextSeq: 1, events: [] })),
+        appraiseEntityProperties: vi.fn(async () => null),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind !== "raycast") {
+            return { kind: "raycast" as const, results: [] };
+          }
+          // Strafe clearance probe sends 5 rays.
+          if (req.rays.length === 5) {
+            return {
+              kind: "raycast" as const,
+              results: req.rays.map(() => ({
+                hit: false,
+                distance: 5.5,
+                position: null,
+                normal: null,
+              })),
+            };
+          }
+          // Post-nudge re-check on [boss].
+          if (nudged && req.rays.length === 1) {
+            return {
+              kind: "raycast" as const,
+              results: [{ hit: false, distance: 2.1, position: null, normal: null }],
+            };
+          }
+          raycastBatchCalls++;
+          // Tick 1: boss has clear LoS so it becomes the already-engaged target.
+          // Ticks 2..LOW_HP_LOS_MISS_STREAK_LIMIT+1: boss is temporarily clipped, distant add is clear.
+          const bossBlocked = raycastBatchCalls >= 2;
+          return {
+            kind: "raycast" as const,
+            results: [
+              { hit: bossBlocked, distance: bossBlocked ? 0.8 : 2.1, position: null, normal: null },
+              { hit: false, distance: 20.4, position: null, normal: null },
+            ],
+          };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          sentCommands.push(cmd);
+          if (cmd.kind === "drive-pulse") {
+            nudged = true;
+          }
+          if (cmd.kind === "begin-combat") {
+            engagedTargets.push(cmd.target);
+            if (nudged && cmd.target === boss.guid) {
+              bossDead = true;
+            }
+          }
+          return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, { maxRange: 30, singleOnly: true });
+    expect(res.kills).toBe(1);
+    expect(res.lastTargetGuid).toBe(boss.guid);
+    expect(nudged).toBe(true);
+    // Must stay above ENGAGED_LOS_MISS_STREAK_LIMIT and tolerate up to LOW_HP_LOS_MISS_STREAK_LIMIT.
+    expect(raycastBatchCalls).toBeGreaterThanOrEqual(LOW_HP_LOS_MISS_STREAK_LIMIT + 1);
+    expect(LOW_HP_LOS_MISS_STREAK_LIMIT).toBeGreaterThan(ENGAGED_LOS_MISS_STREAK_LIMIT);
+    expect(engagedTargets.every((g) => g === boss.guid)).toBe(true);
+    expect(engagedTargets).not.toContain(distantAdd.guid);
+  });
+
+  it("runs bounded post-combat auto-loot on clean exit, respects --no-loot, and skips when threatened", async () => {
+    const { default: combatTask } = await import("../src/tasks/combat.js");
+    const mob = makeEntity({
+      guid: 0x80001234,
+      name: "Drudge Slink",
+      distanceToSelf: 3,
+      isHostile: true,
+      position: makeWorldPos(0xa9b40019, 3, 0, 0),
+    });
+    const corpse = makeEntity({
+      guid: 0x80005678,
+      name: "Corpse of Drudge Slink",
+      category: "corpse",
+      distanceToSelf: 2,
+      position: makeWorldPos(0xa9b40019, 2, 0, 0),
+    });
+    const threatMob = makeEntity({
+      guid: 0x80009999,
+      name: "Drudge Skulker",
+      distanceToSelf: 8,
+      isHostile: true,
+      isTargetingSelf: true,
+      position: makeWorldPos(0xa9b40019, 8, 0, 0),
+    });
+
+    const runScenario = async (opts: { noLoot?: boolean; remainingThreat?: boolean }) => {
+      let killed = false;
+      let lootOpened = false;
+      const ctx = makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () =>
+            makeSelfView({
+              combatMode: "missile",
+              position: makeWorldPos(0xa9b40019, 0, 0, 0),
+            }),
+          ),
+          getEquipment: vi.fn(async () => ({
+            items: [{ guid: 1, name: "Bow", slots: ["missile-weapon"] }],
+          })),
+          getSelection: vi.fn(async () => ({ guid: mob.guid })),
+          getCombat: vi.fn(async () => ({
+            state: "idle",
+            target: null,
+            recentAttackers: killed && opts.remainingThreat ? [threatMob.guid] : [],
+          })),
+          getEntities: vi.fn(async (query?: { category?: string }) => {
+            if (query?.category === "corpse") return killed ? [corpse] : [];
+            if (!killed) return [mob];
+            return opts.remainingThreat
+              ? [{ ...mob, isDead: true }, threatMob]
+              : [{ ...mob, isDead: true }];
+          }),
+          getEntityDetail: vi.fn(async () => ({ ...mob, isDead: killed })),
+          getSelfSheet: vi.fn(async () => ({ level: { level: 55 }, skills: [] })),
+          getWorldCells: vi.fn(async () => ({ cells: [] })),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: lootOpened ? corpse.guid : null,
+            projectileSupply: { kind: "not-applicable" },
+            containers: [
+              { guid: 100, name: "Player", itemCapacity: 20, pendingItemCount: 0, items: [] },
+              ...(lootOpened
+                ? [
+                    {
+                      guid: corpse.guid,
+                      name: corpse.name,
+                      pendingItemCount: 0,
+                      items: [
+                        {
+                          guid: 9001,
+                          container: corpse.guid,
+                          category: "money",
+                          isRare: false,
+                          name: "Pyreal",
+                          useCapability: "none" as const,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+            ],
+          })),
+          getSpells: vi.fn(async () => []),
+          getEvents: vi.fn(async () => ({ nextSeq: 1, events: [] })),
+          appraiseEntityProperties: vi.fn(async () => null),
+          preview: vi.fn(async () => ({
+            kind: "raycast" as const,
+            results: [{ hit: false, distance: null, position: null, normal: null }],
+          })),
+          command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+            if (cmd.kind === "begin-combat") {
+              killed = true;
+            }
+            if (cmd.kind === "use-entity" && cmd.guid === corpse.guid) {
+              lootOpened = true;
+              return {
+                accepted: true,
+                outcome: { kind: "busy" as const, operation: "use" as const, succeeded: true },
+              };
+            }
+            if (cmd.kind === "inventory") {
+              return {
+                accepted: true,
+                outcome: {
+                  kind: "inventory" as const,
+                  item: cmd.item,
+                  settledBy: "updated" as const,
+                },
+              };
+            }
+            return { accepted: true, settled: true, timedOut: false, latestEventSeq: 1 };
+          }),
+        },
+      });
+      ctx.sayLocal = vi.fn(async () => {});
+      vi.spyOn(ctx, "sleep").mockResolvedValue();
+      const res = await combatTask.run(ctx, {
+        single: true,
+        ...(opts.noLoot ? { "no-loot": true } : {}),
+      });
+      return { res, lootOpened };
+    };
+
+    const clean = await runScenario({});
+    expect(clean.lootOpened).toBe(true);
+    expect(clean.res.summary).toContain("Looted 1 item(s) from 1 corpse(s)");
+
+    const optedOut = await runScenario({ noLoot: true });
+    expect(optedOut.lootOpened).toBe(false);
+    expect(optedOut.res.summary).not.toContain("Looted");
+
+    const threatened = await runScenario({ remainingThreat: true });
+    expect(threatened.lootOpened).toBe(false);
+    expect(threatened.res.summary).not.toContain("Looted");
+  });
+});
+
+describe("missile ammo telemetry", () => {
+  it("computes finite non-negative ammo deltas and rejects pickups or unknowns", () => {
+    expect(computeAmmoDelta(250, 243)).toBe(7);
+    expect(computeAmmoDelta(200, 200)).toBe(0);
+    expect(computeAmmoDelta(100, 250)).toBeUndefined();
+    expect(computeAmmoDelta(null, 200)).toBeUndefined();
+    expect(computeAmmoDelta(200, null)).toBeUndefined();
+    expect(computeAmmoDelta(Number.NaN, 200)).toBeUndefined();
+  });
+
+  it("sums carried and equipped ammo without double-counting and fails closed when equipped stackCount is missing", async () => {
+    const equippedAmmoGuid = 0x80004001;
+    const packAmmoGuid = 0x80004002;
+    const corpseGuid = 0x80999999;
+
+    const okCtx = makeTaskContext({
+      client: {
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: corpseGuid,
+          containers: [
+            {
+              guid: 1,
+              name: "Player",
+              items: [
+                {
+                  guid: packAmmoGuid,
+                  name: "Armor Piercing Arrow",
+                  category: "ammo",
+                  container: 1,
+                  isRare: false,
+                  useCapability: "unsupported",
+                  stackCount: 250,
+                  wcid: 55002,
+                },
+                {
+                  guid: 0x80004003,
+                  name: "Arrowhead",
+                  category: "crafting",
+                  container: 1,
+                  isRare: false,
+                  useCapability: "unsupported",
+                  stackCount: 100,
+                },
+                // Duplicate of equipped item must not double-count.
+                {
+                  guid: equippedAmmoGuid,
+                  name: "Broadhead Arrow",
+                  category: "ammo",
+                  container: 1,
+                  isRare: false,
+                  useCapability: "unsupported",
+                  stackCount: 120,
+                  wcid: 55001,
+                },
+              ],
+            },
+            {
+              guid: corpseGuid,
+              name: "Corpse",
+              items: [
+                {
+                  guid: 0x80004099,
+                  name: "Broadhead Arrow",
+                  category: "ammo",
+                  container: corpseGuid,
+                  isRare: false,
+                  useCapability: "unsupported",
+                  stackCount: 50,
+                },
+              ],
+            },
+          ],
+        })),
+        getEquipment: vi.fn(async () => ({
+          items: [
+            { guid: equippedAmmoGuid, name: "Broadhead Arrow", slots: ["ammo"], equipMask: 0 },
+          ],
+        })),
+        getEntityDetail: vi.fn(async () => ({ stackCount: 120 })),
+      },
+    });
+    expect(await readCarriedAmmoCount(okCtx)).toBe(370);
+
+    const missingEqCountCtx = makeTaskContext({
+      client: {
+        getInventory: vi.fn(async () => ({ openWorldContainer: null, containers: [] })),
+        getEquipment: vi.fn(async () => ({
+          items: [{ guid: 0x80005001, name: "Broadhead Arrow", slots: ["ammo"], equipMask: 0 }],
+        })),
+        getEntityDetail: vi.fn(async () => ({ stackCount: null })),
+      },
+    });
+    expect(await readCarriedAmmoCount(missingEqCountCtx)).toBeNull();
+  });
+
+  it("emits structured targetGuid, targetName, and finite arrowsUsed on missile kill beats", async () => {
+    let ammoRemaining = 180;
+    let entityReads = 0;
+    const targetGuid = 0x80007777;
+    const beats: Array<{ cat: string; summary: string; data?: Record<string, unknown> }> = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ combatMode: "missile" })),
+        getSelfSheet: vi.fn(async () => ({ attributes: [], skills: [], vitals: [] })),
+        getSpells: vi.fn(async () => []),
+        getSelection: vi.fn(async () => ({ selected: null })),
+        getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+        getActionBar: vi.fn(async () => ({ slots: [] })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        preview: vi.fn(async () => ({ kind: "raycast", results: [] })),
+        getEquipment: vi.fn(async () => ({
+          items: [
+            { guid: 0x80006001, name: "Composite Bow", slots: ["missile-weapon"], equipMask: 0 },
+            { guid: 0x80006002, name: "Fire Arrow", slots: ["ammo"], equipMask: 0 },
+          ],
+        })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [
+            {
+              guid: 1,
+              name: "Player",
+              items: [
+                {
+                  guid: 0x80006003,
+                  name: "Armor Piercing Arrow",
+                  category: "ammo",
+                  container: 1,
+                  isRare: false,
+                  useCapability: "unsupported",
+                  stackCount: 200,
+                  wcid: 55002,
+                },
+              ],
+            },
+          ],
+        })),
+        getEntityDetail: vi.fn(async (guid: number) => {
+          if (guid === 0x80006002) {
+            return { guid, stackCount: ammoRemaining };
+          }
+          return { guid, name: "Drudge Slinker", isDead: true };
+        }),
+        getEntities: vi.fn(async () => {
+          entityReads++;
+          if (entityReads === 1) {
+            return [
+              makeEntity({
+                guid: targetGuid,
+                name: "Drudge Slinker",
+                distanceToSelf: 10,
+                healthFraction: 1,
+                isDead: false,
+              }),
+            ];
+          }
+          // After first tick, 5 arrows were fired and target dies.
+          ammoRemaining = 175;
+          return [
+            makeEntity({
+              guid: targetGuid,
+              name: "Drudge Slinker",
+              distanceToSelf: 10,
+              healthFraction: 0,
+              isDead: true,
+            }),
+          ];
+        }),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+    ctx.beat = (cat, summary, data) => {
+      beats.push({ cat, summary, ...(data ? { data } : {}) });
+    };
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "missile",
+      tactic: "stand",
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.kills).toBe(1);
+    expect(res.arrowsUsed).toBe(5);
+    const engaged = beats.find((b) => b.summary.startsWith("Engaged "));
+    expect(engaged?.data).toMatchObject({
+      targetGuid: "0x80007777",
+      targetName: "Drudge Slinker",
+    });
+    const cleared = beats.find((b) => b.summary.startsWith("Cleared "));
+    expect(cleared?.data).toMatchObject({
+      targetGuid: "0x80007777",
+      targetName: "Drudge Slinker",
+      arrowsUsed: 5,
+    });
   });
 });

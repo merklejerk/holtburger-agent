@@ -2,7 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import { LiveApiError } from "../src/sdk/client.js";
 import { navigateToPosition, OUTDOOR_SLOPE_TIERS } from "../src/sdk/nav.js";
-import { openOrPickDoor, runSteer, trimLeadingWaypoints } from "../src/sdk/nav-primitives.js";
+import {
+  escapeEdgeDrop,
+  jumpOffDropLip,
+  matchWatchedEntity,
+  normalizePlaceName,
+  OUTDOOR_GOAL_SNAP_RADII_M,
+  openOrPickDoor,
+  runSteer,
+  trimLeadingWaypoints,
+} from "../src/sdk/nav-primitives.js";
+import { worldDistance } from "../src/sdk/spatial.js";
 import { makeTaskContext, makeWorldPos } from "./helpers.js";
 
 function makeSelf(position: LiveApiSchemas["WorldPosition"]): LiveApiSchemas["SelfView"] {
@@ -431,6 +441,62 @@ describe("unified path navigation", () => {
     expect(probedStarts[0]?.landblockId).toBe(0x57770408);
     expect(probedStarts[0]?.coords.z).toBe(0);
   });
+
+  it("snaps an off-mesh outdoor coordinate goal to the closest reachable ring offset", async () => {
+    const start = makeWorldPos(0x20c10010, 120, 120, 0);
+    const offMeshGoal = makeWorldPos(0x1fc2002e, 132, 132, 0);
+    const expectedOffset = OUTDOOR_GOAL_SNAP_RADII_M[0] as number;
+    const preview = vi.fn(async (req: { kind: string; to?: LiveApiSchemas["WorldPosition"] }) => {
+      if (req.kind !== "path" || !req.to) {
+        return { kind: "path", reachable: false, reachedGoal: false, waypoints: [] };
+      }
+      const distToOffMesh = worldDistance(req.to, offMeshGoal);
+      if (distToOffMesh !== null && distToOffMesh < 1) {
+        return {
+          kind: "path",
+          reachable: false,
+          reachedGoal: false,
+          failureReason: "goal-off-mesh",
+          waypoints: [],
+        };
+      }
+      return {
+        kind: "path",
+        reachable: true,
+        reachedGoal: true,
+        waypoints: [req.to],
+      };
+    });
+    let selfPos = start;
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "steer") {
+        if (cmd.goal.kind === "move-to") {
+          selfPos = cmd.goal.destination;
+        } else if (cmd.goal.kind === "follow-path" && cmd.goal.waypoints.length) {
+          selfPos = cmd.goal.waypoints[cmd.goal.waypoints.length - 1] ?? selfPos;
+        }
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          correlationId: 1,
+          latestEventSeq: 0,
+          outcome: {
+            kind: "navigation" as const,
+            finished: { correlationId: 1, outcome: "arrived" as const, position: selfPos },
+          },
+        };
+      }
+      return { accepted: true, settled: true, timedOut: false, correlationId: 2, outcome: null };
+    });
+    const ctx = makeTaskContext({
+      client: baseNavClient(() => selfPos, preview, command),
+    });
+
+    const res = await navigateToPosition(ctx, offMeshGoal, { arrivalDistance: 12 });
+    expect(res.reached).toBe(true);
+    expect(worldDistance(selfPos, offMeshGoal)).toBeCloseTo(expectedOffset, 1);
+  });
 });
 
 describe("runSteer portal-space handling", () => {
@@ -538,5 +604,330 @@ describe("trimLeadingWaypoints", () => {
       makeWorldPos(0xa9b4001e, 84.0, 134.5, 66.0),
     );
     expect(beforeTunnel.waypoints).toHaveLength(2);
+  });
+
+  it("matchWatchedEntity skips GUIDs listed in excludeGuids", () => {
+    const first = {
+      guid: 0x75d473ea,
+      name: "Inner Sanctum",
+      category: "portal",
+      isDead: false,
+      container: null,
+      wielder: null,
+      distanceToSelf: 10,
+      position: makeWorldPos(0x5d470103, 50, -50, 0),
+    } as LiveApiSchemas["EntitySummary"];
+    const second = {
+      ...first,
+      guid: 0x75d473e9,
+      distanceToSelf: 20,
+      position: makeWorldPos(0x5d470100, 30, -50, 0),
+    };
+    const matched = matchWatchedEntity(
+      [first, second],
+      { query: "Inner Sanctum", category: "portal", excludeGuids: new Set([first.guid]) },
+      0x50000001,
+    );
+    expect(matched?.guid).toBe(second.guid);
+  });
+
+  it("jumpOffDropLip skips blind jumps when every preview answers unviable, but falls back on preview errors", async () => {
+    const start = makeWorldPos(0x0164018e, 5, -31, -18);
+    const landing = makeWorldPos(0x0164014e, 5, -31, -23.9);
+
+    const rejectPreview = vi.fn(async () => ({
+      kind: "jump-to" as const,
+      reachable: false,
+      reason: "blocked" as const,
+      attempts: 1,
+      landedPosition: start,
+    }));
+    const rejectCommand = vi.fn();
+    const ctxRejected = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelf(start)),
+        preview: rejectPreview,
+        command: rejectCommand,
+      },
+    });
+    expect(await jumpOffDropLip(ctxRejected, landing)).toBe("failed");
+    expect(rejectPreview).toHaveBeenCalledTimes(3);
+    expect(rejectCommand).not.toHaveBeenCalled();
+
+    const errPreview = vi.fn(async () => {
+      throw new Error("preview offline");
+    });
+    const fallbackCommand = vi.fn(async () => ({
+      accepted: true,
+      outcome: {
+        kind: "jump" as const,
+        outcome: "landed" as const,
+        matchedTarget: true,
+        position: landing,
+      },
+    }));
+    const ctxFallback = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelf(start)),
+        preview: errPreview,
+        command: fallbackCommand,
+      },
+    });
+    expect(await jumpOffDropLip(ctxFallback, landing)).toBe("cleared");
+    expect(fallbackCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it("jumpOffDropLip jumps straight to shifted lower preview landing without wasting lip hops", async () => {
+    const start = makeWorldPos(0x5b450302, 14.6, 1.6, -18);
+    const lipLanding = makeWorldPos(0x5b450300, 14.6, 1.6, -23.9);
+    const shaftCenter = makeWorldPos(0x5b450300, 10, 0, -24);
+
+    const preview = vi.fn(async () => ({
+      kind: "jump-to" as const,
+      reachable: false,
+      reason: "blocked" as const,
+      attempts: 1,
+      landedPosition: shaftCenter,
+    }));
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => ({
+      accepted: true,
+      outcome: {
+        kind: "jump" as const,
+        outcome: "landed" as const,
+        matchedTarget: true,
+        position: cmd.kind === "jump-to" ? cmd.target : shaftCenter,
+      },
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelf(start)),
+        preview,
+        command,
+      },
+    });
+
+    expect(await jumpOffDropLip(ctx, lipLanding)).toBe("cleared");
+    expect(command).toHaveBeenCalledTimes(1);
+    const firstCmd = command.mock.calls[0]?.[0];
+    expect(firstCmd).toMatchObject({ kind: "jump-to", target: shaftCenter });
+  });
+
+  it("jumpOffDropLip falls back to alternate cell floor center when raw lip previews all reject blocked", async () => {
+    const start = makeWorldPos(0x5b4502e0, 54.5, -30, -42);
+    const lipLanding = makeWorldPos(0x5b4502c6, 54.5, -30, -47.9);
+    const floorCenter = makeWorldPos(0x5b4502c6, 60, -30, -48);
+
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "jump-to" && req.target.coords.x === floorCenter.coords.x) {
+        return {
+          kind: "jump-to" as const,
+          reachable: true,
+          attempts: 1,
+          landedPosition: floorCenter,
+        };
+      }
+      return {
+        kind: "jump-to" as const,
+        reachable: false,
+        reason: "blocked" as const,
+        attempts: 1,
+        landedPosition: start,
+      };
+    });
+    const command = vi.fn(async (_cmd: LiveApiSchemas["ApiCommand"]) => ({
+      accepted: true,
+      outcome: {
+        kind: "jump" as const,
+        outcome: "landed" as const,
+        matchedTarget: true,
+        position: floorCenter,
+      },
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelf(start)),
+        preview,
+        command,
+      },
+    });
+
+    expect(await jumpOffDropLip(ctx, lipLanding, [floorCenter])).toBe("cleared");
+    expect(command).toHaveBeenCalledTimes(1);
+    const firstCmd = command.mock.calls[0]?.[0];
+    expect(firstCmd).toMatchObject({ kind: "jump-to", target: floorCenter });
+  });
+
+  it("jumpOffDropLip aborts raw lip retries immediately when live failure returns a shifted lower predictedLanding", async () => {
+    const start = makeWorldPos(0x5b4502fd, 4.6, -10.4, -30);
+    const lipLanding = makeWorldPos(0x5b4502f5, 4.6, -10.4, -35.9);
+    const shaftCenter = makeWorldPos(0x5b4502f5, 0, -10, -36);
+
+    const preview = vi.fn(async () => ({
+      kind: "jump-to" as const,
+      reachable: true,
+      attempts: 1,
+      landedPosition: lipLanding,
+    }));
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "jump-to" && cmd.target.coords.x === lipLanding.coords.x) {
+        return {
+          accepted: true,
+          outcome: {
+            kind: "jump" as const,
+            outcome: "rejected-unreachable" as const,
+            matchedTarget: false,
+            unreachableReason: "blocked" as const,
+            predictedLanding: shaftCenter,
+          },
+        };
+      }
+      return {
+        accepted: true,
+        outcome: {
+          kind: "jump" as const,
+          outcome: "landed" as const,
+          matchedTarget: true,
+          position: shaftCenter,
+        },
+      };
+    });
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelf(start)),
+        preview,
+        command,
+      },
+    });
+
+    expect(await jumpOffDropLip(ctx, lipLanding)).toBe("cleared");
+    expect(command).toHaveBeenCalledTimes(2);
+    expect(command.mock.calls[0]?.[0]).toMatchObject({ kind: "jump-to", target: lipLanding });
+    expect(command.mock.calls[1]?.[0]).toMatchObject({ kind: "jump-to", target: shaftCenter });
+  });
+
+  it("escapeEdgeDrop rejects same-Z unmatched hops without progress and accepts descent or target progress", async () => {
+    const pos = makeWorldPos(0x0164018f, 0, 0, -18);
+    const target = makeWorldPos(0x0164018f, 4, 0, -18);
+    const sideways = makeWorldPos(0x0164018f, 0, 2, -18);
+    const closer = makeWorldPos(0x0164018f, 2, 0, -18);
+    const dropped = makeWorldPos(0x0164018f, 0.5, 0, -19);
+
+    const mkCtx = (landed: LiveApiSchemas["WorldPosition"]) =>
+      makeTaskContext({
+        client: {
+          preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) =>
+            req.kind === "jump-to"
+              ? { kind: "jump-to" as const, reachable: true, landedPosition: target }
+              : { kind: "raycast" as const, results: [] },
+          ),
+          command: vi.fn(async () => ({
+            accepted: true,
+            outcome: {
+              kind: "jump" as const,
+              outcome: "landed" as const,
+              matchedTarget: false,
+              position: landed,
+            },
+          })),
+        },
+      });
+
+    expect(await escapeEdgeDrop(mkCtx(sideways), pos, [target], 1.5)).toBe("failed");
+    expect(await escapeEdgeDrop(mkCtx(closer), pos, [target], 1.5)).toBe("escaped");
+    expect(await escapeEdgeDrop(mkCtx(dropped), pos, [target], 1.5)).toBe("escaped");
+  });
+
+  it("navigateToPosition escalates stuck on repeated indoor edge-drop at the same spot", async () => {
+    const start = makeWorldPos(0x0164018f, 0, 0, -18);
+    const wp = makeWorldPos(0x0164018f, 4, 0, -18);
+    const goal = makeWorldPos(0x01640108, 20, 0, -24);
+    let steerCalls = 0;
+
+    const preview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      if (req.kind === "path") {
+        return {
+          kind: "path" as const,
+          reachable: true,
+          reachedGoal: true,
+          waypoints: [wp, goal],
+          totalDistance: 20,
+        };
+      }
+      if (req.kind === "jump-to") {
+        return { kind: "jump-to" as const, reachable: true, landedPosition: wp };
+      }
+      return { kind: "raycast" as const, results: [] };
+    });
+
+    const command = vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+      if (cmd.kind === "steer") {
+        steerCalls++;
+        return {
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          correlationId: steerCalls,
+          outcome: {
+            kind: "navigation" as const,
+            finished: {
+              correlationId: steerCalls,
+              outcome: "stuck" as const,
+              position: start,
+              stuckDetail: { reason: "edge-drop" as const },
+            },
+          },
+        };
+      }
+      if (cmd.kind === "jump-to") {
+        return {
+          accepted: true,
+          outcome: {
+            kind: "jump" as const,
+            outcome: "landed" as const,
+            matchedTarget: false,
+            position: makeWorldPos(0x0164018f, 1.5, 0, -18),
+          },
+        };
+      }
+      return { accepted: true, settled: true };
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        ...baseNavClient(() => start, preview, command),
+        getEvents: vi.fn(async () => ({
+          nextSeq: steerCalls + 2,
+          events: [
+            {
+              seq: steerCalls + 1,
+              timestampMs: Date.now(),
+              topic: "movement" as const,
+              event: {
+                kind: "navigation-finished" as const,
+                finished: {
+                  correlationId: steerCalls,
+                  outcome: "stuck" as const,
+                  position: start,
+                  stuckDetail: { reason: "edge-drop" as const },
+                },
+              },
+            },
+          ],
+        })),
+      },
+    });
+    const res = await navigateToPosition(ctx, goal, { maxSteps: 20, maxDropHeight: 1.5 });
+    expect(res.reached).toBe(false);
+    expect(res.reason).toBe("stuck");
+    // Attempt #1 escapes once; attempt #2 at the same spot escalates immediately (never loops 5x).
+    expect(steerCalls).toBe(2);
+  });
+});
+
+describe("normalizePlaceName", () => {
+  it("strips apostrophes so qalabar matches Qalaba'r Portal", () => {
+    expect(normalizePlaceName("Qalaba'r Portal")).toBe("qalabar");
+    expect(normalizePlaceName("qalabar")).toBe("qalabar");
+    expect(normalizePlaceName("Portal to Danby's Outpost")).toBe("danbys outpost");
   });
 });

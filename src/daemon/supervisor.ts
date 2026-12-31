@@ -279,18 +279,6 @@ export class TaskSupervisor {
     await this.syncHud();
   }
 
-  /**
-   * Mirror a live `./bot say` narration into the HUD `Thinking...` panel whenever the Brain
-   * is actively thinking (idle or resolving an escalated holding task).
-   */
-  async noteBotNarration(message: string): Promise<void> {
-    if (this.isPaused()) return;
-    if (this.active !== null && this.thinking === null) return;
-    const trimmed = message.trim();
-    if (!trimmed) return;
-    await this.setThinking(trimmed);
-  }
-
   async setMultiplayer(enabled: boolean): Promise<void> {
     this._multiplayer = enabled;
     await this.syncHud();

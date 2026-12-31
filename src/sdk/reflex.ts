@@ -153,7 +153,22 @@ export class VitalVelocityTracker {
   }
 }
 
-const DRINK_CONSUMABLE_RE = /potion|elixir|draught|tincture|brew|tonic|tea/i;
+export const DRINK_CONSUMABLE_RE =
+  /potion|elixir|draught|tincture|brew|tonic|tea|philtre|philter|salve|vial|nectar/i;
+
+/**
+ * Return true only when the character has substantial in-combat stamina recovery (a Revitalize
+ * spell or a drink/philtre/elixir), excluding low-yield food like `+4` stamina Apples so
+ * `shouldFleeCombat` does not stay pinned until exhaustion.
+ */
+export function hasStrongStaminaRecovery(
+  resources: Pick<SurvivalResources, "revitalizeSelfSpell" | "staminaPotion">,
+): boolean {
+  return Boolean(
+    resources.revitalizeSelfSpell ||
+      (resources.staminaPotion && DRINK_CONSUMABLE_RE.test(resources.staminaPotion.name)),
+  );
+}
 const STAMINA_FOOD_RE =
   /stew|pie|bread|cake|apple|meat|fish|ration|cheese|sausage|jerky|biscuit|cookie|bacon|ham|steak|chicken|pork|beef|cabbage|bowl|soup|peas|grapes|water|ale|beer|wine/i;
 const NON_CONSUMABLE_NAME_RE = /scarab|taper|\bpea\b|stone|shard|gem|scroll|key|ring|amulet/i;
@@ -198,9 +213,14 @@ export interface SurvivalResources {
   revitalizeSelfSpell: LiveApiSchemas["SpellDefinitionView"] | null;
   revitalizeSelfFallbacks?: LiveApiSchemas["SpellDefinitionView"][];
   healingKit: LiveApiSchemas["InventoryItemView"] | null;
+  /** Additional carried healing kits (best-first) promoted when the active kit depletes or fails. */
+  healingKitFallbacks?: LiveApiSchemas["InventoryItemView"][];
   healthPotion: LiveApiSchemas["InventoryItemView"] | null;
+  healthPotionFallbacks?: LiveApiSchemas["InventoryItemView"][];
   manaPotion: LiveApiSchemas["InventoryItemView"] | null;
+  manaPotionFallbacks?: LiveApiSchemas["InventoryItemView"][];
   staminaPotion: LiveApiSchemas["InventoryItemView"] | null;
+  staminaPotionFallbacks?: LiveApiSchemas["InventoryItemView"][];
   hasCasterEquipped: boolean;
   /** Active combat stance matching currently equipped weapon (`melee`, `missile`, or `magic`). */
   preferredCombatMode?: "melee" | "missile" | "magic";
@@ -469,22 +489,25 @@ export async function loadSurvivalResources(ctx: TaskContext): Promise<SurvivalR
     i.category === "consumable" &&
     !NON_CONSUMABLE_NAME_RE.test(i.name) &&
     (DRINK_CONSUMABLE_RE.test(i.name) || STAMINA_FOOD_RE.test(i.name));
-  const healingKit =
-    owned
-      .filter((i) => healingKitTierRank(i.name) > 0)
-      .sort((a, b) => healingKitTierRank(b.name) - healingKitTierRank(a.name))[0] ?? null;
-  const healthPotion =
-    owned.find((i) => isDrinkableConsumable(i) && /health|healing|vital/i.test(i.name)) ?? null;
-  const manaPotion = owned.find((i) => isDrinkableConsumable(i) && /mana/i.test(i.name)) ?? null;
-  const staminaPotion =
-    owned.find((i) => isDrinkableConsumable(i) && /stamina|stam/i.test(i.name)) ??
-    owned.find(
+  const [healingKit = null, ...healingKitFallbacks] = owned
+    .filter((i) => healingKitTierRank(i.name) > 0)
+    .sort((a, b) => healingKitTierRank(b.name) - healingKitTierRank(a.name));
+  const [healthPotion = null, ...healthPotionFallbacks] = owned.filter(
+    (i) => isDrinkableConsumable(i) && /health|healing|vital/i.test(i.name),
+  );
+  const [manaPotion = null, ...manaPotionFallbacks] = owned.filter(
+    (i) => isDrinkableConsumable(i) && /mana/i.test(i.name),
+  );
+  const staminaMatches = [
+    ...owned.filter((i) => isDrinkableConsumable(i) && /stamina|stam/i.test(i.name)),
+    ...owned.filter(
       (i) =>
         isDrinkableConsumable(i) &&
-        !/health|healing|vital|mana/i.test(i.name) &&
+        !/health|healing|vital|mana|stamina|stam/i.test(i.name) &&
         STAMINA_FOOD_RE.test(i.name),
-    ) ??
-    null;
+    ),
+  ];
+  const [staminaPotion = null, ...staminaPotionFallbacks] = staminaMatches;
 
   return {
     healSelfSpell,
@@ -494,12 +517,35 @@ export async function loadSurvivalResources(ctx: TaskContext): Promise<SurvivalR
     revitalizeSelfSpell,
     revitalizeSelfFallbacks,
     healingKit,
+    healingKitFallbacks,
     healthPotion,
+    healthPotionFallbacks,
     manaPotion,
+    manaPotionFallbacks,
     staminaPotion,
+    staminaPotionFallbacks,
     hasCasterEquipped,
     preferredCombatMode: inferEquipmentCombatMode(equipment),
   };
+}
+
+function promoteNextHealingKit(resources: SurvivalResources, depletedGuid: number): void {
+  if (resources.healingKit?.guid !== depletedGuid) return;
+  resources.healingKit = resources.healingKitFallbacks?.shift() ?? null;
+}
+
+function promoteNextConsumable(
+  resources: SurvivalResources,
+  reason: "heal" | "stamina" | "mana",
+  depletedGuid: number,
+): void {
+  if (reason === "heal" && resources.healthPotion?.guid === depletedGuid) {
+    resources.healthPotion = resources.healthPotionFallbacks?.shift() ?? null;
+  } else if (reason === "mana" && resources.manaPotion?.guid === depletedGuid) {
+    resources.manaPotion = resources.manaPotionFallbacks?.shift() ?? null;
+  } else if (reason === "stamina" && resources.staminaPotion?.guid === depletedGuid) {
+    resources.staminaPotion = resources.staminaPotionFallbacks?.shift() ?? null;
+  }
 }
 
 function demoteReflexSpell(
@@ -513,6 +559,19 @@ function demoteReflexSpell(
   } else {
     resources.revitalizeSelfSpell = resources.revitalizeSelfFallbacks?.shift() ?? null;
   }
+}
+
+/** Remaining healing kit uses at or below which reflex beats emit a low-uses warning. */
+export const LOW_HEALING_KIT_USES_WARNING = 5;
+const KIT_USES_LEFT_RE = /\b(\d+)\s+uses?\s+left\b/i;
+
+function extractRemainingUses(messages: readonly string[] | undefined): number | null {
+  if (!messages) return null;
+  for (const msg of messages) {
+    const match = KIT_USES_LEFT_RE.exec(msg);
+    if (match?.[1]) return Number(match[1]);
+  }
+  return null;
 }
 
 /**
@@ -534,13 +593,14 @@ export async function runSurvivalReflex(
     return { acted: false };
   }
   const nonBlocking = options?.nonBlocking === true;
-  const emitReflexBeat = (action: string): void => {
+  const emitReflexBeat = (action: string, extra?: Record<string, unknown>): void => {
     ctx.beat?.("reflex", `Survival reflex (${decision.reason}): ${action}`, {
       reason: decision.reason,
       action,
       hpPct: self.healthMax > 0 ? Math.round((self.health / self.healthMax) * 100) : null,
       manaPct: self.manaMax > 0 ? Math.round((self.mana / self.manaMax) * 100) : null,
       stamPct: self.staminaMax > 0 ? Math.round((self.stamina / self.staminaMax) * 100) : null,
+      ...extra,
     });
   };
 
@@ -601,7 +661,12 @@ export async function runSurvivalReflex(
           ctx.signal,
         );
         if (!res.accepted) return { acted: false };
+        let usesLeft: number | null = null;
         if (res.outcome?.kind === "item-use") {
+          usesLeft = extractRemainingUses(res.outcome.messages);
+          if (res.outcome.removedItems.some((r) => r.guid === decision.item.guid)) {
+            promoteNextHealingKit(resources, decision.item.guid);
+          }
           const completion = res.outcome.completion;
           if (completion.kind !== "completed") {
             return { acted: false };
@@ -611,8 +676,12 @@ export async function runSurvivalReflex(
             return { acted: false };
           }
         }
-        const action = `used ${decision.item.name}`;
-        emitReflexBeat(action);
+        const lowTag =
+          usesLeft !== null && usesLeft <= LOW_HEALING_KIT_USES_WARNING
+            ? ` [LOW: ${usesLeft} uses left]`
+            : "";
+        const action = `used ${decision.item.name}${lowTag}`;
+        emitReflexBeat(action, usesLeft !== null ? { usesLeft } : undefined);
         return { acted: true, action };
       } catch (err) {
         if (
@@ -622,11 +691,9 @@ export async function runSurvivalReflex(
         ) {
           throw err;
         }
-        // Only drop depleted/missing kits (400/404); transient 409 busy/timeout preserves the kit.
+        // Only rotate depleted/missing kits (400/404); transient 409 busy/timeout preserves the kit.
         if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
-          if (resources.healingKit?.guid === decision.item.guid) {
-            resources.healingKit = null;
-          }
+          promoteNextHealingKit(resources, decision.item.guid);
         }
         return { acted: false };
       }
@@ -684,11 +751,9 @@ export async function runSurvivalReflex(
         ) {
           throw err;
         }
-        // Only clear depleted/unusable consumables (400/404); transient errors keep the item.
+        // Only rotate depleted/unusable consumables (400/404); transient errors keep the item.
         if (err instanceof LiveApiError && (err.status === 400 || err.status === 404)) {
-          if (decision.reason === "heal") resources.healthPotion = null;
-          else if (decision.reason === "mana") resources.manaPotion = null;
-          else resources.staminaPotion = null;
+          promoteNextConsumable(resources, decision.reason, decision.item.guid);
         }
         return { acted: false };
       }

@@ -23,8 +23,9 @@ Detailed combat, magic, summoning, and survival rules for Asheron's Call (End-of
 
 ## Ammunition Burden & Fletching (`Arrow`, `Fletching`)
 
-- Finished arrows weigh **`10 BU` each** (`2,500 BU` per 250-stack; `1,000` arrows = `10,000 BU`), crippling low-Strength characters.
-- Carry ~250 arrows per needed damage type for quick swapping, plus `0–10 BU` `Bundle` / `Wrapped Bundle` shafts & arrowheads and `Alchemy` oils to fletch refills on the fly.
+- Vendor/base arrows weigh `5–10 BU` each (check live burden before stocking multiple 250-stacks; `Greater Deadly` arrows are `5 BU`).
+- **Always upgrade past vendor defaults once `Fletching` + `Alchemy` clear the combine (`100–120` diff for `Deadly`):** `Armor Piercing Arrow` (`9–10` dmg) → `Greater` (`13.5–15`, `Bloodseeker Oil`) → **`Deadly` (`24–30`, `~3×`, `Concentrated Bloodhunter Oil` / `Stibnite Pea` + `Concentrated Aqua Incanta`; `1,000` arrows per `Wrapped` combine, `5 BU` each live on ACE)** → `Greater Deadly` (`32–40`, `~4×`, `5 BU`). Same oil chain upgrades elemental arrows (`Acid`/`Fire`/`Frost`/`Lightning`).
+- Carry ~250 arrows per needed damage type for quick swapping, plus `0–15 BU` `Bundle` / `Wrapped Bundle` shafts, arrowheads, and `Alchemy` oils to fletch refills on the fly.
 
 ## Summoning (`Summoning`, `Summoning_Mastery`)
 

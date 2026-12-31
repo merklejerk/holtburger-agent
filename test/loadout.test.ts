@@ -14,6 +14,7 @@ import {
   importLoadoutFromHudBars,
   inferOwnedAmmoFromItem,
   inferSummonDamageTypes,
+  isSummonRejectNotice,
   loadCharacterLoadout,
   removeLoadoutItem,
   resolveEffectiveCombatLoadout,
@@ -922,6 +923,109 @@ describe("whitelisted loadout manager", () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  it("rejects mastery-gated essences (e.g. Primalist) and falls back to the next usable essence", async () => {
+    const loadout: CharacterLoadout = {
+      schemaVersion: 1,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [
+        {
+          guid: 5001,
+          name: "Lightning Wisp Essence (50)",
+          damageTypes: ["electric"],
+          cooldownGroupId: DEFAULT_SUMMON_COOLDOWN_GROUP,
+          cooldownSeconds: 45,
+          requiredSkill: 310,
+          preferred: true,
+        },
+        {
+          guid: 5002,
+          name: "Acid Zombie Essence (50)",
+          damageTypes: ["acid"],
+          cooldownGroupId: DEFAULT_SUMMON_COOLDOWN_GROUP,
+          cooldownSeconds: 45,
+          requiredSkill: 310,
+        },
+      ],
+    };
+
+    const commands: unknown[] = [];
+    const beats: string[] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getEnchantments: vi.fn(async () => ({ cooldowns: [], groups: [], instances: [] })),
+        getEntityDetail: vi.fn(async (guid: number) => ({
+          guid,
+          properties: { ints: { Structure: 50 } },
+        })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [
+            {
+              guid: 1,
+              name: "Main Pack",
+              pendingItemCount: 0,
+              items: [
+                makeInventoryItem({ guid: 5001, name: "Lightning Wisp Essence (50)" }),
+                makeInventoryItem({ guid: 5002, name: "Acid Zombie Essence (50)" }),
+              ],
+            },
+          ],
+        })),
+        command: vi.fn(async (cmd: { kind: string; guid?: number }) => {
+          commands.push(cmd);
+          if (cmd.kind === "request-appraisal") {
+            return {
+              settled: true,
+              outcome: {
+                kind: "appraisal",
+                object: { guid: cmd.guid, ints: { Structure: 50 } },
+              },
+            };
+          }
+          if (cmd.kind === "use-entity" && cmd.guid === 5001) {
+            return {
+              accepted: true,
+              settled: true,
+              outcome: {
+                kind: "item-use",
+                completion: { kind: "completed" },
+                messages: ["You must be a Primalist to use the Lightning Wisp Essence (50)"],
+              },
+            };
+          }
+          return {
+            accepted: true,
+            settled: true,
+            outcome: { kind: "item-use", completion: { kind: "completed" }, messages: [] },
+          };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => beats.push(summary);
+
+    const session = createLoadoutSwapSession(loadout);
+    const res = await ensureActiveCombatSummon(
+      ctx,
+      makeSelfView({ guid: 10, combatMode: "missile" }),
+      [],
+      makeEntity({ guid: 99, healthFraction: 1 }),
+      1,
+      null,
+      session,
+      350,
+    );
+    expect(res).toEqual({ summoned: true, name: "Acid Zombie Essence (50)" });
+    expect(session.failedSummonGuids.has(5001)).toBe(true);
+    expect(beats.some((b) => b.includes("Rejected Lightning Wisp Essence (50)"))).toBe(true);
+    expect(commands.filter((c) => (c as { kind: string }).kind === "use-entity")).toEqual([
+      { kind: "use-entity", guid: 5001, unrestricted: false },
+      { kind: "use-entity", guid: 5002, unrestricted: false },
+    ]);
+  });
+
   it("infers carried ammo stacks and auto-swaps to weakness-matched arrows without an explicit whitelist", async () => {
     expect(inferOwnedAmmoFromItem({ name: "Fire Arrow", wcid: 201 })).toEqual({
       wcid: 201,
@@ -1040,5 +1144,104 @@ describe("whitelisted loadout manager", () => {
     const second = await ensureOptimalCombatLoadout(client, "missile", fireWeakIntel, session);
     expect(second).toEqual({ swapped: false });
     expect(equippedCommands).toEqual([4002]);
+  });
+
+  it("ensureActiveCombatSummon does not report success or blacklist essence on already-active or transient spawn notices", async () => {
+    const loadout = {
+      schemaVersion: 1 as const,
+      weapons: [],
+      ammo: [],
+      shield: null,
+      summons: [
+        {
+          guid: 5001,
+          wcid: 99001,
+          name: "Fire Spectre Essence (50)",
+          damageTypes: ["fire" as const],
+          requiredSkill: 200,
+          cooldownSeconds: 45,
+          cooldownGroupId: 213,
+        },
+      ],
+    };
+    const self = makeSelfView({ guid: 10, combatMode: "missile" });
+    const target = makeEntity({ guid: 99, healthFraction: 1, distanceToSelf: 8 });
+    const makeCtx = (message: string) =>
+      makeTaskContext({
+        client: {
+          getEnchantments: vi.fn(async () => ({ enchantments: [], cooldowns: [] })),
+          getInventory: vi.fn(async () => ({
+            openWorldContainer: null,
+            containers: [
+              {
+                guid: 10,
+                items: [{ guid: 5001, wcid: 99001, name: "Fire Spectre Essence (50)" }],
+              },
+            ],
+          })),
+          getEntityDetail: vi.fn(async () => ({
+            properties: { ints: { Structure: 10 } },
+          })),
+          command: vi.fn(async () => ({
+            accepted: true,
+            settled: true,
+            timedOut: false,
+            latestEventSeq: 1,
+            outcome: {
+              kind: "busy" as const,
+              operation: "use" as const,
+              succeeded: true,
+              error: null,
+              timedOut: false,
+              messages: [message],
+            },
+          })),
+        },
+      });
+
+    const activeSession = createLoadoutSwapSession(loadout);
+    const activeRes = await ensureActiveCombatSummon(
+      makeCtx("Clank Hill's Spectre is already active"),
+      self,
+      [],
+      target,
+      1,
+      null,
+      activeSession,
+      300,
+    );
+    expect(activeRes).toEqual({ summoned: false });
+    expect(activeSession.failedSummonGuids.size).toBe(0);
+    expect(activeSession.nextSummonReadyAt).toBeGreaterThan(Date.now());
+
+    const failSession = createLoadoutSwapSession(loadout);
+    const failRes = await ensureActiveCombatSummon(
+      makeCtx("Couldn't spawn Clank Hill's Spectre"),
+      self,
+      [],
+      target,
+      1,
+      null,
+      failSession,
+      300,
+    );
+    expect(failRes).toEqual({ summoned: false });
+    expect(failSession.failedSummonGuids.size).toBe(0);
+    expect(failSession.nextSummonReadyAt).toBeGreaterThan(Date.now());
+  });
+
+  it("matches summoning mastery rejections and ignores unrelated use restrictions", () => {
+    expect(
+      isSummonRejectNotice("You must be a Primalist to use the Lightning Wisp Essence (50)"),
+    ).toBe(true);
+    expect(isSummonRejectNotice("You must have Summoning trained to use this item.")).toBe(true);
+    expect(
+      isSummonRejectNotice("You cannot use the Fire Spectre (50) right now.", "Fire Spectre (50)"),
+    ).toBe(true);
+    expect(isSummonRejectNotice("You cannot use this item.", "Fire Spectre Essence (50)")).toBe(
+      false,
+    );
+    expect(isSummonRejectNotice("You cannot use this door.")).toBe(false);
+    expect(isSummonRejectNotice("You must be level 50 to use this portal.")).toBe(false);
   });
 });

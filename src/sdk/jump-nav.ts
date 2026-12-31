@@ -1033,6 +1033,11 @@ export async function executeJumpChain(
             survivalConfig,
           });
           if (!walk.reached) {
+            ctx.beat?.(
+              "jump",
+              `Jump-chain approach walk to ${formatHexId(gap.approachCell.cellId)} failed (${walk.reason})`,
+              { approachCell: formatHexId(gap.approachCell.cellId), reason: walk.reason, attempt },
+            );
             return { reached: false, hopsExecuted, attempts: attempt, reason: "no-path" };
           }
           const refreshed = await ctx.client.getSelf(ctx.signal);
@@ -1060,6 +1065,11 @@ export async function executeJumpChain(
       topology,
     });
     if (!plan || plan.hops.length === 0) {
+      ctx.beat?.(
+        "jump",
+        `No jump chain found to ${goalLabel} from ${formatHexId(activeStartPos.landblockId)} (attempt ${attempt})`,
+        { fromCell: formatHexId(activeStartPos.landblockId), attempt, goalLabel },
+      );
       return { reached: false, hopsExecuted, attempts: attempt, reason: "no-path" };
     }
     ctx.beat?.(

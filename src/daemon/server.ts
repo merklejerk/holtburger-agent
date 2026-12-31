@@ -10,13 +10,30 @@ import type {
 } from "../protocol/types.js";
 import {
   buildLoadoutDigest,
+  buildProgressionDigest,
   buildSessionDigest,
+  buildSessionTimeline,
+  collectLaunchWarnings,
   findMissingArmorCoverage,
   formatHighBurdenWarning,
-  MAX_MAIN_PACK_SLOTS,
+  formatInventorySlotsWarning,
+  type LaunchWarningsSummary,
   readSessionJsonlEvents,
+  summarizeInventorySlots,
 } from "../sdk/audit.js";
 import type { LiveApiClient } from "../sdk/client.js";
+import {
+  buildCriticBrief,
+  type CriticFinding,
+  type CriticResolverRole,
+  type CriticTriggerReason,
+  filterOpenFindingsForOwner,
+  getRecentDismissedKeys,
+  isCriticTriggerReason,
+  loadCriticFindings,
+  recordCriticFindings,
+  resolveCriticFinding,
+} from "../sdk/critic.js";
 import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
 import { tryLoadLootRules } from "../sdk/loot-rules.js";
 import {
@@ -25,13 +42,7 @@ import {
   PORTAL_TIE_SPELL_SLOTS,
   recordPortalTie,
 } from "../sdk/portal-ties.js";
-import {
-  formatHexId,
-  isIndoorLandblock,
-  landblockBlock,
-  parseUint32Id,
-  toUint32,
-} from "../sdk/spatial.js";
+import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
 import {
   buildSreBrief,
   checkDaemonStaleness,
@@ -92,6 +103,8 @@ interface DaemonServerDeps {
   onRecallDispatched?: () => void;
   onStrategistTriggered?: (atMs: number) => void;
   onSreTriggered?: (atMs: number) => void;
+  onCriticTriggered?: (atMs: number) => void;
+  onCriticFindingsRecorded?: (recorded: CriticFinding[]) => void;
   onShutdown: () => Promise<void>;
 }
 
@@ -196,6 +209,17 @@ interface DaemonIdentityInfo {
   characterGuid?: number | null;
 }
 
+function formatIdentityCharacterKey(identity: StateIdentity): string | null {
+  const world = identity.worldName?.trim().toLowerCase() || "";
+  const name = identity.characterName?.trim().toLowerCase() || "";
+  const guid =
+    typeof identity.characterGuid === "number" && Number.isFinite(identity.characterGuid)
+      ? formatHexId(identity.characterGuid).toLowerCase()
+      : "";
+  if (!name && !guid) return null;
+  return `${world || "world"}:${name || "char"}-${guid || "0"}`;
+}
+
 function resolveDaemonIdentity(
   info: DaemonIdentityInfo | null | undefined,
   fallbackInfo: DaemonIdentityInfo | null | undefined,
@@ -206,6 +230,68 @@ function resolveDaemonIdentity(
     characterName: self?.name ?? info?.characterName ?? fallbackInfo?.characterName ?? null,
     characterGuid: self?.guid ?? info?.characterGuid ?? fallbackInfo?.characterGuid ?? null,
   };
+}
+
+async function fetchCachedAuditState(deps: DaemonServerDeps) {
+  const [info, self, sheet, equipment, enchantments, inventory, knownSpells] = await Promise.all([
+    deps.client.getInfo().catch(() => null),
+    deps.client.getSelf().catch(() => null),
+    deps.client.getSelfSheet().catch(() => null),
+    deps.client.getEquipment().catch(() => null),
+    deps.client.getEnchantments().catch(() => null),
+    deps.client.getInventory().catch(() => null),
+    deps.client.getSpells({ known: true }).catch(() => null),
+  ]);
+  const identity = resolveDaemonIdentity(info, deps.bridge.info, self);
+  const equippedItems = equipment?.items ?? [];
+  const rawEqDetails = await Promise.all(
+    equippedItems.map((item) =>
+      deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
+    ),
+  );
+  const equipmentDetails: StrategistGearDetail[] = [];
+  const unappraisedEquipmentGuids: number[] = [];
+  const eqDetailMap = new Map<number, LiveApiSchemas["EntityDetail"]>();
+  for (let i = 0; i < equippedItems.length; i++) {
+    const item = equippedItems[i];
+    const detail = rawEqDetails[i];
+    if (!item || !detail) continue;
+    eqDetailMap.set(item.guid >>> 0, detail);
+    const projected = projectStrategistGearDetail(detail, {
+      location: "equipped",
+      slots: item.slots,
+    });
+    equipmentDetails.push(projected);
+    if (!projected.appraised) unappraisedEquipmentGuids.push(item.guid);
+  }
+  return {
+    info,
+    self,
+    sheet,
+    equipment,
+    enchantments,
+    inventory,
+    knownSpells,
+    identity,
+    equippedItems,
+    equipmentDetails,
+    unappraisedEquipmentGuids,
+    eqDetailMap,
+  };
+}
+
+/**
+ * Fetch lightweight cached state (no live appraisals) and collect launch-time warnings
+ * echoed directly on `POST /daemon/run` so Tactical never misses burden, bag, or buff alerts.
+ */
+async function collectTaskLaunchWarnings(deps: DaemonServerDeps): Promise<LaunchWarningsSummary> {
+  const [self, inventory, enchantments, knownSpells] = await Promise.all([
+    deps.client.getSelf().catch(() => null),
+    deps.client.getInventory().catch(() => null),
+    deps.client.getEnchantments().catch(() => null),
+    deps.client.getSpells({ known: true }).catch(() => null),
+  ]);
+  return collectLaunchWarnings({ self, inventory, enchantments, knownSpells });
 }
 
 async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
@@ -220,6 +306,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     equipment,
     sheet,
     knownSpells,
+    inventory,
   ] = await Promise.all([
     deps.client.getInfo(),
     deps.client.getSelf().catch(() => null),
@@ -238,6 +325,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     deps.client.getEquipment().catch(() => null),
     deps.client.getSelfSheet().catch(() => null),
     deps.client.getSpells({ known: true }).catch(() => null),
+    deps.client.getInventory().catch(() => null),
   ]);
 
   // Fetch cached details for equipped items (only ~12-15 items) so snapshot warnings catch both
@@ -280,6 +368,11 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
   }
 
   const selfGuid = self?.guid ?? null;
+  const inventorySlots = summarizeInventorySlots(inventory, selfGuid);
+  const slotsWarning = formatInventorySlotsWarning(inventorySlots);
+  if (slotsWarning) {
+    warnings.push(slotsWarning);
+  }
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
   const compactEntities = worldEntities.map((e) => {
     const weaknessIntel =
@@ -378,24 +471,12 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     selection,
     fellowship: social?.fellowship ?? null,
     activeEnchantmentCount: enchantments?.instances.length ?? 0,
+    ...(inventorySlots ? { inventorySlots } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     nearbyEntities: compactEntities,
   };
 
   if (full) {
-    const inventory = await deps.client.getInventory().catch(() => null);
-    if (inventory && selfGuid !== null) {
-      const mainPack = inventory.containers.find((c) => toUint32(c.guid) === toUint32(selfGuid));
-      if (mainPack) {
-        const usedSlots = mainPack.items.filter((i) => i.category !== "container").length;
-        if (usedSlots >= MAX_MAIN_PACK_SLOTS) {
-          warnings.push(
-            `Pack0 full/overflow: ${usedSlots}/${MAX_MAIN_PACK_SLOTS} non-container slots — vendor clutter or compact Pyreals into Trade Notes.`,
-          );
-          snapshot.warnings = warnings;
-        }
-      }
-    }
     snapshot.inventory = inventory;
     snapshot.equipment = equipment;
     snapshot.enchantments = enchantments;
@@ -513,8 +594,33 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           deps.sessionLog?.recordNote("commentary", body.why.trim());
         }
         try {
-          const activeTask = await deps.supervisor.runTask(body.task, body.args ?? {});
-          sendJson(res, 200, { ok: true, mode: deps.supervisor.mode, activeTask });
+          const [activeTask, launchHealth] = await Promise.all([
+            deps.supervisor.runTask(body.task, body.args ?? {}),
+            collectTaskLaunchWarnings(deps),
+          ]);
+          sendJson(res, 200, {
+            ok: true,
+            mode: deps.supervisor.mode,
+            activeTask,
+            ...(launchHealth.warnings.length > 0 ? { warnings: launchHealth.warnings } : {}),
+            ...(launchHealth.burden !== null ? { burden: launchHealth.burden } : {}),
+            ...(launchHealth.inventorySlots
+              ? {
+                  inventorySlots: {
+                    used: launchHealth.inventorySlots.used,
+                    capacity: launchHealth.inventorySlots.capacity,
+                    free: launchHealth.inventorySlots.free,
+                    sidePackCount: launchHealth.inventorySlots.sidePackCount,
+                  },
+                }
+              : {}),
+            ...(launchHealth.sidePackCount !== null
+              ? { sidePackCount: launchHealth.sidePackCount }
+              : {}),
+            ...(launchHealth.expiringBuffs.length > 0
+              ? { expiringBuffs: launchHealth.expiringBuffs }
+              : {}),
+          });
         } catch (err) {
           if (err instanceof TaskTypecheckError) {
             deps.sessionLog?.recordTaskFail(body.task, err.message, "typecheck");
@@ -917,17 +1023,19 @@ export function createDaemonServer(deps: DaemonServerDeps): {
       }
 
       if (pathname === "/daemon/strategist-context" && method === "GET") {
-        const [info, self, sheet, equipment, enchantments, inventory, knownSpells] =
-          await Promise.all([
-            deps.client.getInfo().catch(() => null),
-            deps.client.getSelf().catch(() => null),
-            deps.client.getSelfSheet().catch(() => null),
-            deps.client.getEquipment().catch(() => null),
-            deps.client.getEnchantments().catch(() => null),
-            deps.client.getInventory().catch(() => null),
-            deps.client.getSpells({ known: true }).catch(() => null),
-          ]);
-        const identity = resolveDaemonIdentity(info, deps.bridge.info, self);
+        const {
+          self,
+          sheet,
+          equipment,
+          enchantments,
+          inventory,
+          knownSpells,
+          identity,
+          equippedItems,
+          equipmentDetails,
+          unappraisedEquipmentGuids,
+          eqDetailMap,
+        } = await fetchCachedAuditState(deps);
         const store = createStateStore({ identity });
         const strategy = tryLoadStrategyDocument(store);
         const build = tryLoadBuildDocument(store);
@@ -936,9 +1044,8 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const candidateTrace = deps.rootDir ? path.join(deps.rootDir, ".bot", "trace.jsonl") : null;
         const traceFile = candidateTrace && fs.existsSync(candidateTrace) ? candidateTrace : null;
 
-        // Attach cached EntityDetail stats for equipped items and backpack gear candidates
+        // Attach cached EntityDetail stats for backpack gear candidates
         // (zero extra wire packets; unappraised GUIDs are listed for read-only `./bot strategist appraise`).
-        const equippedItems = equipment?.items ?? [];
         const equippedSet = new Set(equippedItems.map((i) => i.guid >>> 0));
         const backpackGearCandidates: LiveApiSchemas["InventoryItemView"][] = [];
         for (const container of inventory?.containers ?? []) {
@@ -953,34 +1060,11 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           if (backpackGearCandidates.length >= MAX_BACKPACK_GEAR_DETAILS) break;
         }
 
-        const [rawEqDetails, rawBpDetails] = await Promise.all([
-          Promise.all(
-            equippedItems.map((item) =>
-              deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
-            ),
+        const rawBpDetails = await Promise.all(
+          backpackGearCandidates.map((item) =>
+            deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
           ),
-          Promise.all(
-            backpackGearCandidates.map((item) =>
-              deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
-            ),
-          ),
-        ]);
-
-        const equipmentDetails: StrategistGearDetail[] = [];
-        const unappraisedEquipmentGuids: number[] = [];
-        const eqDetailMap = new Map<number, LiveApiSchemas["EntityDetail"]>();
-        for (let i = 0; i < equippedItems.length; i++) {
-          const item = equippedItems[i];
-          const detail = rawEqDetails[i];
-          if (!item || !detail) continue;
-          eqDetailMap.set(item.guid >>> 0, detail);
-          const projected = projectStrategistGearDetail(detail, {
-            location: "equipped",
-            slots: item.slots,
-          });
-          equipmentDetails.push(projected);
-          if (!projected.appraised) unappraisedEquipmentGuids.push(item.guid);
-        }
+        );
 
         const backpackGearDetails: StrategistGearDetail[] = [];
         const unappraisedBackpackGearGuids: number[] = [];
@@ -1024,13 +1108,24 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           readSessionJsonlEvents(recentSessionFiles, lastReviewedTs),
           lastReviewedTs,
         );
+        const inventorySlots = summarizeInventorySlots(inventory, self?.guid ?? null);
         const loadoutDigest = buildLoadoutDigest({
           self,
           sheet,
+          inventorySlots,
           equipmentDetails,
           backpackGearDetails,
           enchantments,
           knownSpells,
+        });
+        const progressionDigest = buildProgressionDigest({
+          sheet,
+          inventory,
+          equipmentDetails,
+          backpackGearDetails,
+          knownSpells,
+          loadoutDigest,
+          sessionDigest,
         });
         const warnings = detectEquipmentSkillWarnings(
           sheet,
@@ -1038,6 +1133,14 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           eqDetailMap,
           knownSpells,
           enchantments,
+        );
+
+        const rootDir = deps.rootDir ?? process.cwd();
+        const characterKey = formatIdentityCharacterKey(identity);
+        const openCriticFindings = filterOpenFindingsForOwner(
+          loadCriticFindings(rootDir),
+          "strategist",
+          characterKey,
         );
 
         sendJson(res, 200, {
@@ -1052,7 +1155,9 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           quests,
           worldNotes,
           loadoutDigest,
+          progressionDigest,
           sessionDigest,
+          openCriticFindings,
           self,
           sheet,
           equipment,
@@ -1071,6 +1176,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
               }))
             : null,
           warnings,
+          ...(inventorySlots ? { inventorySlots } : {}),
           inventory,
         });
         return;
@@ -1081,15 +1187,17 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const sinceTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
         const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
-        const sessionDigest = buildSessionDigest(
-          readSessionJsonlEvents(recentSessionFiles, sinceTs),
-          sinceTs,
-        );
+        const sreEvents = readSessionJsonlEvents(recentSessionFiles, sinceTs);
+        const sessionDigest = buildSessionDigest(sreEvents, sinceTs);
+        const timeline = buildSessionTimeline(sreEvents, sinceTs);
         const rootDir = deps.rootDir ?? process.cwd();
+        const openCriticFindings = filterOpenFindingsForOwner(loadCriticFindings(rootDir), "sre");
         sendJson(res, 200, {
           sessionFile,
           recentSessionFiles,
           sessionDigest,
+          timeline,
+          openCriticFindings,
           worktree: getSreWorktreeStatus(rootDir),
           staleness: checkDaemonStaleness(rootDir, deps.startedAt),
           h3dRepros: loadH3dRepros(rootDir),
@@ -1125,8 +1233,10 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         }
         const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
         const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
-        const sinceRaw = typeof body.since === "number" ? body.since : 0;
-        const lastReviewedTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+        const sinceRaw = typeof body.since === "number" ? body.since : Number.NaN;
+        // Scope urgent escalations to the current daemon session unless caller passes an explicit `since`.
+        const lastReviewedTs =
+          Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : deps.startedAt;
         const digest = buildSessionDigest(
           readSessionJsonlEvents(recentSessionFiles, lastReviewedTs),
           lastReviewedTs,
@@ -1151,6 +1261,166 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           sreReasons: digest.sreReasons,
           prompt,
         });
+        return;
+      }
+
+      if (pathname === "/daemon/critic-context" && method === "GET") {
+        const sinceRaw = Number(parsedUrl.searchParams.get("since") ?? "0");
+        const sinceTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+        const { self, sheet, enchantments, inventory, knownSpells, identity, equipmentDetails } =
+          await fetchCachedAuditState(deps);
+        const store = createStateStore({ identity });
+        const strategy = tryLoadStrategyDocument(store);
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const recentSessionFiles = listRecentSessionFiles(deps.rootDir, sessionFile, 3);
+        const events = readSessionJsonlEvents(recentSessionFiles, sinceTs);
+        const sessionDigest = buildSessionDigest(events, sinceTs);
+        const timeline = buildSessionTimeline(events, sinceTs);
+        const inventorySlots = summarizeInventorySlots(inventory, self?.guid ?? null);
+        const loadoutDigest = buildLoadoutDigest({
+          self,
+          sheet,
+          inventorySlots,
+          equipmentDetails,
+          enchantments,
+          knownSpells,
+        });
+        const progressionDigest = buildProgressionDigest({
+          sheet,
+          inventory,
+          equipmentDetails,
+          knownSpells,
+          loadoutDigest,
+          sessionDigest,
+        });
+        const rootDir = deps.rootDir ?? process.cwd();
+        const allFindings = loadCriticFindings(rootDir);
+        const openFindings = allFindings.filter((f) => f.status === "open");
+        const recentDismissedKeys = getRecentDismissedKeys(allFindings);
+        sendJson(res, 200, {
+          identity,
+          sessionFile,
+          recentSessionFiles,
+          sinceTs,
+          activeGoal: strategy?.activeGoal ?? null,
+          huntingZone: strategy?.huntingZone ?? null,
+          timeline,
+          sessionDigest,
+          loadoutDigest,
+          progressionDigest,
+          openFindings,
+          recentDismissedKeys,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/critic-brief" && method === "POST") {
+        const body = await readJsonBody<{
+          reason?: unknown;
+          detail?: unknown;
+          since?: unknown;
+        }>(req, res);
+        if (!body) return;
+        const rootDir = deps.rootDir ?? process.cwd();
+        const rawReason = typeof body.reason === "string" ? body.reason.trim() : "";
+        const reason: CriticTriggerReason = isCriticTriggerReason(rawReason) ? rawReason : "manual";
+        const detail = typeof body.detail === "string" ? body.detail.trim() : "";
+        const sinceRaw = typeof body.since === "number" ? body.since : Number.NaN;
+        const sinceTs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : deps.startedAt;
+        const sessionFile = deps.sessionLog?.getStatus().filePath ?? null;
+        const openFindingCount = loadCriticFindings(rootDir).filter(
+          (f) => f.status === "open",
+        ).length;
+        const now = Date.now();
+        deps.onCriticTriggered?.(now);
+        const prompt = buildCriticBrief({
+          reason,
+          detail,
+          sessionFile,
+          sinceTs,
+          openFindingCount,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          reason,
+          detail,
+          sinceTs,
+          sessionFile,
+          openFindingCount,
+          prompt,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/critic-record" && method === "POST") {
+        const body = await readJsonBody<unknown>(req, res);
+        if (body === null) return;
+        const rootDir = deps.rootDir ?? process.cwd();
+        const [info, self] = await Promise.all([
+          deps.bridge.info
+            ? Promise.resolve(deps.bridge.info)
+            : deps.client.getInfo().catch(() => null),
+          deps.client.getSelf().catch(() => null),
+        ]);
+        const identity = resolveDaemonIdentity(info, deps.bridge.info, self);
+        const characterKey = formatIdentityCharacterKey(identity);
+        let result: ReturnType<typeof recordCriticFindings>;
+        try {
+          result = recordCriticFindings(rootDir, body, { characterKey });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        if (result.recorded.length > 0) {
+          deps.onCriticFindingsRecorded?.(result.recorded);
+        }
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (pathname === "/daemon/critic-findings" && method === "GET") {
+        const rootDir = deps.rootDir ?? process.cwd();
+        const statusFilter = parsedUrl.searchParams.get("status");
+        const all = loadCriticFindings(rootDir);
+        const findings =
+          statusFilter === "open" || statusFilter === "addressed" || statusFilter === "dismissed"
+            ? all.filter((f) => f.status === statusFilter)
+            : all;
+        sendJson(res, 200, { findings });
+        return;
+      }
+
+      if (pathname === "/daemon/critic-resolve" && method === "POST") {
+        const body = await readJsonBody<{
+          id?: unknown;
+          status?: unknown;
+          by?: unknown;
+          note?: unknown;
+        }>(req, res);
+        if (!body) return;
+        const id = typeof body.id === "string" ? body.id.trim() : "";
+        const status =
+          body.status === "addressed" || body.status === "dismissed" ? body.status : null;
+        const by: CriticResolverRole =
+          body.by === "strategist" || body.by === "sre" || body.by === "owner" ? body.by : "owner";
+        const note = typeof body.note === "string" ? body.note.trim() : undefined;
+        if (!id || !status) {
+          sendJson(res, 400, {
+            error: 'Requires "id" and "status" ("addressed" | "dismissed").',
+          });
+          return;
+        }
+        const rootDir = deps.rootDir ?? process.cwd();
+        try {
+          const finding = resolveCriticFinding(rootDir, id, {
+            status,
+            by,
+            ...(note ? { note } : {}),
+          });
+          sendJson(res, 200, { ok: true, finding });
+        } catch (err) {
+          sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
         return;
       }
 
@@ -1363,11 +1633,10 @@ async function proxyToLiveApi(
       deps.hud.clearStickyMarkers(ns);
     }
 
-    // Mirror CLI `./bot say` (`ui-print` / `chat`) into the session timeline & live HUD panel.
+    // Mirror CLI `./bot say` (`ui-print` / `chat`) into the session timeline.
     if (caller !== "worker" && parsedCmd) {
       if (commandKind === "ui-print" && typeof parsedCmd.message === "string") {
         deps.sessionLog?.recordBotSay("local", parsedCmd.message);
-        void deps.supervisor.noteBotNarration(parsedCmd.message);
       } else if (
         commandKind === "chat" &&
         parsedCmd.action &&
@@ -1376,7 +1645,6 @@ async function proxyToLiveApi(
         const action = parsedCmd.action as Record<string, unknown>;
         if (typeof action.message === "string" && typeof action.kind === "string") {
           deps.sessionLog?.recordBotSay(action.kind, action.message);
-          void deps.supervisor.noteBotNarration(action.message);
         }
       } else if (commandKind === "hud-set-status" && deps.hud) {
         const content = typeof parsedCmd.content === "string" ? parsedCmd.content : null;
@@ -1512,6 +1780,8 @@ async function proxyToLiveApi(
         ...(parsedCmd ? { command: parsedCmd } : {}),
         ...(outcome !== undefined ? { outcome } : {}),
         ...(errMsg !== null ? { error: errMsg } : {}),
+        ...(parsedRes?.accepted === false ? { accepted: false } : {}),
+        ...(parsedRes?.timedOut === true ? { timedOut: true } : {}),
       });
     }
   }

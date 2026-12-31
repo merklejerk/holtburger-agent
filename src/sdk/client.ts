@@ -1,5 +1,6 @@
 import type { paths } from "../generated/live-api.js";
 import type { BotPausedPayload, LiveApiSchemas, PauseReason } from "../protocol/types.js";
+import { sanitizeHudMarkerLabel } from "./hud-overlay.js";
 
 /** Error returned by Holtburger or the local daemon proxy for non-2xx API responses. */
 export class LiveApiError extends Error {
@@ -430,7 +431,22 @@ export class LiveApiClient {
     markers: LiveApiSchemas["HudMarkerSpec"][],
     signal?: AbortSignal,
   ): Promise<LiveApiSchemas["CommandResponse"]> {
-    return this.command({ kind: "hud-upsert-markers", markers }, { until: "accepted" }, signal);
+    const sanitized = markers.map((marker) =>
+      marker.geometry.shape === "entity" && typeof marker.geometry.label === "string"
+        ? {
+            ...marker,
+            geometry: {
+              ...marker.geometry,
+              label: sanitizeHudMarkerLabel(marker.geometry.label),
+            },
+          }
+        : marker,
+    );
+    return this.command(
+      { kind: "hud-upsert-markers", markers: sanitized },
+      { until: "accepted" },
+      signal,
+    );
   }
 
   hudClearMarkers(

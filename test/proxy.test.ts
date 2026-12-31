@@ -1,10 +1,20 @@
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HudController } from "../src/daemon/hud.js";
 import { InboxQueue } from "../src/daemon/inbox.js";
 import { createDaemonServer } from "../src/daemon/server.js";
 import { TaskSupervisor } from "../src/daemon/supervisor.js";
+import {
+  EXPIRING_BUFF_THRESHOLD_SEC,
+  MAX_MAIN_PACK_SLOTS,
+  MAX_SIDE_PACKS,
+  OVERBURDENED_THRESHOLD,
+} from "../src/sdk/audit.js";
 import { BotPausedError, LiveApiClient, type LiveApiError } from "../src/sdk/client.js";
+import type { CriticFinding } from "../src/sdk/critic.js";
 
 function makeFakeHud(): HudController {
   return {
@@ -182,5 +192,319 @@ describe("daemon gated /v1/* proxy", () => {
       status: 409,
       code: "stale_worker_task",
     } satisfies Partial<LiveApiError>);
+  });
+
+  it("echoes burden, inventorySlots, sidePackCount, and expiringBuffs warnings on POST /daemon/run", async () => {
+    const mockH3d = http.createServer((req, res) => {
+      const path = req.url?.split("?")[0];
+      res.writeHead(200, { "content-type": "application/json" });
+      if (path === "/v1/self") {
+        res.end(JSON.stringify({ guid: 100, burden: OVERBURDENED_THRESHOLD + 0.12 }));
+        return;
+      }
+      if (path === "/v1/inventory") {
+        res.end(
+          JSON.stringify({
+            containers: [
+              {
+                guid: 100,
+                name: "Main",
+                itemCapacity: MAX_MAIN_PACK_SLOTS,
+                pendingItemCount: 0,
+                items: [],
+              },
+            ],
+            openWorldContainer: null,
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/self/enchantments") {
+        res.end(
+          JSON.stringify({
+            groups: [],
+            instances: [
+              {
+                kind: "beneficial",
+                key: { spellId: 99 },
+                spellCategory: 99,
+                remainingSeconds: Math.max(1, EXPIRING_BUFF_THRESHOLD_SEC - 120),
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (path === "/v1/content/spells") {
+        res.end(JSON.stringify([{ id: 99, name: "Quickness Self VI" }]));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    servers.push(mockH3d);
+
+    const mockPort = await new Promise<number>((resolve) => {
+      mockH3d.listen(0, "127.0.0.1", () => {
+        const addr = mockH3d.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    const apiUrl = `http://127.0.0.1:${mockPort}`;
+    const inbox = new InboxQueue();
+    const fakeSupervisor = {
+      mode: "running",
+      activeTask: null,
+      multiplayer: false,
+      getPauseReasons: () => [],
+      runTask: vi.fn(async (task: string) => ({
+        id: "t1",
+        name: task,
+        filePath: "src/tasks/travel.ts",
+        startedAt: Date.now(),
+        progressLines: [],
+        lastCommand: null,
+      })),
+    } as unknown as TaskSupervisor;
+
+    const { server, listen } = createDaemonServer({
+      apiUrl,
+      startedAt: Date.now(),
+      client: new LiveApiClient({ baseUrl: apiUrl }),
+      bridge: {
+        connected: true,
+        info: null,
+        latestEventSeq: 1,
+        getSelfSummary: () => null,
+        refreshSelf: async () => {},
+      },
+      inbox,
+      supervisor: fakeSupervisor,
+      onShutdown: async () => {},
+    });
+    servers.push(server);
+    const daemonPort = await listen(0);
+
+    const runRes = await fetch(`http://127.0.0.1:${daemonPort}/daemon/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ task: "travel", args: { coords: "18.4N, 22.8W" } }),
+    });
+    expect(runRes.status).toBe(200);
+    const body = (await runRes.json()) as {
+      ok: boolean;
+      burden?: number;
+      sidePackCount?: number;
+      inventorySlots?: { used: number; capacity: number; free: number; sidePackCount: number };
+      expiringBuffs?: Array<{ spellName: string }>;
+      warnings?: string[];
+    };
+    expect(body.ok).toBe(true);
+    expect(body.burden).toBe(1.12);
+    expect(body.sidePackCount).toBe(0);
+    expect(body.inventorySlots).toEqual({
+      used: 0,
+      capacity: MAX_MAIN_PACK_SLOTS,
+      free: MAX_MAIN_PACK_SLOTS,
+      sidePackCount: 0,
+    });
+    expect(body.expiringBuffs?.[0]?.spellName).toBe("Quickness Self VI");
+    expect(body.warnings?.some((w) => w.includes("OVERBURDENED:"))).toBe(true);
+    expect(body.warnings?.some((w) => w.includes(`0/${MAX_SIDE_PACKS} side packs`))).toBe(true);
+    expect(body.warnings?.some((w) => w.includes("Quickness Self VI"))).toBe(true);
+  });
+
+  it("routes Critic findings via pull injection into strategist-context/sre-context and push callback on high severity", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hb-proxy-critic-"));
+    try {
+      const mockH3d = http.createServer((req, res) => {
+        const reqPath = req.url?.split("?")[0];
+        res.writeHead(200, { "content-type": "application/json" });
+        if (reqPath === "/v1/info") {
+          res.end(
+            JSON.stringify({
+              worldName: "Coldeve",
+              characterName: "Clank Hill",
+              characterGuid: 0x5006d548,
+              lifecycle: "in-world",
+            }),
+          );
+          return;
+        }
+        if (reqPath === "/v1/self") {
+          res.end(JSON.stringify({ guid: 0x5006d548, name: "Clank Hill", burden: 0.5 }));
+          return;
+        }
+        if (reqPath === "/v1/self/sheet") {
+          res.end(
+            JSON.stringify({
+              vitae: 1,
+              level: { unspentXp: "0", unspentSkillPoints: 0 },
+              attributes: [],
+              vitals: [],
+              skills: [],
+            }),
+          );
+          return;
+        }
+        if (reqPath === "/v1/inventory") {
+          res.end(JSON.stringify({ containers: [], openWorldContainer: null }));
+          return;
+        }
+        if (reqPath === "/v1/equipment") {
+          res.end(JSON.stringify({ items: [] }));
+          return;
+        }
+        if (reqPath === "/v1/self/enchantments") {
+          res.end(JSON.stringify({ groups: [], instances: [] }));
+          return;
+        }
+        if (reqPath === "/v1/content/spells") {
+          res.end(JSON.stringify([]));
+          return;
+        }
+        res.end(JSON.stringify({}));
+      });
+      servers.push(mockH3d);
+      const mockPort = await new Promise<number>((resolve) => {
+        mockH3d.listen(0, "127.0.0.1", () => {
+          const addr = mockH3d.address();
+          resolve(typeof addr === "object" && addr ? addr.port : 0);
+        });
+      });
+
+      const recordedBatches: CriticFinding[][] = [];
+      const apiUrl = `http://127.0.0.1:${mockPort}`;
+      const inbox = new InboxQueue();
+      const fakeSupervisor = {
+        mode: "standby",
+        activeTask: null,
+        multiplayer: false,
+        getPauseReasons: () => [],
+      } as unknown as TaskSupervisor;
+
+      const { server, listen } = createDaemonServer({
+        rootDir: tmpRoot,
+        apiUrl,
+        startedAt: Date.now(),
+        client: new LiveApiClient({ baseUrl: apiUrl }),
+        bridge: {
+          connected: true,
+          info: {
+            worldName: "Coldeve",
+            characterName: "Clank Hill",
+            characterGuid: 0x5006d548,
+          } as unknown as NonNullable<Parameters<typeof createDaemonServer>[0]["bridge"]["info"]>,
+          latestEventSeq: 1,
+          getSelfSummary: () => null,
+          refreshSelf: async () => {},
+        },
+        inbox,
+        supervisor: fakeSupervisor,
+        onCriticFindingsRecorded: (recorded) => recordedBatches.push(recorded),
+        onShutdown: async () => {},
+      });
+      servers.push(server);
+      const daemonPort = await listen(0);
+      const base = `http://127.0.0.1:${daemonPort}`;
+
+      const recRes = await fetch(`${base}/daemon/critic-record`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify([
+          {
+            owner: "strategist",
+            severity: "medium",
+            dedupeKey: "missing-impen-armor",
+            evidenceTs: 1_798_700_000_000,
+            symptom: "0/8 armor pieces have Impenetrability",
+            hypothesis: "Item Enchantment untrained",
+          },
+          {
+            owner: "sre",
+            severity: "high",
+            dedupeKey: "silent-stall",
+            evidenceTs: 1_798_700_001_000,
+            symptom: "60s idle with no waiter",
+            hypothesis: "Dropped wait loop",
+          },
+        ]),
+      });
+      expect(recRes.status).toBe(200);
+      const recBody = (await recRes.json()) as { recorded: CriticFinding[] };
+      expect(recBody.recorded).toHaveLength(2);
+      expect(recordedBatches).toHaveLength(1);
+
+      // Pull-side delivery into strategist-context (strategist finding + progressionDigest).
+      const stratRes = await fetch(`${base}/daemon/strategist-context`);
+      expect(stratRes.status).toBe(200);
+      const stratBody = (await stratRes.json()) as {
+        openCriticFindings: CriticFinding[];
+        progressionDigest: { selfOnlyCoverage: { hasItemEnchantment: boolean } };
+      };
+      expect(stratBody.openCriticFindings).toHaveLength(1);
+      expect(stratBody.openCriticFindings[0]?.dedupeKey).toBe("missing-impen-armor");
+      expect(stratBody.progressionDigest.selfOnlyCoverage.hasItemEnchantment).toBe(false);
+
+      // Pull-side delivery into sre-context (sre finding + timeline).
+      const sreRes = await fetch(`${base}/daemon/sre-context`);
+      expect(sreRes.status).toBe(200);
+      const sreBody = (await sreRes.json()) as {
+        openCriticFindings: CriticFinding[];
+        timeline: string[];
+      };
+      expect(sreBody.openCriticFindings).toHaveLength(1);
+      expect(sreBody.openCriticFindings[0]?.dedupeKey).toBe("silent-stall");
+      expect(Array.isArray(sreBody.timeline)).toBe(true);
+
+      // Resolve SRE finding -> disappears from openCriticFindings.
+      const sreId = sreBody.openCriticFindings[0]?.id ?? "";
+      const resResolve = await fetch(`${base}/daemon/critic-resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: sreId,
+          status: "addressed",
+          by: "sre",
+          note: "Fixed stall",
+        }),
+      });
+      expect(resResolve.status).toBe(200);
+
+      const sreAfter = (await (await fetch(`${base}/daemon/sre-context`)).json()) as {
+        openCriticFindings: CriticFinding[];
+      };
+      expect(sreAfter.openCriticFindings).toHaveLength(0);
+
+      // Critic context surfaces open findings, timeline, and progressionDigest.
+      const criticCtxRes = await fetch(`${base}/daemon/critic-context`);
+      expect(criticCtxRes.status).toBe(200);
+      const criticCtx = (await criticCtxRes.json()) as {
+        openFindings: CriticFinding[];
+        timeline: string[];
+        progressionDigest: { unspentCredits: number };
+      };
+      expect(criticCtx.openFindings).toHaveLength(1);
+      expect(criticCtx.openFindings[0]?.dedupeKey).toBe("missing-impen-armor");
+      expect(Array.isArray(criticCtx.timeline)).toBe(true);
+      expect(criticCtx.progressionDigest.unspentCredits).toBe(0);
+
+      // Invalid finding payloads return HTTP 400; unknown resolve IDs return HTTP 404.
+      const invalidRecRes = await fetch(`${base}/daemon/critic-record`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ owner: "invalid" }),
+      });
+      expect(invalidRecRes.status).toBe(400);
+
+      const missingResolveRes = await fetch(`${base}/daemon/critic-resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "cf-nonexistent", status: "dismissed", by: "sre" }),
+      });
+      expect(missingResolveRes.status).toBe(404);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

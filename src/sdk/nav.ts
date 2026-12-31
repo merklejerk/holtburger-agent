@@ -10,12 +10,15 @@ import {
   escapeEdgeDrop,
   escapeSteepSlopeDownhill,
   findCrowdBlockers,
+  findReachableOutdoorGoalOffset,
   jumpOffDropLip,
   makePathGoal,
   type NavWatchSpec,
+  OUTDOOR_GOAL_SNAP_MIN_ARRIVAL_M,
   offsetPosition,
   openNearbyClosedDoors,
   openOrPickDoor,
+  recordSafeIndoorCell,
   resolveCellFloorPosition,
   resolveDropLandingIndex,
   runSteer,
@@ -35,6 +38,7 @@ import {
 } from "./reflex.js";
 import {
   distance3d,
+  formatHexId,
   isIndoorLandblock,
   isUnexpectedTeleportTransition,
   landblockBlock,
@@ -269,6 +273,7 @@ interface NavRuntimeState {
   consecutiveStucks: number;
   entityPushRetries: number;
   offMeshRecoveryUsed: boolean;
+  goalSnapUsed: boolean;
   frontierApproached: boolean;
   avoidedDoor: { guid: number; reason: BlockedDoorReason } | undefined;
   lastPreplanAt: number;
@@ -276,6 +281,8 @@ interface NavRuntimeState {
   lastDoorCheckAt: number;
   lastPortalCheckAt: number;
   lastKnownPos: LiveApiSchemas["WorldPosition"] | null;
+  /** Previous indoor `edge-drop` positions already attempted to break repeated lip-hop loops. */
+  attemptedEdgeDropPositions: LiveApiSchemas["WorldPosition"][];
   /** Position-based no-progress watchdog (independent of inner `consecutiveStucks` resets). */
   lastProgressPos: LiveApiSchemas["WorldPosition"];
   lastProgressAt: number;
@@ -740,6 +747,18 @@ function computePathTimeoutMs(
   return Math.max(20_000, Math.min(180_000, Math.ceil((dist / 2.5) * 1000) + 15_000));
 }
 
+function resolveDropAlternateLandings(
+  landing: LiveApiSchemas["WorldPosition"],
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+): LiveApiSchemas["WorldPosition"][] {
+  if (!topology) return [];
+  const cellId = toUint32(landing.landblockId);
+  const cell = topology.cells.find((c) => toUint32(c.cellId) === cellId);
+  if (!cell) return [];
+  const floorPos = resolveCellFloorPosition(cell);
+  return (worldDistance(landing, floorPos) ?? 0) >= 0.75 ? [floorPos] : [];
+}
+
 function computeSegmentWindow(leg: PathLeg, startIdx: number, state: NavRunState): SegmentWindow {
   let segEnd = startIdx;
   const maxEnd = Math.min(leg.waypoints.length - 1, startIdx + MAX_FOLLOW_PATH_WAYPOINTS - 1);
@@ -1105,9 +1124,11 @@ async function handleSteerFailure(
       cursor.leg.dropLips,
       cursor.window.segEnd,
     );
+    const landingPos = cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"];
     const dropOutcome = await jumpOffDropLip(
       ctx,
-      cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
+      landingPos,
+      resolveDropAlternateLandings(landingPos, state.cfg.topology),
     );
     if (dropOutcome === "teleported") {
       return teleportedResult(state);
@@ -1119,6 +1140,20 @@ async function handleSteerFailure(
   }
 
   if (stuckReason === "edge-drop" && afterPos) {
+    const repeatedEdgeDrop = state.runtime.attemptedEdgeDropPositions.some(
+      (prev) =>
+        Math.abs(prev.coords.z - afterPos.coords.z) <= 1.0 &&
+        (worldDistance(prev, afterPos) ?? Number.POSITIVE_INFINITY) <= 2.5,
+    );
+    if (repeatedEdgeDrop) {
+      ctx.beat?.(
+        "nav",
+        `Repeated edge-drop at ${formatHexId(toUint32(afterPos.landblockId))} — escalating stuck`,
+        { cellId: formatHexId(toUint32(afterPos.landblockId)), z: afterPos.coords.z },
+      );
+      return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
+    }
+    state.runtime.attemptedEdgeDropPositions.push(afterPos);
     const edgeOutcome = await escapeEdgeDrop(
       ctx,
       afterPos,
@@ -1415,9 +1450,11 @@ async function executePathLeg(
           cursor.leg.dropLips,
           cursor.window.segEnd,
         );
+        const landingPos = cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"];
         const dropOutcome = await jumpOffDropLip(
           ctx,
-          cursor.leg.waypoints[landingIdx] as LiveApiSchemas["WorldPosition"],
+          landingPos,
+          resolveDropAlternateLandings(landingPos, state.cfg.topology),
         );
         if (dropOutcome === "teleported") {
           return teleportedResult(state);
@@ -1556,12 +1593,14 @@ export async function navigateToPosition(
       consecutiveStucks: 0,
       entityPushRetries: 0,
       offMeshRecoveryUsed: false,
+      goalSnapUsed: false,
       frontierApproached: false,
       avoidedDoor: undefined,
       lastPreplanAt: 0,
       lastWatchCheckAt: Date.now(),
       lastDoorCheckAt: 0,
       lastPortalCheckAt: 0,
+      attemptedEdgeDropPositions: [],
       lastKnownPos: initialSelf.position,
       lastProgressPos: initialSelf.position,
       lastProgressAt: Date.now(),
@@ -1604,6 +1643,14 @@ export async function navigateToPosition(
     if (prevPos !== null && isUnexpectedTeleportTransition(prevPos, self.position)) {
       return teleportedResult(state);
     }
+    if (
+      !state.cfg.ignoreHostileBlockers &&
+      prevPos !== null &&
+      isIndoorLandblock(prevPos.landblockId) &&
+      toUint32(prevPos.landblockId) !== toUint32(self.position.landblockId)
+    ) {
+      recordSafeIndoorCell(ctx.state, prevPos.landblockId);
+    }
     state.runtime.lastKnownPos = self.position;
     const distNow = destDistance(self.position, state.route.destination, state.route.indoor);
     const sameIndoorCell =
@@ -1611,6 +1658,9 @@ export async function navigateToPosition(
       toUint32(self.position.landblockId) === toUint32(state.route.destination.landblockId);
     if (distNow !== null && distNow <= state.cfg.arrivalDistance && sameIndoorCell) {
       if (advanceDestinationQueue(state)) continue;
+      if (!state.cfg.ignoreHostileBlockers && isIndoorLandblock(self.position.landblockId)) {
+        recordSafeIndoorCell(ctx.state, self.position.landblockId);
+      }
       state.route.completedDestinations++;
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
     }
@@ -1773,6 +1823,34 @@ export async function navigateToPosition(
           finalDistance: distNow,
           blockingDoorGuid: state.runtime.avoidedDoor.guid,
         });
+      }
+      if (
+        !state.route.indoor &&
+        !state.runtime.goalSnapUsed &&
+        leg.engineFailureReason === "goal-off-mesh" &&
+        state.cfg.arrivalDistance >= OUTDOOR_GOAL_SNAP_MIN_ARRIVAL_M
+      ) {
+        state.runtime.goalSnapUsed = true;
+        const snapped = await findReachableOutdoorGoalOffset(
+          ctx,
+          self.position,
+          state.route.destination,
+          {
+            arrivalRadius: Math.min(8, state.cfg.arrivalDistance),
+            avoidCellIds: Array.from(state.route.avoidCells),
+            avoidPositions: state.route.avoidOutdoorPositions,
+            maxDropHeight: state.cfg.maxDropHeight,
+          },
+        );
+        if (snapped) {
+          state.route.destination = snapped.position;
+          ctx.beat?.(
+            "nav",
+            `Outdoor goal was off-mesh; snapped destination ${snapped.offsetM}m to nearest walkable point`,
+            { offsetM: snapped.offsetM, snappedLandblockId: snapped.position.landblockId },
+          );
+          continue;
+        }
       }
       if (
         leg.reason === "no-path" &&

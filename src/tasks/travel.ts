@@ -7,6 +7,7 @@ import {
   defineTask,
   ensureCombatMode,
   enterPortal,
+  evaluateBurdenGuard,
   fleeToSafety,
   formatEntityTag,
   formatHexId,
@@ -19,6 +20,7 @@ import {
   type NavIncident,
   type NavigateOptions,
   navigateToEntity,
+  OVERBURDENED_THRESHOLD,
   PausedInterruptedError,
   type PortalTiesDocument,
   parseNumberArg,
@@ -41,6 +43,7 @@ import {
   worldDistance,
 } from "../sdk/index.js";
 import {
+  formatLootRejectionSummary,
   lootOwnCorpsesNearby,
   lootValuableCorpsesNearby,
   openAndLootWorldContainer,
@@ -49,13 +52,15 @@ import {
 /**
  * Resolve an explicit `--cells` target to its walkable floor point, rejecting upper-air/ceiling
  * cells (`floorPoint == null`) loudly instead of falling back to an off-mesh cell origin.
+ * When no direct walkable portal neighbor exists, searches vertical/stacked portals (depth <= 3)
+ * and then same-column cells near `origin` so callers get an actionable floor cell immediately.
  */
 export function resolveIndoorCellDestination(
   cell: LiveApiSchemas["CellTopologyView"],
   blockCells: readonly LiveApiSchemas["CellTopologyView"][],
 ):
   | { ok: true; position: LiveApiSchemas["WorldPosition"] }
-  | { ok: false; reason: string; walkableNeighbors: string[] } {
+  | { ok: false; reason: string; walkableNeighbors: string[]; nearbyFloorCells: string[] } {
   if (cell.floorPoint != null) {
     return { ok: true, position: resolveCellFloorPosition(cell) };
   }
@@ -77,14 +82,75 @@ export function resolveIndoorCellDestination(
       if (walkableNeighbors.length >= 6) break;
     }
   }
-  const neighborHint =
-    walkableNeighbors.length > 0
-      ? ` Walkable neighbors: ${walkableNeighbors.join(", ")}.`
-      : " No walkable neighbors found in cell portals.";
+  if (walkableNeighbors.length > 0) {
+    return {
+      ok: false,
+      walkableNeighbors,
+      nearbyFloorCells: [],
+      reason: `Indoor cell ${formatHexId(cell.cellId)} has no walkable floor (floorPoint is null — likely an upper-air/ceiling cell). Walkable neighbors: ${walkableNeighbors.join(", ")}.`,
+    };
+  }
+
+  // Fallback 1: BFS up to 3 hops across all portals (including vertical/drop/non-walkable air links).
+  const startId = toUint32(cell.cellId);
+  const visited = new Set<number>([startId]);
+  const queue: { entry: LiveApiSchemas["CellTopologyView"]; depth: number }[] = [
+    { entry: cell, depth: 0 },
+  ];
+  const portalFloorCells: string[] = [];
+  while (queue.length > 0 && portalFloorCells.length < 6) {
+    const cur = queue.shift() as { entry: LiveApiSchemas["CellTopologyView"]; depth: number };
+    if (cur.depth >= 3) continue;
+    for (const portal of cur.entry.portals) {
+      if (portal.otherCellId == null) continue;
+      const nextId = toUint32(portal.otherCellId);
+      if (visited.has(nextId)) continue;
+      visited.add(nextId);
+      const next = byId.get(nextId);
+      if (!next) continue;
+      if (next.floorPoint != null) {
+        portalFloorCells.push(formatHexId(nextId));
+        if (portalFloorCells.length >= 6) break;
+      } else if (cur.depth + 1 < 3) {
+        queue.push({ entry: next, depth: cur.depth + 1 });
+      }
+    }
+  }
+  if (portalFloorCells.length > 0) {
+    return {
+      ok: false,
+      walkableNeighbors,
+      nearbyFloorCells: portalFloorCells,
+      reason: `Indoor cell ${formatHexId(cell.cellId)} has no walkable floor (floorPoint is null — likely an upper-air/ceiling cell). No walkable neighbors found in cell portals. Nearest floor cell(s) via vertical/stacked portals: ${portalFloorCells.join(", ")}.`,
+    };
+  }
+
+  // Fallback 2: Floor cells vertically stacked beneath/near this cell's origin (<= 6m XY).
+  const columnFloorCells = blockCells
+    .filter((candidate) => {
+      if (candidate.floorPoint == null || toUint32(candidate.cellId) === startId) return false;
+      const dx = candidate.floorPoint.x - cell.origin.x;
+      const dy = candidate.floorPoint.y - cell.origin.y;
+      return dx * dx + dy * dy <= 36;
+    })
+    .sort((a, b) => {
+      const af = a.floorPoint as LiveApiSchemas["Vector3"];
+      const bf = b.floorPoint as LiveApiSchemas["Vector3"];
+      const da = Math.hypot(af.x - cell.origin.x, af.y - cell.origin.y);
+      const db = Math.hypot(bf.x - cell.origin.x, bf.y - cell.origin.y);
+      return da - db || Math.abs(af.z - cell.origin.z) - Math.abs(bf.z - cell.origin.z);
+    })
+    .slice(0, 4)
+    .map((candidate) => formatHexId(candidate.cellId));
+  const fallbackHint =
+    columnFloorCells.length > 0
+      ? ` Nearest floor cell(s) near origin: ${columnFloorCells.join(", ")}.`
+      : "";
   return {
     ok: false,
     walkableNeighbors,
-    reason: `Indoor cell ${formatHexId(cell.cellId)} has no walkable floor (floorPoint is null — likely an upper-air/ceiling cell).${neighborHint}`,
+    nearbyFloorCells: columnFloorCells,
+    reason: `Indoor cell ${formatHexId(cell.cellId)} has no walkable floor (floorPoint is null — likely an upper-air/ceiling cell). No walkable neighbors found in cell portals.${fallbackHint}`,
   };
 }
 
@@ -221,10 +287,18 @@ function parseWatchPolicy(args: Record<string, string | boolean>): TraverseWatch
         : "divert";
     const category =
       typeof args["seek-category"] === "string" ? args["seek-category"].trim() : undefined;
+    const rawExclude = typeof args["seek-exclude"] === "string" ? args["seek-exclude"].trim() : "";
+    const excludeIds = rawExclude
+      ? rawExclude
+          .split(",")
+          .map((part) => parseUint32Id(part))
+          .filter((id): id is number => id !== null && id > 0)
+      : [];
     return {
       kind: "seek-entity",
       query: seekEntity,
       ...(category ? { category } : {}),
+      ...(excludeIds.length > 0 ? { excludeGuids: new Set(excludeIds) } : {}),
       onSpot,
     };
   }
@@ -301,16 +375,24 @@ async function finalizeLootOwn(
 ): Promise<TaskResult> {
   ctx.hud.setProgress([`- [ ] Looting own corpse(s) near **${goalLabel}**...`]);
   const looted = await lootOwnCorpsesNearby(ctx);
+  const rejectedSuffix = formatLootRejectionSummary(looted);
   ctx.hud.setProgress([
-    `- [x] Reached **${goalLabel}** (looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} corpse(s))`,
+    `- [x] Reached **${goalLabel}** (looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} corpse(s)${rejectedSuffix})`,
   ]);
   const base = formatTraverseOutcome(successLabel, res);
   return {
-    summary: `${base.summary} Looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} own corpse(s).`,
+    summary: `${base.summary} Looted ${looted.itemsLooted} item(s) from ${looted.corpsesLooted} own corpse(s)${rejectedSuffix}.`,
     data: {
       ...base.data,
       corpsesLooted: looted.corpsesLooted,
       itemsLooted: looted.itemsLooted,
+      ...(looted.rejectedCount > 0
+        ? { rejectedCount: looted.rejectedCount, rejectedReasons: looted.rejectedReasons }
+        : {}),
+      ...(looted.inventoryFull
+        ? { inventoryFull: true, remainingCount: looted.remainingCount }
+        : {}),
+      ...(looted.importantRejected?.length ? { importantRejected: looted.importantRejected } : {}),
     },
   };
 }
@@ -355,6 +437,19 @@ export async function pickupWorldEntity(
   }
 }
 
+const AUTO_LOOT_RADIUS_M = 18;
+
+function buildAutoLootHook(
+  ctx: TaskContext,
+  enabled: boolean,
+): TraverseOptions["onCombatCleared"] | undefined {
+  if (!enabled) return undefined;
+  const visitedCorpseGuids = new Set<number>();
+  return async () => {
+    await lootValuableCorpsesNearby(ctx, AUTO_LOOT_RADIUS_M, visitedCorpseGuids).catch(() => {});
+  };
+}
+
 async function runTraverseAndFinalize(
   ctx: TaskContext,
   destinations: readonly LiveApiSchemas["WorldPosition"][],
@@ -363,16 +458,10 @@ async function runTraverseAndFinalize(
   thenArg: string,
   autoLoot: boolean,
 ): Promise<TaskResult> {
-  const visitedCorpseGuids = autoLoot && !options.onCombatCleared ? new Set<number>() : undefined;
-  const effectiveOptions: TraverseOptions =
-    autoLoot && !options.onCombatCleared
-      ? {
-          ...options,
-          onCombatCleared: async () => {
-            await lootValuableCorpsesNearby(ctx, 18, visitedCorpseGuids).catch(() => {});
-          },
-        }
-      : options;
+  const autoLootHook = !options.onCombatCleared ? buildAutoLootHook(ctx, autoLoot) : undefined;
+  const effectiveOptions: TraverseOptions = autoLootHook
+    ? { ...options, onCombatCleared: autoLootHook }
+    : options;
   const res = await traverse(ctx, destinations, effectiveOptions);
   await ctx.hud.clearMarkers();
   if (res.reached && res.reason !== "teleported" && thenArg === "loot-own") {
@@ -557,10 +646,59 @@ export async function tryCastPortalRecall(
   return { recalled: false };
 }
 
+/**
+ * Check carried burden before traveling: warn + HUD toast at >=85%, and refuse/escalate at >=100%
+ * unless `--allow-overburdened` or emergency `--flee` is active.
+ */
+export async function enforceTravelBurdenGuard(
+  ctx: TaskContext,
+  options: { allowOverburdened: boolean; fleeMode: boolean },
+): Promise<TaskResult | null> {
+  const self = await ctx.client.getSelf(ctx.signal).catch((err: unknown) => {
+    if (
+      err instanceof PausedInterruptedError ||
+      err instanceof BotPausedError ||
+      ctx.signal.aborted
+    ) {
+      throw err;
+    }
+    return null;
+  });
+  const guard = evaluateBurdenGuard(self?.burden);
+  if (guard.level === "ok" || !guard.warning) return null;
+
+  const mustBlock =
+    guard.level === "overburdened" && !options.allowOverburdened && !options.fleeMode;
+  if (mustBlock) {
+    ctx.hud.setProgress([`- [ ] Blocked: ${guard.warning}`]);
+    await ctx.hud.toast(guard.warning, "error").catch(() => {});
+    await ctx.sayLocal(guard.warning, "error").catch(() => {});
+    ctx.escalate(guard.warning, {
+      burden: guard.burden,
+      threshold: OVERBURDENED_THRESHOLD,
+      overrideFlag: "--allow-overburdened",
+    });
+    return {
+      summary: `Aborted: ${guard.warning}`,
+      data: { burden: guard.burden, overburdened: true },
+    };
+  }
+
+  await ctx.hud.toast(guard.warning, "warn").catch(() => {});
+  await ctx.sayLocal(guard.warning, "warn").catch(() => {});
+  ctx.beat?.("nav", guard.warning, {
+    burden: guard.burden,
+    level: guard.level,
+    ...(options.fleeMode ? { flee: true } : {}),
+    ...(options.allowOverburdened ? { allowOverburdened: true } : {}),
+  });
+  return null;
+}
+
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|pickup|loot|loot-own] [--allow-jump] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|pickup|loot|loot-own] [--allow-jump] [--allow-overburdened] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> [--seek-exclude <guid1,guid2>] --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
@@ -615,6 +753,12 @@ export default defineTask({
       );
       return { summary: "Aborted: no travel destination provided" };
     }
+
+    const burdenAbort = await enforceTravelBurdenGuard(ctx, {
+      allowOverburdened: args["allow-overburdened"] === true,
+      fleeMode,
+    });
+    if (burdenAbort) return burdenAbort;
 
     if (fleeMode && !toTown && !coordsArg && !portalArg && !entityArg && cellIds.length === 0) {
       const fleeRes = await fleeToSafety(ctx, {
@@ -734,6 +878,9 @@ export default defineTask({
               ctx.escalate(resolvedDest.reason, {
                 cellId: formatHexId(id),
                 walkableNeighbors: resolvedDest.walkableNeighbors,
+                ...(resolvedDest.nearbyFloorCells.length > 0
+                  ? { nearbyFloorCells: resolvedDest.nearbyFloorCells }
+                  : {}),
               });
               return { summary: `Cell ${formatHexId(id)} has no walkable floor` };
             }
@@ -823,6 +970,7 @@ export default defineTask({
             maxAcceptableArrival,
             allowWindowReach,
           } = resolveEntityArrivalPlan(target, explicitDistance);
+          const autoLootHook = buildAutoLootHook(ctx, combat === "clear" && !noLoot);
           const res = await traverse(ctx, [target.position], {
             goalLabel: target.name,
             policy,
@@ -832,6 +980,8 @@ export default defineTask({
             gait,
             maxSteps,
             maxDropHeight,
+            ...(target.isHostile ? { focusTargetGuid: target.guid } : {}),
+            ...(autoLootHook ? { onCombatCleared: autoLootHook } : {}),
           });
           if (res.reached && res.reason === "arrived") {
             // Skip trailing `approach` when already within acceptable arrival range (e.g. across a shop counter).
@@ -879,16 +1029,54 @@ export default defineTask({
               } else {
                 const pickedSummary =
                   lootRes.pickedNames.length > 0 ? `: ${lootRes.pickedNames.join(", ")}` : "";
-                actionNote = ` (looted ${lootRes.itemsLooted} item(s)${pickedSummary})`;
+                const rejectedSummary = formatLootRejectionSummary(lootRes);
+                actionNote = ` (looted ${lootRes.itemsLooted} item(s)${pickedSummary}${rejectedSummary})`;
+                extraData = {
+                  itemsLooted: lootRes.itemsLooted,
+                  ...(lootRes.rejectedCount > 0
+                    ? {
+                        rejectedCount: lootRes.rejectedCount,
+                        rejectedReasons: lootRes.rejectedReasons,
+                      }
+                    : {}),
+                  ...(lootRes.inventoryFull
+                    ? { inventoryFull: true, remainingCount: lootRes.remainingCount }
+                    : {}),
+                  ...(lootRes.importantRejected?.length
+                    ? { importantRejected: lootRes.importantRejected }
+                    : {}),
+                };
               }
             } else if (thenArg === "open" || thenArg === "use") {
-              await ctx.client
+              const useRes = await ctx.client
                 .command(
                   { kind: "use-entity", guid: target.guid, unrestricted: false },
                   { until: "settled", timeoutMs: 6_000 },
                   ctx.signal,
                 )
-                .catch(() => null);
+                .catch((err: unknown) => ({
+                  error: err instanceof Error ? err.message : String(err),
+                }));
+              if ("error" in useRes) {
+                actionNote = ` (failed to ${thenArg}: ${useRes.error})`;
+              } else if (useRes.outcome?.kind === "busy") {
+                if (
+                  !useRes.outcome.succeeded ||
+                  useRes.outcome.timedOut ||
+                  useRes.outcome.openedContainer === false
+                ) {
+                  const detail =
+                    useRes.outcome.error ??
+                    (useRes.outcome.openedContainer === false
+                      ? "container did not open"
+                      : useRes.outcome.timedOut
+                        ? "timed out"
+                        : "failed");
+                  actionNote = ` (failed to ${thenArg}: ${detail})`;
+                } else {
+                  actionNote = thenArg === "open" ? " (opened)" : " (used)";
+                }
+              }
             }
             ctx.hud.setProgress([
               `- [x] Reached **${target.name}**${thenArg ? ` (${thenArg})` : ""}${actionNote}`,

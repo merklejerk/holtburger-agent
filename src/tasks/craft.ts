@@ -1,11 +1,16 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
+  BotPausedError,
   defineTask,
+  ensureCombatMode,
+  evaluateBurdenGuard,
   getOwnedInventoryItems,
+  OVERBURDENED_THRESHOLD,
   PausedInterruptedError,
   parseNumberArg,
   parseUint32Id,
   type TaskContext,
+  type TaskResult,
 } from "../sdk/index.js";
 
 function findOwnedItem(
@@ -150,12 +155,130 @@ async function runSalvage(ctx: TaskContext, match: string | null, dryRun: boolea
   return { summary, data: { count: candidates.length, bags: preview.outcome.bags } };
 }
 
+/**
+ * Check burden before each craft combine: emit a loud toast/warning once at >=85%, and stop with
+ * an escalation at >=100% unless `--allow-overburdened` is explicitly set.
+ */
+export async function checkCraftBurdenGuard(
+  ctx: TaskContext,
+  options: {
+    allowOverburdened: boolean;
+    warnedHigh: boolean;
+    completed: number;
+    requested: number;
+  },
+): Promise<{ stop: TaskResult | null; warnedHigh: boolean }> {
+  const self = await ctx.client.getSelf(ctx.signal).catch((err: unknown) => {
+    if (
+      err instanceof PausedInterruptedError ||
+      err instanceof BotPausedError ||
+      ctx.signal.aborted
+    ) {
+      throw err;
+    }
+    return null;
+  });
+  const guard = evaluateBurdenGuard(self?.burden);
+  if (guard.level === "ok" || !guard.warning) {
+    return { stop: null, warnedHigh: options.warnedHigh };
+  }
+
+  if (guard.level === "overburdened" && !options.allowOverburdened) {
+    const msg = `${guard.warning} Stopped crafting after ${options.completed}/${options.requested} combine(s).`;
+    ctx.hud.setProgress([`- [ ] Stopped: ${guard.warning}`]);
+    await ctx.hud.toast(msg, "error").catch(() => {});
+    await ctx.sayLocal(msg, "error").catch(() => {});
+    ctx.escalate(msg, {
+      burden: guard.burden,
+      threshold: OVERBURDENED_THRESHOLD,
+      completed: options.completed,
+      requested: options.requested,
+      overrideFlag: "--allow-overburdened",
+    });
+    return {
+      stop: {
+        summary: `Stopped crafting ${options.completed}/${options.requested}: ${guard.warning}`,
+        data: {
+          completed: options.completed,
+          requested: options.requested,
+          burden: guard.burden,
+          overburdened: true,
+        },
+      },
+      warnedHigh: true,
+    };
+  }
+
+  if (!options.warnedHigh) {
+    await ctx.hud.toast(guard.warning, "warn").catch(() => {});
+    await ctx.sayLocal(guard.warning, "warn").catch(() => {});
+    ctx.beat?.("craft", guard.warning, {
+      burden: guard.burden,
+      level: guard.level,
+      ...(options.allowOverburdened ? { allowOverburdened: true } : {}),
+    });
+  }
+  return { stop: null, warnedHigh: true };
+}
+
+/**
+ * Execute one `use-item` combine with single retries for transient `"too busy"` locks and
+ * `YouMustBeInPeaceModeToTrade` (auto-switching to peace mode instead of burning the batch).
+ */
+export async function executeCombineWithRetries(
+  ctx: TaskContext,
+  sourceGuid: number,
+  targetGuid: number,
+): Promise<{
+  outcome: Awaited<ReturnType<TaskContext["client"]["command"]>>;
+  peaceModeRetryFailed: boolean;
+}> {
+  const sendUse = () =>
+    ctx.client.command(
+      { kind: "use-item", source: sourceGuid, target: targetGuid },
+      { until: "settled", timeoutMs: 8_000 },
+      ctx.signal,
+    );
+
+  let res = await sendUse();
+  let peaceModeRetried = false;
+
+  // Retry once after switching to peace mode if ACE rejected the combine for combat stance.
+  if (
+    res.outcome?.kind === "item-use" &&
+    res.outcome.completion.kind === "completed" &&
+    res.outcome.completion.weenieError === "YouMustBeInPeaceModeToTrade"
+  ) {
+    peaceModeRetried = true;
+    const switched = await ensureCombatMode(ctx, undefined, "peace", 3_000);
+    if (!switched) {
+      return { outcome: res, peaceModeRetryFailed: true };
+    }
+    ctx.beat?.("craft", "Switched to peace mode after YouMustBeInPeaceModeToTrade; retrying.");
+    res = await sendUse();
+  }
+
+  // Retry once after brief pause if server reports transient busy animation lock.
+  if (res.outcome?.kind === "item-use" && res.outcome.messages.some((m) => /too busy/i.test(m))) {
+    await ctx.sleep(450);
+    res = await sendUse();
+  }
+
+  const stillPeaceError =
+    peaceModeRetried &&
+    res.outcome?.kind === "item-use" &&
+    res.outcome.completion.kind === "completed" &&
+    res.outcome.completion.weenieError === "YouMustBeInPeaceModeToTrade";
+  return { outcome: res, peaceModeRetryFailed: stillPeaceError };
+}
+
 export default defineTask({
   name: "craft",
   description:
-    "Item crafting (--source <item> --target <item> --count 10), salvage (--salvage --match <name>), or vendor restock (--restock --budget <pyreals>)",
+    "Item crafting (--source <item> --target <item> --count 10 [--allow-overburdened]), salvage (--salvage --match <name>), or vendor restock (--restock --budget <pyreals>)",
   async run(ctx, args) {
     const dryRun = args["dry-run"] === true;
+    const allowOverburdened = args["allow-overburdened"] === true;
 
     if (args.restock === true) {
       const parsedBudget = parseNumberArg(args.budget, -1);
@@ -188,6 +311,7 @@ export default defineTask({
     }
 
     let completed = 0;
+    let warnedHighBurden = false;
     const messages: string[] = [];
 
     for (let i = 0; i < count; i++) {
@@ -198,6 +322,17 @@ export default defineTask({
       ]);
 
       try {
+        const burdenCheck = await checkCraftBurdenGuard(ctx, {
+          allowOverburdened,
+          warnedHigh: warnedHighBurden,
+          completed,
+          requested: count,
+        });
+        warnedHighBurden = burdenCheck.warnedHigh;
+        if (burdenCheck.stop) {
+          return burdenCheck.stop;
+        }
+
         const inv = await ctx.client.getInventory(ctx.signal);
         const owned = getOwnedInventoryItems(inv);
         const source = findOwnedItem(owned, sourceQuery);
@@ -222,23 +357,17 @@ export default defineTask({
           };
         }
 
-        let res = await ctx.client.command(
-          { kind: "use-item", source: source.guid, target: target.guid },
-          { until: "settled", timeoutMs: 8_000 },
-          ctx.signal,
+        const { outcome: res, peaceModeRetryFailed } = await executeCombineWithRetries(
+          ctx,
+          source.guid,
+          target.guid,
         );
-
-        // Retry once after brief pause if server reports transient busy animation lock.
-        if (
-          res.outcome?.kind === "item-use" &&
-          res.outcome.messages.some((m) => /too busy/i.test(m))
-        ) {
-          await ctx.sleep(450);
-          res = await ctx.client.command(
-            { kind: "use-item", source: source.guid, target: target.guid },
-            { until: "settled", timeoutMs: 8_000 },
-            ctx.signal,
-          );
+        if (peaceModeRetryFailed) {
+          const errMsg =
+            "Craft failed: could not switch to peace mode (YouMustBeInPeaceModeToTrade).";
+          ctx.escalate(errMsg, { completed, requested: count });
+          await ctx.hud.toast(errMsg, "error").catch(() => {});
+          break;
         }
 
         if (res.outcome?.kind === "item-use") {

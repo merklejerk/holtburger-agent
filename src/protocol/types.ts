@@ -95,8 +95,15 @@ export type InboxEvent =
       ts: number;
       kind: "strategist-checkin-due";
       source: { kind: "system" };
-      /** Trigger reason: cold-start bootstrap, fallback clock, death/Vitae loss, level-up, town return, or escalation. */
-      reason: "cold-start" | "cadence" | "death" | "escalated" | "level-up" | "town-return";
+      /** Trigger reason: cold-start bootstrap, fallback clock, death/Vitae loss, level-up, town return, escalation, or high-severity Critic finding. */
+      reason:
+        | "cold-start"
+        | "cadence"
+        | "death"
+        | "escalated"
+        | "level-up"
+        | "town-return"
+        | "critic";
       detail?: string;
       /** Last raw session JSONL timestamp reviewed by the Strategist (`0` if never reviewed). */
       lastReviewedTs: number;
@@ -110,13 +117,25 @@ export type InboxEvent =
       ts: number;
       kind: "sre-checkin-due";
       source: { kind: "system" };
-      /** Trigger reason: urgent stop-the-line bug, repeated anomaly spike, or low background cadence. */
-      reason: "urgent" | "anomaly-spike" | "cadence";
+      /** Trigger reason: urgent stop-the-line bug, repeated anomaly spike, high-severity Critic finding, or low background cadence. */
+      reason: "urgent" | "anomaly-spike" | "cadence" | "critic";
       detail?: string;
       lastReviewedTs: number;
       sessionFile: string | null;
       worktreePath: string;
       sreReasons?: string[];
+      prompt: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "critic-checkin-due";
+      source: { kind: "system" };
+      /** Trigger reason: active-play cadence, repeated deaths, or manual invocation. */
+      reason: "cadence" | "death" | "manual";
+      detail?: string;
+      sinceTs: number;
+      sessionFile: string | null;
       prompt: string;
     };
 

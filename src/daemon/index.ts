@@ -2,9 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
-import { buildSessionDigest, DEATH_DEDUPE_MS, readSessionJsonlEvents } from "../sdk/audit.js";
+import {
+  BRAIN_STALL_WATCHDOG_MS,
+  buildSessionDigest,
+  DEATH_DEDUPE_MS,
+  readSessionJsonlEvents,
+} from "../sdk/audit.js";
 import { LiveApiClient } from "../sdk/client.js";
 import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
+import {
+  buildCriticBrief,
+  type CriticFinding,
+  type CriticTriggerReason,
+  loadCriticFindings,
+  resolveCriticCadenceMs,
+  shouldRunCriticCheckin,
+} from "../sdk/critic.js";
 import { isIndoorLandblock, landblockBlock } from "../sdk/spatial.js";
 import {
   buildSreBrief,
@@ -133,6 +146,11 @@ async function main(): Promise<void> {
           standbyDefense.consecutiveStalls = 0;
         }
       }
+      if (pendingHighCriticStrategist !== null) {
+        const pending = pendingHighCriticStrategist;
+        pendingHighCriticStrategist = null;
+        pushStrategistCheckin("critic", pending, Date.now());
+      }
       await streamEmotes.onTaskCompleted(taskName, data);
     },
     onTaskStruggle: async (taskName, kind) => {
@@ -164,6 +182,9 @@ async function main(): Promise<void> {
   let lastSreCheckinAt = startedAt;
   let lastSreReviewedTs = startedAt;
   let lastSreLogSig: string | null = null;
+  let lastCriticCheckinAt = startedAt;
+  let lastCriticReviewedTs = startedAt;
+  let pendingHighCriticStrategist: string | null = null;
   const strategistBeats: StrategistBeatState = {
     sawNonHubDungeon: false,
     lastTownReturnAt: 0,
@@ -183,6 +204,7 @@ async function main(): Promise<void> {
     standbyDefense.suppressUntil = 0;
     standbyDefense.consecutiveStalls = 0;
     coldStartNudged = false;
+    pendingHighCriticStrategist = null;
     strategistBeats.sawNonHubDungeon = false;
     strategistBeats.lastTownReturnAt = 0;
     if (nextGuid === null) {
@@ -218,6 +240,7 @@ async function main(): Promise<void> {
     const sessionFile = sessionLog.getStatus().filePath;
     lastStrategistCheckinAt = Math.max(lastStrategistCheckinAt, now);
     coldStartNudged = true;
+    pendingHighCriticStrategist = null;
     inbox.push({
       kind: "strategist-checkin-due",
       source: { kind: "system" },
@@ -266,6 +289,32 @@ async function main(): Promise<void> {
     });
   };
 
+  const pushCriticCheckin = (
+    reason: CriticTriggerReason,
+    detail: string,
+    now: number,
+    sinceTs: number,
+  ): void => {
+    const sessionFile = sessionLog.getStatus().filePath;
+    const openFindingCount = loadCriticFindings(rootDir).filter((f) => f.status === "open").length;
+    lastCriticCheckinAt = now;
+    inbox.push({
+      kind: "critic-checkin-due",
+      source: { kind: "system" },
+      reason,
+      detail,
+      sinceTs,
+      sessionFile,
+      prompt: buildCriticBrief({
+        reason,
+        detail,
+        sessionFile,
+        sinceTs,
+        openFindingCount,
+      }),
+    });
+  };
+
   const liveBridge = new LiveApiBridge(apiUrl, client, {
     onConnected: (info) => {
       resetCharacterSessionTrackers(info.characterGuid ?? null, info);
@@ -303,6 +352,7 @@ async function main(): Promise<void> {
         strategistBeats,
         sessionLog,
         pushStrategistCheckin,
+        pushCriticCheckin,
         resetCharacterSessionTrackers,
       );
     },
@@ -326,10 +376,39 @@ async function main(): Promise<void> {
       lastStrategistCheckinAt = Math.max(lastStrategistCheckinAt, atMs);
       deathTracker.lastNudgeAt = Math.max(deathTracker.lastNudgeAt, atMs);
       coldStartNudged = true;
+      pendingHighCriticStrategist = null;
     },
     onSreTriggered: (atMs: number) => {
       lastSreCheckinAt = Math.max(lastSreCheckinAt, atMs);
       lastSreReviewedTs = Math.max(lastSreReviewedTs, atMs);
+    },
+    onCriticTriggered: (atMs: number) => {
+      lastCriticCheckinAt = Math.max(lastCriticCheckinAt, atMs);
+      lastCriticReviewedTs = Math.max(lastCriticReviewedTs, atMs);
+    },
+    onCriticFindingsRecorded: (recorded: CriticFinding[]) => {
+      const now = Date.now();
+      const highSre = recorded.filter((f) => f.owner === "sre" && f.severity === "high");
+      if (highSre.length > 0) {
+        const detail = `High-severity Critic finding(s): ${highSre.map((f) => `${f.id} (${f.dedupeKey}): ${f.symptom}`).join("; ")}`;
+        const earliestEvidence = Math.min(...highSre.map((f) => f.evidenceTs));
+        pushSreCheckin(
+          "critic",
+          detail,
+          now,
+          Math.max(0, earliestEvidence - 60_000),
+          highSre.map((f) => `critic:${f.dedupeKey}`),
+        );
+      }
+      const highStrat = recorded.filter((f) => f.owner === "strategist" && f.severity === "high");
+      if (highStrat.length > 0) {
+        const detail = `High-severity Critic finding(s): ${highStrat.map((f) => `${f.id} (${f.dedupeKey}): ${f.symptom}`).join("; ")}`;
+        if (supervisor.activeTask === null) {
+          pushStrategistCheckin("critic", detail, now);
+        } else {
+          pendingHighCriticStrategist = detail;
+        }
+      }
     },
     onShutdown: async () => {
       await shutdown();
@@ -343,8 +422,9 @@ async function main(): Promise<void> {
     process.env.HOLTBURGER_STRATEGIST_CADENCE_MS,
   );
   const sreCadenceMs = resolveSreCadenceMs(process.env.HOLTBURGER_SRE_CADENCE_MS);
+  const criticCadenceMs = resolveCriticCadenceMs(process.env.HOLTBURGER_CRITIC_CADENCE_MS);
   const strategistTimer =
-    strategistCadenceMs > 0 || sreCadenceMs > 0
+    strategistCadenceMs > 0 || sreCadenceMs > 0 || criticCadenceMs > 0
       ? setInterval(() => {
           if (
             shuttingDown ||
@@ -433,9 +513,68 @@ async function main(): Promise<void> {
               }
             }
           }
+
+          if (criticCadenceMs > 0 && now - lastCriticCheckinAt >= criticCadenceMs) {
+            const sessionFile = sessionLog.getStatus().filePath;
+            if (sessionFile) {
+              const reviewSinceTs = lastCriticReviewedTs;
+              const digest = buildSessionDigest(
+                readSessionJsonlEvents([sessionFile], reviewSinceTs),
+                reviewSinceTs,
+              );
+              if (shouldRunCriticCheckin(digest)) {
+                lastCriticReviewedTs =
+                  digest.window.latestTs > 0
+                    ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
+                    : Math.max(reviewSinceTs, now);
+                pushCriticCheckin(
+                  "cadence",
+                  `Periodic ${Math.round(criticCadenceMs / 60_000)}m active-play Critic timeline audit due`,
+                  now,
+                  reviewSinceTs,
+                );
+              }
+            }
+          }
         }, 60_000)
       : null;
   strategistTimer?.unref();
+
+  // Liveness watchdog: detect dropped `./bot wait` listeners while in-world & unpaused with no task.
+  let unwatchedIdleSinceMs: number | null = null;
+  let brainStallAlerted = false;
+  const stallWatchdogTimer = setInterval(() => {
+    if (
+      shuttingDown ||
+      !liveBridge.connected ||
+      liveBridge.info?.lifecycle !== "in-world" ||
+      supervisor.isPaused() ||
+      supervisor.activeTask !== null ||
+      inbox.activeWaiterCount > 0
+    ) {
+      unwatchedIdleSinceMs = null;
+      brainStallAlerted = false;
+      return;
+    }
+    const now = Date.now();
+    if (unwatchedIdleSinceMs === null) {
+      unwatchedIdleSinceMs = now;
+      return;
+    }
+    const elapsedMs = now - unwatchedIdleSinceMs;
+    if (!brainStallAlerted && elapsedMs >= BRAIN_STALL_WATCHDOG_MS) {
+      brainStallAlerted = true;
+      const secs = Math.round(elapsedMs / 1000);
+      sessionLog.recordBrainStall(elapsedMs);
+      void Promise.allSettled([
+        hud.toast(`Brain stall: no ./bot wait listener armed for ${secs}s`, "warn"),
+        hud.printLocal(
+          `[watchdog] No active task and no ./bot wait listener for ${secs}s — Brain may be stalled.`,
+        ),
+      ]);
+    }
+  }, 15_000);
+  stallWatchdogTimer.unref();
 
   async function shutdown(): Promise<void> {
     if (shuttingDown) {
@@ -445,6 +584,7 @@ async function main(): Promise<void> {
     if (strategistTimer) {
       clearInterval(strategistTimer);
     }
+    clearInterval(stallWatchdogTimer);
     inbox.closeAllWaiters();
     await supervisor.stopTask("daemon-shutdown", false);
     sessionLog.finalizeCurrentSession();
@@ -512,6 +652,12 @@ async function handleLiveApiEvent(
   strategistBeats: StrategistBeatState,
   sessionLog: SessionRecorder,
   pushStrategistCheckin: (reason: StrategistTriggerReason, detail: string, now: number) => void,
+  pushCriticCheckin: (
+    reason: CriticTriggerReason,
+    detail: string,
+    now: number,
+    sinceTs: number,
+  ) => void,
   resetCharacterSessionTrackers: (nextGuid: number | null) => void,
 ): Promise<void> {
   const event = envelope.event;
@@ -720,6 +866,14 @@ async function handleLiveApiEvent(
         `Character died (${deathTracker.recentCount} recent death(s), Vitae -${vitaePct}%): ${detail.deathMessage}. Re-evaluate effective buffed survivability, Vitae burn-off, and whether to step down content or postpone corpse recovery.`,
         now,
       );
+      if (deathTracker.recentCount >= 2) {
+        pushCriticCheckin(
+          "death",
+          `Repeated deaths (${deathTracker.recentCount} in 15m): audit timeline for tactical/harness/strategic root causes`,
+          now,
+          Math.max(0, now - DEATH_WINDOW_MS),
+        );
+      }
       return;
     }
 

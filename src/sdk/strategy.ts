@@ -383,6 +383,7 @@ export const STRATEGIST_TRIGGER_REASONS = [
   "escalated",
   "level-up",
   "town-return",
+  "critic",
 ] as const;
 export type StrategistTriggerReason = (typeof STRATEGIST_TRIGGER_REASONS)[number];
 
@@ -557,13 +558,13 @@ export function buildStrategistBrief(input: StrategistBriefInput): string {
     "",
     "Required steps:",
     "1. Read `STRATEGIST.md`, `knowledge/gear-and-economy.md`, and `knowledge/progression-and-builds.md`.",
-    "2. Run `./bot strategist context` to inspect `loadoutDigest` (normalized unbuffed AL deltas, dead jewelry slots, missing resistances, expiring buffs, Arcane Lore Vitae margin), `sessionDigest.gameplay` (kills/hr, TTK by creature, deaths, overwhelmed aborts), `sheet`, `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, `quests`, and `worldNotes`.",
-    "3. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only) so you compare real stats—never judge upgrades from item names alone.",
-    "4. Focus strictly on AC **gameplay meta** (build/respec/XP/credits, gear & economy, buffs/spells/foci, `loot-rules`, quest EV, and red-teaming Tactical's `activeGoal`). Leave harness/nav/API bug hunting and raw error-log scraping to the SRE subagent (simply mention any `sessionDigest.shouldTriggerSre` flag briefly if present).",
-    "5. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, mob stats, XP level caps, and gear/economy facts—never truncate item/quest wiki pages and never guess from memory.",
-    "6. Audit all 5 gameplay pillars (Combat & Survivability; Build & Progression; Equipment, Spells & Consumables; Resource & Time Efficiency; Strategic Alternatives comparing 2–3 distinct options and red-teaming Tactical's current `activeGoal`).",
-    "7. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, updating `milestones.done`/`upcoming` & `landmarks`, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'` (if missing or targets need updating), and `./bot loot-rule upsert '<rule JSON>'` / `remove <id>` (or `./bot strategist set loot-rules '<v2 JSON>'` for full rewrites).",
-    "8. Return the compact 5-pillar scorecard (`[OK|WARN|CRITICAL]` per pillar) plus directive changes and owner alerts.",
+    "2. Run `./bot strategist context` to inspect `loadoutDigest`, `progressionDigest` (cheapest XP ranks, trained skill credits, self-only armor Impen/Portal Tie coverage, ammo burden), `sessionDigest.gameplay`, `openCriticFindings`, `sheet`, `equipmentDetails`, `backpackGearDetails`, `enchantments`, `knownSpells`, `warnings`, `inventory`, `quests`, and `worldNotes`.",
+    '3. If `openCriticFindings` is non-empty, evaluate EVERY finding and close it via `./bot critic resolve <id> --status addressed|dismissed --by strategist --note "..."`.',
+    "4. If `unappraisedEquipmentGuids` or `unappraisedBackpackGearGuids` contains gear you need to evaluate, run `./bot strategist appraise <guid...>` (read-only) so you compare real stats—never judge upgrades from item names alone.",
+    "5. Focus strictly on AC **gameplay meta** (build/respec/XP/credits, gear & economy, buffs/spells/foci, `loot-rules`, quest EV, and red-teaming Tactical's `activeGoal`). Leave harness/nav/API bug hunting and raw error-log scraping to the SRE subagent (simply mention any `sessionDigest.shouldTriggerSre` flag briefly if present).",
+    "6. Query `asheron.fandom.com/api.php` via `curl` for level-appropriate EoR quests, mob stats, XP level caps, and gear/economy facts—never truncate item/quest wiki pages and never guess from memory.",
+    "7. Persist updated directives via `./bot strategist set strategy '<JSON>'` (preserving `longTermGoal`, keeping `landmarks` concise, and advancing `lastReviewedTs`), `./bot strategist set build '<JSON>'`, and `./bot loot-rule upsert '<rule JSON>'` / `remove <id>`.",
+    "8. Return the compact 5-pillar scorecard (`[OK|WARN|CRITICAL]` per pillar) plus directive changes, resolved Critic findings, and owner alerts.",
   );
   return lines.join("\n");
 }

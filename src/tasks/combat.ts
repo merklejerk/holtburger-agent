@@ -1,18 +1,22 @@
 import {
+  assessNearbyThreats,
+  BotPausedError,
   type CombatTactic,
   defineTask,
   engageCombat,
   fleeToSafety,
   formatEntityTag,
-  isIndoorLandblock,
+  PausedInterruptedError,
   parseNumberArg,
   parseUint32Id,
-  SAME_FLOOR_MAX_DZ,
   type TaskContext,
 } from "../sdk/index.js";
+import { lootValuableCorpsesNearby } from "./loot.js";
 
 const POST_EXIT_SWARM_ATTACKERS = 8;
 const POST_EXIT_LOW_HP_FRAC = 0.75;
+const POST_COMBAT_AUTO_LOOT_RANGE_M = 18;
+const POST_COMBAT_MAX_CORPSES = 6;
 
 function parseTacticArg(value: string | boolean | undefined): CombatTactic {
   if (value === "kite" || value === "pull" || value === "stand" || value === "auto") {
@@ -28,11 +32,15 @@ async function fleeAndReport(
     style: string;
     reason: string;
     fleeReason?: string;
+    maxHops?: number;
     formatEscaped: (distanceMoved: number) => string;
     formatIncomplete: (remainingHostiles: number) => string;
   },
 ) {
-  const fleeRes = await fleeToSafety(ctx);
+  const fleeRes = await fleeToSafety(
+    ctx,
+    opts.maxHops !== undefined ? { maxHops: opts.maxHops } : undefined,
+  );
   const summary = fleeRes.escaped
     ? opts.formatEscaped(fleeRes.distanceMoved)
     : opts.formatIncomplete(fleeRes.remainingHostiles);
@@ -55,7 +63,7 @@ async function fleeAndReport(
 export default defineTask({
   name: "combat",
   description:
-    "Fight selected target or nearby hostiles with concurrent move-while-casting (--mode melee|missile|magic --tactic auto|kite|pull|stand --target <name|guid> --range 30 --count <N> --spell <name> --single --defensive --no-swap --no-summon --no-flee)",
+    "Fight selected target or nearby hostiles with concurrent move-while-casting (--mode melee|missile|magic --tactic auto|kite|pull|stand --target <name|guid> --range 30 --count <N> --spell <name> --single --defensive --no-swap --no-summon --no-flee --no-loot)",
   async run(ctx, args) {
     const targetArg = typeof args.target === "string" ? args.target : null;
     const explicitGuid = targetArg ? parseUint32Id(targetArg) : null;
@@ -66,7 +74,8 @@ export default defineTask({
       maxKillsRaw !== undefined
         ? Math.max(1, Math.round(parseNumberArg(maxKillsRaw, 0)))
         : undefined;
-    const allowFlee = args["no-flee"] !== true && explicitGuid === null;
+    const allowFlee = args["no-flee"] !== true;
+    const allowAutoLoot = args["no-loot"] !== true;
 
     const result = await engageCombat(ctx, {
       maxRange,
@@ -86,6 +95,18 @@ export default defineTask({
     if (result.reason === "no-spell") {
       ctx.escalate("No offensive targeted spell found in spellbook for magic combat.");
       return { summary: "Aborted: no offensive spell available" };
+    }
+    if (result.reason === "died") {
+      const summary =
+        result.kills > 0
+          ? `Died during combat after ${result.kills} kill(s).`
+          : "Died during combat.";
+      await ctx.sayLocal(summary);
+      ctx.escalate(summary);
+      return {
+        summary,
+        data: { kills: result.kills, style: result.style, reason: result.reason },
+      };
     }
     if (result.reason === "flee-needed") {
       const label = result.fleeReason ?? "overwhelmed";
@@ -111,39 +132,62 @@ export default defineTask({
         data: { kills: result.kills, style: result.style, reason: result.reason },
       };
     }
+    if (result.reason === "obstructed") {
+      const targetTag = result.lastTargetGuid
+        ? formatEntityTag("target", result.lastTargetGuid)
+        : (targetArg ?? "target");
+      const summary = `Escalated: ${targetTag} is still alive but obstructed/unreachable (LoS or path blocked).`;
+      await ctx.sayLocal(summary);
+      ctx.escalate(summary);
+      return {
+        summary,
+        data: {
+          kills: result.kills,
+          style: result.style,
+          reason: result.reason,
+          ...(result.lastTargetGuid !== null ? { lastTargetGuid: result.lastTargetGuid } : {}),
+        },
+      };
+    }
 
-    if (
-      (result.reason === "single-done" || result.reason === "max-kills") &&
-      allowFlee &&
-      result.kills > 0
-    ) {
-      // Never exit silently into unguarded `standby` when multiple same-floor active attackers
-      // remain or HP is already depleted after `--count 1` / `--single` inside a dense room.
-      const [postSelf, postCombat, postMonsters] = await Promise.all([
+    let postThreats: Awaited<ReturnType<typeof assessNearbyThreats>> | null = null;
+    let postSelf: Awaited<ReturnType<typeof ctx.client.getSelf>> | null = null;
+    const isCleanKillExit =
+      result.kills > 0 &&
+      (result.reason === "cleared" ||
+        result.reason === "single-done" ||
+        result.reason === "max-kills");
+    if (isCleanKillExit && (allowFlee || allowAutoLoot)) {
+      const [fetchedSelf, postCombat, postMonsters] = await Promise.all([
         ctx.client.getSelf(ctx.signal).catch(() => null),
         ctx.client.getCombat(ctx.signal).catch(() => null),
         ctx.client
           .getEntities(
-            { category: "monster", maxDistance: 18, limit: 40, worldOnly: true },
+            { category: "monster", maxDistance: 24, limit: 40, worldOnly: true },
             ctx.signal,
           )
           .catch(() => []),
       ]);
-      const indoor = postSelf?.position ? isIndoorLandblock(postSelf.position.landblockId) : false;
-      const selfZ = postSelf?.position?.coords.z ?? 0;
+      postSelf = fetchedSelf;
       const recentSet = new Set(postCombat?.recentAttackers ?? []);
-      const activeAttackers = postMonsters.filter(
-        (m) =>
-          m.isHostile &&
-          !m.isDead &&
-          (m.isTargetingSelf || recentSet.has(m.guid)) &&
-          (!indoor ||
-            m.position == null ||
-            Math.abs(m.position.coords.z - selfZ) <= SAME_FLOOR_MAX_DZ),
-      ).length;
-      const hpFrac = postSelf && postSelf.healthMax > 0 ? postSelf.health / postSelf.healthMax : 1;
+      postThreats = await assessNearbyThreats(ctx.client, postSelf?.position, postMonsters, {
+        recentAttackers: recentSet,
+        signal: ctx.signal,
+      });
+    }
+
+    if (
+      (result.reason === "single-done" || result.reason === "max-kills") &&
+      allowFlee &&
+      result.kills > 0 &&
+      postSelf &&
+      postThreats
+    ) {
+      // Never exit silently into unguarded `standby` when multiple same-floor active attackers
+      // remain or HP is already depleted after `--count 1` / `--single` inside a dense room.
+      const activeAttackers = postThreats.immediateAttackers.length;
+      const hpFrac = postSelf.healthMax > 0 ? postSelf.health / postSelf.healthMax : 1;
       if (
-        postSelf &&
         postSelf.health > 0 &&
         (activeAttackers >= POST_EXIT_SWARM_ATTACKERS ||
           (activeAttackers > 0 && hpFrac < POST_EXIT_LOW_HP_FRAC))
@@ -152,6 +196,7 @@ export default defineTask({
           kills: result.kills,
           style: result.style,
           reason: "post-exit-flee",
+          maxHops: 2,
           formatEscaped: (dist) =>
             `Cleared ${result.kills} hostile(s), then fled ${dist}m from ${activeAttackers} remaining attacker(s).`,
           formatIncomplete: (rem) =>
@@ -160,15 +205,70 @@ export default defineTask({
       }
     }
 
-    const summary =
+    let lootSummarySuffix = "";
+    let lootData: Record<string, unknown> | undefined;
+    if (
+      isCleanKillExit &&
+      allowAutoLoot &&
+      !ctx.signal.aborted &&
+      postSelf &&
+      postSelf.health > 0 &&
+      postThreats &&
+      !postThreats.isThreatened
+    ) {
+      const maxCorpses = Math.min(POST_COMBAT_MAX_CORPSES, Math.max(1, result.kills));
+      const lootRes = await lootValuableCorpsesNearby(
+        ctx,
+        POST_COMBAT_AUTO_LOOT_RANGE_M,
+        undefined,
+        maxCorpses,
+      ).catch((err: unknown) => {
+        if (
+          err instanceof PausedInterruptedError ||
+          err instanceof BotPausedError ||
+          ctx.signal.aborted
+        ) {
+          throw err;
+        }
+        return null;
+      });
+      const data = lootRes?.data;
+      if (data) {
+        lootData = data;
+        const itemsLooted = typeof data.itemsLooted === "number" ? data.itemsLooted : 0;
+        const rejectedCount = typeof data.rejectedCount === "number" ? data.rejectedCount : 0;
+        const importantRejected = Array.isArray(data.importantRejected)
+          ? data.importantRejected
+          : [];
+        if (itemsLooted > 0 || rejectedCount > 0 || importantRejected.length > 0) {
+          lootSummarySuffix = ` ${lootRes.summary}`;
+        }
+      }
+    }
+
+    const baseSummary =
       result.kills > 0
         ? `Combat complete (${result.kills} hostile${result.kills === 1 ? "" : "s"} cleared).`
-        : "No hostiles in range.";
+        : result.reason === "timed-out"
+          ? "Combat timed out with no kills."
+          : result.reason === "aborted"
+            ? "Combat aborted."
+            : targetArg
+              ? `Target "${targetArg}" not found (dead, despawned, or out of scan range).`
+              : "No hostiles in range.";
+    const summary = `${baseSummary}${lootSummarySuffix}`;
     await ctx.sayLocal(
       result.lastTargetGuid
         ? `${summary} Last: ${formatEntityTag("target", result.lastTargetGuid)}`
         : summary,
     );
-    return { summary, data: { kills: result.kills, style: result.style } };
+    return {
+      summary,
+      data: {
+        kills: result.kills,
+        style: result.style,
+        ...(lootData ? { loot: lootData } : {}),
+      },
+    };
   },
 });

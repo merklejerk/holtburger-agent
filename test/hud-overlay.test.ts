@@ -10,10 +10,12 @@ import {
   buildMetricRulerMarkers,
   HUD_MARKER_CAPACITY,
   HUD_MARKER_CHUNK_SIZE,
+  HUD_MARKER_ENTITY_LABEL_MAX_CHARS,
   INDOOR_POLYLINE_MAX_STEP_M,
   type OverlayMarkerInput,
   RULER_COLORS,
   resolveOverlayMarkers,
+  sanitizeHudMarkerLabel,
   upsertWorldMarkers,
 } from "../src/sdk/hud-overlay.js";
 
@@ -522,5 +524,71 @@ describe("daemon sticky-markers HTTP seam", () => {
     await cliClient.hudClearMarkers("roost-puzzle");
     const listAfter = await fetch(`${daemonUrl}/daemon/hud/sticky-markers`);
     expect(await listAfter.json()).toEqual({ groups: [] });
+  });
+
+  it("sanitizes entity HUD marker labels to single-line <= 48 chars in overlay resolution and client wire sends", async () => {
+    expect(sanitizeHudMarkerLabel("   \n\t  ")).toBeNull();
+    expect(sanitizeHudMarkerLabel("Target:\n  Copper   Golem")).toBe("Target: Copper Golem");
+
+    const longLabel = "Destination: Guardian of the Temple of Enlightenment";
+    const sanitized = sanitizeHudMarkerLabel(longLabel);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.length).toBeLessThanOrEqual(HUD_MARKER_ENTITY_LABEL_MAX_CHARS);
+    expect(sanitized?.endsWith("...")).toBe(true);
+
+    const resolved = resolveOverlayMarkers(
+      [{ id: "dest", shape: "entity", guid: 0x811256e8, label: longLabel }],
+      { fallbackLandblockId: 0x7f15002e },
+    );
+    expect(resolved[0]?.geometry.shape).toBe("entity");
+    if (resolved[0]?.geometry.shape === "entity") {
+      expect(resolved[0].geometry.label).toBe(sanitized);
+    }
+
+    let sentLabel: string | null | undefined;
+    const mockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        command: { markers: LiveApiSchemas["HudMarkerSpec"][] };
+      };
+      const geom = body.command.markers[0]?.geometry;
+      sentLabel = geom?.shape === "entity" ? geom.label : undefined;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          accepted: true,
+          correlationId: null,
+          settled: true,
+          timedOut: false,
+          latestEventSeq: 1,
+        }),
+      );
+    });
+    servers.push(mockServer);
+    const port = await new Promise<number>((resolve) => {
+      mockServer.listen(0, "127.0.0.1", () => {
+        const addr = mockServer.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    const client = new LiveApiClient({ baseUrl: `http://127.0.0.1:${port}`, caller: "worker" });
+    await client.hudUpsertMarkers([
+      {
+        id: "travel-target",
+        namespace: "travel",
+        ttlMs: 15_000,
+        color: [0.22, 0.74, 0.97, 0.95],
+        geometry: {
+          shape: "entity",
+          beacon: true,
+          throughWall: true,
+          guid: 0x811256e8,
+          label: longLabel,
+        },
+      },
+    ]);
+    expect(sentLabel).toBe(sanitized);
   });
 });

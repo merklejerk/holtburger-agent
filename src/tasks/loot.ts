@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import {
+  assessNearbyThreats,
   BotPausedError,
   buildWornBaseArmorBySlot,
   checkBurdenLimit,
@@ -12,7 +13,10 @@ import {
   evaluateSurvivalReflex,
   extractMaxBurdenUnits,
   extractSkillLevels,
+  formatHexId,
+  formatInventorySlotsWarning,
   healingKitTierRank,
+  type InventorySlotSummary,
   LiveApiError,
   type LootCandidateDecision,
   loadLootRules,
@@ -23,7 +27,10 @@ import {
   runSurvivalReflex,
   type SpellCatalogEntry,
   type SurvivalResources,
+  summarizeInventorySlots,
   type TaskContext,
+  type TaskResult,
+  tryLoadLootRules,
   worldDistance,
 } from "../sdk/index.js";
 
@@ -84,6 +91,119 @@ export function isQuestTimerRejectionError(errorText: string): boolean {
   return /solved this quest too (?:recently|many times)/i.test(errorText);
 }
 
+/** Return true when a pickup rejection error indicates all inventory bags are completely full. */
+export function isNoOpenSlotsError(errorText: string): boolean {
+  return /no open inventory slots/i.test(errorText);
+}
+
+export type ImportantLootKind = "rare" | "quest" | "rule-keep" | "match";
+
+export interface ImportantRejectedItem {
+  name: string;
+  kind: ImportantLootKind;
+  reason?: string;
+}
+
+export interface LootRejectionSummary {
+  rejectedCount?: number;
+  rejectedReasons?: Record<string, number>;
+  inventoryFull?: boolean;
+  remainingCount?: number;
+  importantRejected?: ImportantRejectedItem[];
+}
+
+function recordLootRejection(reasons: Record<string, number>, error: string): void {
+  const key = error.trim() || "rejected";
+  reasons[key] = (reasons[key] ?? 0) + 1;
+}
+
+/**
+ * Classify whether a loot candidate is important enough to escalate loudly when rejected by full
+ * inventory (`No open inventory slots`): rare drops, explicit `--match` targets, quest/key items,
+ * or items matching an active `loot-rules.json` `keep` rule (e.g. `keep-summon-gear`).
+ */
+export function classifyImportantLootItem(
+  item: Pick<LiveApiSchemas["InventoryItemView"], "name" | "category" | "isRare" | "stackCount">,
+  options?: {
+    matchesExplicit?: boolean;
+    keepRuleId?: string;
+    keepReason?: string;
+    detail?: LiveApiSchemas["EntityDetail"] | null;
+    ruleDoc?: ReturnType<typeof tryLoadLootRules> | null;
+    nowMs?: number;
+  },
+): ImportantRejectedItem | null {
+  if (item.isRare) {
+    return { name: item.name, kind: "rare", reason: "rare" };
+  }
+  if (options?.matchesExplicit) {
+    return { name: item.name, kind: "match", reason: "explicit match" };
+  }
+  const cat = item.category.toLowerCase();
+  const questStr = options?.detail?.properties?.strings?.Quest;
+  if (cat === "quest" || cat === "key" || (typeof questStr === "string" && questStr.length > 0)) {
+    return { name: item.name, kind: "quest", reason: "quest item" };
+  }
+  if (options?.keepRuleId) {
+    return {
+      name: item.name,
+      kind: "rule-keep",
+      reason: options.keepReason ?? options.keepRuleId,
+    };
+  }
+  if (options?.ruleDoc) {
+    const decision = evaluateLootCandidate(item, null, {
+      minValuePerBurden: options.ruleDoc.minValuePerBurden,
+      bestCarriedKitRank: 0,
+      rules: options.ruleDoc.rules,
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    });
+    if (decision.action === "keep" && decision.ruleId) {
+      return { name: item.name, kind: "rule-keep", reason: decision.reason };
+    }
+  }
+  return null;
+}
+
+/** Format a compact callout listing important items left behind due to full bags. */
+export function formatImportantRejectedSummary(
+  items: readonly ImportantRejectedItem[] | undefined,
+): string {
+  if (!items || items.length === 0) return "";
+  const preview = items
+    .slice(0, 5)
+    .map((entry) => `${entry.name} [${entry.kind}]`)
+    .join(", ");
+  const extra = items.length > 5 ? ` +${items.length - 5} more` : "";
+  return `IMPORTANT LEFT: ${preview}${extra}`;
+}
+
+/**
+ * Format a compact rejection suffix for loot/travel summaries
+ * (e.g. `; 12 rejected: No open inventory slots` or `; 1 rejected: No open inventory slots (aborted, 16 left)`).
+ */
+export function formatLootRejectionSummary(stats: LootRejectionSummary): string {
+  const count = stats.rejectedCount ?? 0;
+  const importantNote = formatImportantRejectedSummary(stats.importantRejected);
+  if (count <= 0) return importantNote ? `; ${importantNote}` : "";
+  const entries = Object.entries(stats.rejectedReasons ?? {}).sort((a, b) => b[1] - a[1]);
+  const reasonText =
+    entries.length === 0
+      ? "rejected"
+      : entries.length === 1
+        ? (entries[0]?.[0] ?? "rejected")
+        : entries
+            .slice(0, 3)
+            .map(([reason, n]) => `${reason} (x${n})`)
+            .join(", ");
+  const abortNote =
+    stats.inventoryFull && stats.remainingCount && stats.remainingCount > 0
+      ? ` (aborted, ${stats.remainingCount} left)`
+      : "";
+  const suffix = `; ${count} rejected: ${reasonText}${abortNote}`;
+  return importantNote ? `${suffix}; ${importantNote}` : suffix;
+}
+
 const OPEN_CONTAINER_MAX_BUSY_RETRIES = 3;
 const OPEN_CONTAINER_BUSY_RETRY_DELAY_MS = 800;
 /**
@@ -92,6 +212,13 @@ const OPEN_CONTAINER_BUSY_RETRY_DELAY_MS = 800;
  * settles (empirically failing at <=702ms and succeeding by ~1248ms in Falcon Clan logs).
  */
 export const POST_PICKUP_CONTAINER_OPEN_COOLDOWN_MS = 1_250;
+const PICKUP_BUSY_MAX_RETRIES = 3;
+/**
+ * Retry delay after an ACE `"You're too busy!"` inventory pickup rejection.
+ * Matches `OPEN_CONTAINER_BUSY_RETRY_DELAY_MS` so retry + RTT clears ACE's ~1.0-1.2s busy window
+ * in one hop (450ms retried at +629ms on 0x8159D732 and hit a second rejection).
+ */
+export const PICKUP_BUSY_RETRY_DELAY_MS = 800;
 
 function isBusyRetryableOutcome(outcome: LiveApiSchemas["BusyOperationOutcome"] | null): boolean {
   if (!outcome || outcome.succeeded) return false;
@@ -198,7 +325,7 @@ async function closeWorldContainerSession(
 
 type ItemPickupOutcome =
   | { status: "picked"; pickedAt: number }
-  | { status: "skipped"; label: string }
+  | { status: "skipped"; label: string; rejectedReason?: string; abortInventoryFull?: boolean }
   | { status: "ignored" }
   | { status: "abort-container"; playerLost: boolean };
 
@@ -212,36 +339,65 @@ async function pickupContainerItem(
   if (questTimerSkipNames.has(lowerName)) {
     return { status: "skipped", label: `${item.name} (quest-timer)` };
   }
-  let pickRes: Awaited<ReturnType<typeof ctx.client.command>>;
-  try {
-    pickRes = await ctx.client.command(
-      { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
-      { until: "settled", timeoutMs: 4_000 },
-      ctx.signal,
-    );
-  } catch (err) {
-    if (
-      err instanceof PausedInterruptedError ||
-      err instanceof BotPausedError ||
-      ctx.signal.aborted
-    ) {
-      throw err;
+  for (let attempt = 0; attempt <= PICKUP_BUSY_MAX_RETRIES; attempt++) {
+    let pickRes: Awaited<ReturnType<typeof ctx.client.command>>;
+    try {
+      pickRes = await ctx.client.command(
+        { kind: "inventory", item: item.guid, target: { kind: "pickup", container: null } },
+        { until: "settled", timeoutMs: 4_000 },
+        ctx.signal,
+      );
+    } catch (err) {
+      if (
+        err instanceof PausedInterruptedError ||
+        err instanceof BotPausedError ||
+        ctx.signal.aborted
+      ) {
+        throw err;
+      }
+      if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
+        return { status: "abort-container", playerLost: err.status === 409 };
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        status: "skipped",
+        label: `${item.name} (${errMsg || "error"})`,
+        rejectedReason: errMsg || "error",
+      };
     }
-    if (err instanceof LiveApiError && (err.status === 409 || err.status === 404)) {
-      return { status: "abort-container", playerLost: err.status === 409 };
+    const invOutcome = pickRes.outcome?.kind === "inventory" ? pickRes.outcome : null;
+    if (invOutcome?.settledBy === "rejected") {
+      const errText = invOutcome.error ?? "";
+      if (isQuestTimerRejectionError(errText)) {
+        questTimerSkipNames.add(lowerName);
+        return {
+          status: "skipped",
+          label: `${item.name} (quest-timer)`,
+          rejectedReason: "quest-timer",
+        };
+      }
+      if (isNoOpenSlotsError(errText)) {
+        const reason = errText.trim() || "No open inventory slots";
+        return {
+          status: "skipped",
+          label: `${item.name} (${reason})`,
+          rejectedReason: reason,
+          abortInventoryFull: true,
+        };
+      }
+      if (/too busy/i.test(errText) && attempt < PICKUP_BUSY_MAX_RETRIES) {
+        await ctx.sleep(PICKUP_BUSY_RETRY_DELAY_MS);
+        continue;
+      }
+      const reason = errText.trim() || "rejected";
+      return { status: "skipped", label: `${item.name} (${reason})`, rejectedReason: reason };
     }
-    return { status: "skipped", label: `${item.name} (error)` };
+    if (pickRes.timedOut) {
+      return { status: "skipped", label: `${item.name} (timeout)`, rejectedReason: "timeout" };
+    }
+    return pickRes.accepted ? { status: "picked", pickedAt: Date.now() } : { status: "ignored" };
   }
-  const invOutcome = pickRes.outcome?.kind === "inventory" ? pickRes.outcome : null;
-  if (invOutcome?.settledBy === "rejected") {
-    const errText = invOutcome.error ?? "";
-    if (isQuestTimerRejectionError(errText)) {
-      questTimerSkipNames.add(lowerName);
-      return { status: "skipped", label: `${item.name} (quest-timer)` };
-    }
-    return { status: "skipped", label: `${item.name} (rejected)` };
-  }
-  return pickRes.accepted ? { status: "picked", pickedAt: Date.now() } : { status: "ignored" };
+  return { status: "skipped", label: `${item.name} (rejected)`, rejectedReason: "rejected" };
 }
 
 /**
@@ -258,6 +414,11 @@ export async function openAndLootWorldContainer(
   itemsLooted: number;
   pickedNames: string[];
   skippedNames: string[];
+  rejectedCount: number;
+  rejectedReasons: Record<string, number>;
+  inventoryFull?: boolean;
+  remainingCount?: number;
+  importantRejected?: ImportantRejectedItem[];
   lastPickupAt?: number;
   locked?: boolean;
   error?: string;
@@ -268,7 +429,14 @@ export async function openAndLootWorldContainer(
     loadSurvivalResources(ctx),
   ]);
   if (curSelf.health <= 0) {
-    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+    return {
+      opened: false,
+      itemsLooted: 0,
+      pickedNames: [],
+      skippedNames: [],
+      rejectedCount: 0,
+      rejectedReasons: {},
+    };
   }
   const session = await openWorldContainerSession(ctx, containerGuid, curSelf, lastPickupAt, 6_000);
   if (!session.opened) {
@@ -277,14 +445,25 @@ export async function openAndLootWorldContainer(
       itemsLooted: 0,
       pickedNames: [],
       skippedNames: [],
+      rejectedCount: 0,
+      rejectedReasons: {},
       ...(session.outcome?.locked ? { locked: true } : {}),
       ...(session.outcome?.error ? { error: session.outcome.error } : {}),
     };
   }
 
   let { inv } = session;
+  const slotsWarning = formatInventorySlotsWarning(summarizeInventorySlots(inv, curSelf.guid));
+  if (slotsWarning) {
+    ctx.beat?.("loot", slotsWarning);
+  }
   const pickedNames: string[] = [];
   const skippedNames: string[] = [];
+  const rejectedReasons: Record<string, number> = {};
+  const importantRejected: ImportantRejectedItem[] = [];
+  let rejectedCount = 0;
+  let inventoryFull = false;
+  let remainingCount = 0;
   const questTimerSkipNames = new Set<string>();
   const attemptedGuids = new Set<number>();
   let latestPickupAt: number | undefined;
@@ -296,7 +475,14 @@ export async function openAndLootWorldContainer(
     curSelf,
   );
   if (!initialCheck.reopened || initialCheck.self.health <= 0) {
-    return { opened: false, itemsLooted: 0, pickedNames: [], skippedNames: [] };
+    return {
+      opened: false,
+      itemsLooted: 0,
+      pickedNames: [],
+      skippedNames: [],
+      rejectedCount: 0,
+      rejectedReasons: {},
+    };
   }
 
   // Re-poll freshly opened corpses briefly so late-replicated items (e.g. Corpse of +Chonk)
@@ -334,6 +520,33 @@ export async function openAndLootWorldContainer(
       }
       if (outcome.status === "skipped") {
         skippedNames.push(outcome.label);
+        if (outcome.rejectedReason) {
+          rejectedCount++;
+          recordLootRejection(rejectedReasons, outcome.rejectedReason);
+        }
+        if (outcome.abortInventoryFull) {
+          inventoryFull = true;
+          const remainingItems = (openWorld?.items ?? []).filter(
+            (i) => !attemptedGuids.has(i.guid),
+          );
+          remainingCount = remainingItems.length;
+          const ruleDoc = tryLoadLootRules(ctx.state);
+          const nowMs = Date.now();
+          for (const candidate of [item, ...remainingItems]) {
+            const important = classifyImportantLootItem(candidate, { ruleDoc, nowMs });
+            if (important) {
+              importantRejected.push(important);
+            }
+          }
+          if (importantRejected.length > 0) {
+            const importantText = formatImportantRejectedSummary(importantRejected);
+            await ctx.hud.toast(`Inventory full! ${importantText}`, "error", "alert");
+          } else {
+            await ctx.hud.toast("Inventory full — no open slots!", "warn", "alert");
+          }
+          pass = MAX_RESCANS + 1;
+          break;
+        }
       } else if (outcome.status === "picked") {
         pickedNames.push(item.name);
         latestPickupAt = outcome.pickedAt;
@@ -350,17 +563,47 @@ export async function openAndLootWorldContainer(
   await closeWorldContainerSession(ctx, containerGuid, session.openedAt);
 
   if (pickedNames.length > 0 || skippedNames.length > 0) {
-    ctx.beat?.("loot", `Looted ${pickedNames.length} item(s) from ${containerName}`, {
-      container: containerName,
-      items: pickedNames.slice(0, 12),
-      ...(skippedNames.length > 0 ? { skipped: skippedNames.slice(0, 12) } : {}),
+    const rejectedSummary = formatLootRejectionSummary({
+      rejectedCount,
+      rejectedReasons,
+      inventoryFull,
+      remainingCount,
+      importantRejected,
     });
+    ctx.beat?.(
+      "loot",
+      `Looted ${pickedNames.length} item(s) from ${containerName}${rejectedSummary}`,
+      {
+        container: containerName,
+        items: pickedNames.slice(0, 12),
+        ...(skippedNames.length > 0 ? { skipped: skippedNames.slice(0, 12) } : {}),
+        ...(rejectedCount > 0 ? { rejectedCount, rejectedReasons } : {}),
+        ...(inventoryFull ? { inventoryFull: true, remainingCount } : {}),
+        ...(importantRejected.length > 0 ? { importantRejected } : {}),
+      },
+    );
+  }
+  if (importantRejected.length > 0) {
+    ctx.escalate(
+      `Inventory full while looting ${containerName} — ${formatImportantRejectedSummary(importantRejected)}`,
+      {
+        container: containerName,
+        containerGuid,
+        inventoryFull: true,
+        remainingCount,
+        importantRejected,
+      },
+    );
   }
   return {
     opened: true,
     itemsLooted: pickedNames.length,
     pickedNames,
     skippedNames,
+    rejectedCount,
+    rejectedReasons,
+    ...(inventoryFull ? { inventoryFull: true, remainingCount } : {}),
+    ...(importantRejected.length > 0 ? { importantRejected } : {}),
     ...(latestPickupAt !== undefined ? { lastPickupAt: latestPickupAt } : {}),
   };
 }
@@ -372,15 +615,35 @@ export async function openAndLootWorldContainer(
 export async function lootOwnCorpsesNearby(
   ctx: TaskContext,
   maxRange = 25,
-): Promise<{ corpsesLooted: number; itemsLooted: number; pickedNames: string[] }> {
+): Promise<{
+  corpsesLooted: number;
+  itemsLooted: number;
+  pickedNames: string[];
+  rejectedCount: number;
+  rejectedReasons: Record<string, number>;
+  inventoryFull?: boolean;
+  remainingCount?: number;
+  importantRejected?: ImportantRejectedItem[];
+}> {
   const self = await ctx.client.getSelf(ctx.signal);
   const selfName = (self.name ?? "").trim().toLowerCase();
   if (!selfName) {
-    return { corpsesLooted: 0, itemsLooted: 0, pickedNames: [] };
+    return {
+      corpsesLooted: 0,
+      itemsLooted: 0,
+      pickedNames: [],
+      rejectedCount: 0,
+      rejectedReasons: {},
+    };
   }
   const corpses = await findNearbyCorpses(ctx, { maxRange, ownOnly: true, selfName });
   let corpsesLooted = 0;
   let itemsLooted = 0;
+  let rejectedCount = 0;
+  const rejectedReasons: Record<string, number> = {};
+  const importantRejected: ImportantRejectedItem[] = [];
+  let inventoryFull = false;
+  let remainingCount = 0;
   let lastPickupAt: number | null = null;
   const pickedNames: string[] = [];
 
@@ -413,6 +676,18 @@ export async function lootOwnCorpsesNearby(
         corpsesLooted++;
         itemsLooted += res.itemsLooted;
         pickedNames.push(...res.pickedNames);
+        rejectedCount += res.rejectedCount;
+        for (const [reason, count] of Object.entries(res.rejectedReasons)) {
+          rejectedReasons[reason] = (rejectedReasons[reason] ?? 0) + count;
+        }
+        if (res.importantRejected?.length) {
+          importantRejected.push(...res.importantRejected);
+        }
+        if (res.inventoryFull) {
+          inventoryFull = true;
+          remainingCount += res.remainingCount ?? 0;
+          break;
+        }
       }
     } catch (err) {
       if (
@@ -431,7 +706,15 @@ export async function lootOwnCorpsesNearby(
       throw err;
     }
   }
-  return { corpsesLooted, itemsLooted, pickedNames };
+  return {
+    corpsesLooted,
+    itemsLooted,
+    pickedNames,
+    rejectedCount,
+    rejectedReasons,
+    ...(inventoryFull ? { inventoryFull: true, remainingCount } : {}),
+    ...(importantRejected.length > 0 ? { importantRejected } : {}),
+  };
 }
 
 /**
@@ -477,11 +760,29 @@ async function healAndReopenCorpseIfNeeded(
   return { self: postSelf, reopened };
 }
 
+const ALLOWED_LOOT_FLAGS = new Set([
+  "range",
+  "radius",
+  "match",
+  "rares",
+  "valuable",
+  "min-ratio",
+  "max-burden",
+  "own",
+  "quiet",
+]);
+
 const lootTask = defineTask({
   name: "loot",
   description:
     "Loot nearby corpses or recover own corpse (--range 18 --match <item> --rares | --valuable --min-ratio 10 --max-burden 0.9 --own)",
   async run(ctx, args) {
+    const unknownFlags = Object.keys(args).filter((k) => !ALLOWED_LOOT_FLAGS.has(k));
+    if (unknownFlags.length > 0) {
+      throw new Error(
+        `Unknown loot flag(s): ${unknownFlags.map((f) => `--${f}`).join(", ")}. Supported: --range, --match, --rares, --valuable, --min-ratio, --max-burden, --own, --quiet.`,
+      );
+    }
     return await runLootPass(ctx, args);
   },
 });
@@ -490,7 +791,8 @@ async function runLootPass(
   ctx: TaskContext,
   args: Record<string, string | boolean>,
   visitedCorpseGuids?: Set<number>,
-) {
+  maxCorpses?: number,
+): Promise<TaskResult> {
   const maxRange = parseNumberArg(args.range ?? args.radius, 18, 3);
   const matchFilter = typeof args.match === "string" ? args.match.toLowerCase() : null;
   const raresOnly = args.rares === true;
@@ -520,13 +822,23 @@ async function runLootPass(
   const ownOnly = args.own === true;
   const quiet = args.quiet === true;
 
-  const [self, survivalResources, spellsRes, sheetRes, equipRes] = await Promise.all([
-    ctx.client.getSelf(ctx.signal),
-    loadSurvivalResources(ctx),
-    valuableOnly ? ctx.client.getSpells(undefined, ctx.signal).catch(() => []) : [],
-    valuableOnly ? ctx.client.getSelfSheet(ctx.signal).catch(() => null) : null,
-    valuableOnly ? ctx.client.getEquipment(ctx.signal).catch(() => null) : null,
-  ]);
+  const [self, survivalResources, spellsRes, sheetRes, equipRes, initialInventory] =
+    await Promise.all([
+      ctx.client.getSelf(ctx.signal),
+      loadSurvivalResources(ctx),
+      valuableOnly ? ctx.client.getSpells(undefined, ctx.signal).catch(() => []) : [],
+      valuableOnly ? ctx.client.getSelfSheet(ctx.signal).catch(() => null) : null,
+      valuableOnly ? ctx.client.getEquipment(ctx.signal).catch(() => null) : null,
+      ctx.client.getInventory(ctx.signal).catch(() => null),
+    ]);
+  let inventorySlots: InventorySlotSummary | null = summarizeInventorySlots(
+    initialInventory,
+    self.guid,
+  );
+  const initialSlotsWarning = formatInventorySlotsWarning(inventorySlots);
+  if (initialSlotsWarning) {
+    ctx.beat?.("loot", initialSlotsWarning);
+  }
   const spellCatalog = new Map<number, SpellCatalogEntry>();
   for (const s of spellsRes) {
     spellCatalog.set(s.id, {
@@ -572,21 +884,65 @@ async function runLootPass(
     : 0;
 
   const allCorpses = await findNearbyCorpses(ctx, { maxRange, ownOnly, selfName });
-  const corpses = visitedCorpseGuids
+  const unvisitedCorpses = visitedCorpseGuids
     ? allCorpses.filter((c) => !visitedCorpseGuids.has(c.guid))
     : allCorpses;
+  const corpses =
+    maxCorpses !== undefined && maxCorpses > 0
+      ? unvisitedCorpses.slice(0, maxCorpses)
+      : unvisitedCorpses;
 
   if (corpses.length === 0) {
-    const msg = `No corpses found within ${maxRange}m.`;
+    const slotSuffix = initialSlotsWarning ? ` ${initialSlotsWarning}` : "";
+    const msg = `No corpses found within ${maxRange}m.${slotSuffix}`;
     if (!quiet) await ctx.sayLocal(msg);
-    return { summary: msg, data: { corpsesLooted: 0, itemsLooted: 0 } };
+    return {
+      summary: msg,
+      data: {
+        corpsesLooted: 0,
+        itemsLooted: 0,
+        ...(inventorySlots ? { inventorySlots } : {}),
+      },
+    };
   }
 
   let corpsesLooted = 0;
   let itemsLooted = 0;
+  let rejectedCount = 0;
+  const rejectedReasons: Record<string, number> = {};
+  const importantRejected: ImportantRejectedItem[] = [];
+  let inventoryFull = false;
+  let remainingCount = 0;
   let lastPickupAt: number | null = null;
+  let prevHp: number | null = self.health;
+  let abortedForThreat = false;
   const raresLooted: string[] = [];
   const questTimerSkipNames = new Set<string>();
+
+  const isThreatenedDuringLoot = async (
+    knownSelf: LiveApiSchemas["SelfView"],
+  ): Promise<boolean> => {
+    if (ownOnly || matchFilter !== null) return false;
+    const hpDropping = prevHp !== null && knownSelf.health < prevHp;
+    prevHp = knownSelf.health;
+    if (hpDropping) return true;
+    const [combat, monsters] = await Promise.all([
+      ctx.client.getCombat(ctx.signal).catch(() => null),
+      ctx.client
+        .getEntities(
+          { category: "monster", maxDistance: 24, limit: 24, worldOnly: true },
+          ctx.signal,
+        )
+        .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+    ]);
+    const recentAttackers = new Set(combat?.recentAttackers ?? []);
+    const threats = await assessNearbyThreats(ctx.client, knownSelf.position, monsters, {
+      recentAttackers,
+      hpDropping,
+      signal: ctx.signal,
+    });
+    return threats.isThreatened;
+  };
 
   for (let idx = 0; idx < corpses.length; idx++) {
     await ctx.checkpoint();
@@ -612,6 +968,11 @@ async function runLootPass(
 
       const curSelf = await ctx.client.getSelf(ctx.signal);
       if (curSelf.health <= 0) {
+        break;
+      }
+      if (await isThreatenedDuringLoot(curSelf)) {
+        abortedForThreat = true;
+        ctx.beat?.("loot", "Aborted loot sweep due to immediate threat");
         break;
       }
       const session = await openWorldContainerSession(
@@ -646,6 +1007,7 @@ async function runLootPass(
         itemBurden?: number;
         isCantrip?: boolean;
         kitRank?: number;
+        important?: ImportantRejectedItem | null;
       }[] = [];
       let bestCorpseKitRank = bestCarriedKitRank;
 
@@ -703,12 +1065,20 @@ async function runLootPass(
       // Pass 3: finalize keep list preserving corpse order.
       for (const entry of initialDecisions) {
         if (!valuableOnly || entry.matchesExplicit) {
-          toLoot.push({ item: entry.item, weightless: true });
+          const important = classifyImportantLootItem(entry.item, {
+            matchesExplicit: entry.matchesExplicit,
+          });
+          toLoot.push({
+            item: entry.item,
+            weightless: true,
+            ...(important ? { important } : {}),
+          });
           continue;
         }
         let decision = entry.decision;
+        let detail: LiveApiSchemas["EntityDetail"] | null = null;
         if (decision?.action === "appraise") {
-          const detail = appraisedByGuid.get(entry.item.guid) ?? null;
+          detail = appraisedByGuid.get(entry.item.guid) ?? null;
           decision = evaluateLootCandidate(entry.item, detail, {
             minValuePerBurden,
             bestCarriedKitRank: bestCorpseKitRank,
@@ -724,12 +1094,19 @@ async function runLootPass(
           if (decision.kitRank && decision.kitRank > bestCorpseKitRank) {
             bestCorpseKitRank = decision.kitRank;
           }
+          const important = classifyImportantLootItem(entry.item, {
+            ...(decision.ruleId
+              ? { keepRuleId: decision.ruleId, keepReason: decision.reason }
+              : {}),
+            detail,
+          });
           toLoot.push({
             item: entry.item,
             weightless: decision.weightless,
             ...(decision.itemBurden !== undefined ? { itemBurden: decision.itemBurden } : {}),
             ...(decision.isCantrip ? { isCantrip: true } : {}),
             ...(decision.kitRank ? { kitRank: decision.kitRank } : {}),
+            ...(important ? { important } : {}),
           });
         }
       }
@@ -757,7 +1134,11 @@ async function runLootPass(
       if (!initialCheck.reopened) {
         continue;
       }
-      for (const entry of toLoot) {
+      const latestSlots = summarizeInventorySlots(session.inv, curSelf.guid);
+      if (latestSlots) inventorySlots = latestSlots;
+      for (let entryIdx = 0; entryIdx < toLoot.length; entryIdx++) {
+        const entry = toLoot[entryIdx];
+        if (!entry) continue;
         const { item } = entry;
         await ctx.checkpoint();
         const needsBurdenCheck = valuableOnly && !entry.weightless;
@@ -767,6 +1148,18 @@ async function runLootPass(
           lastSelfCheckAt = Date.now();
           if (lastSelfSnapshot.health <= 0) {
             playerLost = true;
+            break;
+          }
+          if (await isThreatenedDuringLoot(lastSelfSnapshot)) {
+            abortedForThreat = true;
+            ctx.beat?.("loot", `Closed ${corpse.name} immediately due to incoming threat`);
+            await ctx.client
+              .command(
+                { kind: "close-container", guid: corpse.guid },
+                { until: "settled", timeoutMs: 2_000 },
+                ctx.signal,
+              )
+              .catch(() => {});
             break;
           }
           if (!check.reopened) {
@@ -797,6 +1190,39 @@ async function runLootPass(
         }
         if (outcome.status === "skipped") {
           skippedNames.push(outcome.label);
+          if (outcome.rejectedReason) {
+            rejectedCount++;
+            recordLootRejection(rejectedReasons, outcome.rejectedReason);
+          }
+          if (outcome.abortInventoryFull) {
+            inventoryFull = true;
+            remainingCount += toLoot.length - (entryIdx + 1);
+            const fallbackRuleDoc = valuableOnly ? null : tryLoadLootRules(ctx.state);
+            const fullNowMs = Date.now();
+            for (const unlooted of toLoot.slice(entryIdx)) {
+              const important =
+                unlooted.important ??
+                (fallbackRuleDoc
+                  ? classifyImportantLootItem(unlooted.item, {
+                      ruleDoc: fallbackRuleDoc,
+                      nowMs: fullNowMs,
+                    })
+                  : null);
+              if (important) {
+                importantRejected.push(important);
+              }
+            }
+            if (importantRejected.length > 0) {
+              await ctx.hud.toast(
+                `Inventory full! ${formatImportantRejectedSummary(importantRejected)}`,
+                "error",
+                "alert",
+              );
+            } else {
+              await ctx.hud.toast("Inventory full — no open slots!", "warn", "alert");
+            }
+            break;
+          }
           continue;
         }
         if (outcome.status === "picked") {
@@ -827,28 +1253,42 @@ async function runLootPass(
         const extra = pickedNames.length > 4 ? ` +${pickedNames.length - 4} more` : "";
         const cantripNote =
           cantripsLooted.length > 0 ? ` [cantrip: ${cantripsLooted.join(", ")}]` : "";
+        const rejectedNote = formatLootRejectionSummary({
+          rejectedCount,
+          rejectedReasons,
+          inventoryFull,
+          remainingCount,
+          importantRejected,
+        });
         ctx.beat?.(
           "loot",
           pickedNames.length > 0
-            ? `Looted ${pickedNames.length}/${rawCandidates.length} item(s) from ${corpse.name}: ${preview}${extra}${cantripNote}`
-            : `Inspected ${corpse.name}: skipped all ${rawCandidates.length} item(s)`,
+            ? `Looted ${pickedNames.length}/${rawCandidates.length} item(s) from ${corpse.name}: ${preview}${extra}${cantripNote}${rejectedNote}`
+            : `Inspected ${corpse.name}: skipped all ${rawCandidates.length} item(s)${rejectedNote}`,
           {
+            corpseGuid: formatHexId(corpse.guid),
             corpse: corpse.name,
             seenCount: rawCandidates.length,
             count: pickedNames.length,
             items: pickedNames.slice(0, 12),
             ...(skippedNames.length > 0 ? { skipped: skippedNames.slice(0, 12) } : {}),
             ...(cantripsLooted.length > 0 ? { cantrips: cantripsLooted } : {}),
+            ...(rejectedCount > 0 ? { rejectedCount, rejectedReasons } : {}),
+            ...(inventoryFull ? { inventoryFull: true, remainingCount } : {}),
+            ...(importantRejected.length > 0 ? { importantRejected } : {}),
           },
         );
       }
 
-      if (playerLost) {
+      if (playerLost || abortedForThreat) {
         break;
       }
 
       await closeWorldContainerSession(ctx, corpse.guid, session.openedAt);
       corpsesLooted++;
+      if (inventoryFull) {
+        break;
+      }
     } catch (err) {
       if (err instanceof PausedInterruptedError) {
         idx--;
@@ -866,29 +1306,58 @@ async function runLootPass(
     }
   }
 
+  const rejectedSuffix = formatLootRejectionSummary({
+    rejectedCount,
+    rejectedReasons,
+    inventoryFull,
+    remainingCount,
+    importantRejected,
+  });
+  const finalSlotsWarning = formatInventorySlotsWarning(inventorySlots);
+  const slotsSuffix = !inventoryFull && finalSlotsWarning ? ` ${finalSlotsWarning}` : "";
   const rareSuffix = raresLooted.length > 0 ? ` Rares: ${raresLooted.join(", ")}!` : "";
-  const summary = `Looted ${itemsLooted} item(s) from ${corpsesLooted} corpse(s).${rareSuffix}`;
+  const threatSuffix = abortedForThreat ? " (aborted due to immediate threat)" : "";
+  const summary = `Looted ${itemsLooted} item(s) from ${corpsesLooted} corpse(s)${rejectedSuffix}.${threatSuffix}${rareSuffix}${slotsSuffix}`;
+  if (importantRejected.length > 0) {
+    ctx.escalate(
+      `Inventory full during loot — ${formatImportantRejectedSummary(importantRejected)}`,
+      {
+        corpsesLooted,
+        itemsLooted,
+        inventoryFull: true,
+        remainingCount,
+        importantRejected,
+      },
+    );
+  }
   if (!quiet) await ctx.sayLocal(summary);
   return {
     summary,
     data: {
       corpsesLooted,
       itemsLooted,
+      ...(rejectedCount > 0 ? { rejectedCount, rejectedReasons } : {}),
+      ...(inventoryFull ? { inventoryFull: true, remainingCount } : {}),
+      ...(importantRejected.length > 0 ? { importantRejected } : {}),
+      ...(inventorySlots ? { inventorySlots } : {}),
+      ...(abortedForThreat ? { abortedForThreat: true } : {}),
       ...(raresLooted.length > 0 ? { raresLooted } : {}),
     },
   };
 }
 
-/** Quietly run a v2 `--valuable` loot pass over nearby corpses (used by `travel --combat clear`). */
+/** Quietly run a v2 `--valuable` loot pass over nearby corpses (used by `travel --combat clear` and `combat`). */
 export async function lootValuableCorpsesNearby(
   ctx: TaskContext,
   maxRange = 18,
   visitedCorpseGuids?: Set<number>,
-): Promise<void> {
-  await runLootPass(
+  maxCorpses?: number,
+): Promise<TaskResult> {
+  return await runLootPass(
     ctx,
     { range: String(maxRange), valuable: true, quiet: true },
     visitedCorpseGuids,
+    maxCorpses,
   );
 }
 

@@ -14,6 +14,19 @@ export const HUD_MARKER_CHUNK_SIZE = 40;
 /** Maximum concurrent 3D HUD markers retained by h3d before oldest entries are evicted. */
 export const HUD_MARKER_CAPACITY = 128;
 
+/** Maximum single-line label length accepted by h3d for entity HUD markers. */
+export const HUD_MARKER_ENTITY_LABEL_MAX_CHARS = 48;
+
+/** Normalize an entity HUD marker label to a single line within h3d's 48-character limit. */
+export function sanitizeHudMarkerLabel(label: string): string | null {
+  const collapsed = label.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  if (collapsed.length <= HUD_MARKER_ENTITY_LABEL_MAX_CHARS) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, HUD_MARKER_ENTITY_LABEL_MAX_CHARS - 3).trimEnd()}...`;
+}
+
 /** Maximum planar step (meters) between consecutive indoor polyline vertices so traversed 10m EnvCells stay resident. */
 export const INDOOR_POLYLINE_MAX_STEP_M = 5.0;
 
@@ -322,7 +335,8 @@ export function resolveOverlayMarkers(
         geometry: {
           shape: "entity",
           guid: toUint32(guid),
-          label: typeof geomSource.label === "string" ? geomSource.label : null,
+          label:
+            typeof geomSource.label === "string" ? sanitizeHudMarkerLabel(geomSource.label) : null,
           beacon: geomSource.beacon !== false,
           throughWall: geomSource.throughWall !== false,
         },

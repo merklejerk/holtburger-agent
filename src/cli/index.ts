@@ -15,6 +15,11 @@ import {
 } from "../sdk/camera.js";
 import { LiveApiClient } from "../sdk/client.js";
 import {
+  type CriticResolverRole,
+  loadCriticFindings,
+  resolveCriticFinding,
+} from "../sdk/critic.js";
+import {
   buildMetricRulerMarkers,
   type OverlayMarkerInput,
   resolveOverlayMarkers,
@@ -600,6 +605,7 @@ function printHelp(): void {
       "  strategist <brief|context|appraise|set> ...             Canonical brief, context/gear appraisal, or validated directive write",
       "  escalate-sre <reason> [--since <ts>]                    Log urgent bug, sync .bot/sre-worktree, emit SRE brief",
       "  sre <brief|context|status|sync|apply|repros|add-repro>  SRE digest, reusable worktree lifecycle, or h3d repro ledger",
+      "  critic <context|brief|record|list|resolve>              Session Critic timeline audit & typed findings ledger",
       "  spend-xp [--dry-run] [--max-steps <n>]                  Deterministically spend XP per character/build.json + maxRanks",
       "",
     ].join("\n"),
@@ -1664,6 +1670,70 @@ async function main(): Promise<void> {
       }
       throw new Error(
         `Unknown sre action "${action}". Expected: brief, context, status, sync, apply, repros, or add-repro.`,
+      );
+    }
+
+    case "critic": {
+      const action = (positional[0] ?? "list").toLowerCase();
+      if (action === "list") {
+        const all = loadCriticFindings(rootDir);
+        const findings = flags.open === true ? all.filter((f) => f.status === "open") : all;
+        printJson({ findings });
+        return;
+      }
+      if (action === "resolve") {
+        const id = positional[1]?.trim();
+        const rawStatus = typeof flags.status === "string" ? flags.status.trim() : "";
+        if (!id || (rawStatus !== "addressed" && rawStatus !== "dismissed")) {
+          throw new Error(
+            'Usage: ./bot critic resolve <id> --status addressed|dismissed [--by strategist|sre|owner] [--note "<reason>"]',
+          );
+        }
+        const rawBy = typeof flags.by === "string" ? flags.by.trim() : "owner";
+        const by: CriticResolverRole =
+          rawBy === "strategist" || rawBy === "sre" || rawBy === "owner" ? rawBy : "owner";
+        const note = typeof flags.note === "string" ? flags.note.trim() : undefined;
+        const finding = resolveCriticFinding(rootDir, id, {
+          status: rawStatus,
+          by,
+          ...(note ? { note } : {}),
+        });
+        printJson({ ok: true, finding });
+        return;
+      }
+      if (action === "context") {
+        const since =
+          typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+            ? `?since=${Number(flags.since)}`
+            : "";
+        await callDaemonAndPrint(rootDir, "GET", `/daemon/critic-context${since}`);
+        return;
+      }
+      if (action === "brief") {
+        const reason = typeof flags.reason === "string" ? flags.reason.trim() : undefined;
+        const detail = typeof flags.detail === "string" ? flags.detail.trim() : undefined;
+        const since =
+          typeof flags.since === "string" && Number.isFinite(Number(flags.since))
+            ? Number(flags.since)
+            : undefined;
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/critic-brief", {
+          ...(reason ? { reason } : {}),
+          ...(detail ? { detail } : {}),
+          ...(since !== undefined ? { since } : {}),
+        });
+        return;
+      }
+      if (action === "record") {
+        const rawJson = positional.slice(1).join(" ").trim();
+        if (!rawJson) {
+          throw new Error("Usage: ./bot critic record '<JSON finding or array of <=2 findings>'");
+        }
+        const payload = JSON.parse(rawJson) as unknown;
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/critic-record", payload);
+        return;
+      }
+      throw new Error(
+        `Unknown critic action "${action}". Expected: context, brief, record, list, or resolve.`,
       );
     }
 
