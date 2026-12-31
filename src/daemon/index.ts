@@ -7,9 +7,9 @@ import {
   buildSessionDigest,
   DEATH_DEDUPE_MS,
   readSessionJsonlEvents,
-} from "../sdk/audit.js";
+} from "../sdk/audit-session.js";
 import { LiveApiClient } from "../sdk/client.js";
-import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat.js";
+import { hasSameFloorHostile, resolveRampHostileLos } from "../sdk/combat-threats.js";
 import {
   buildCriticBrief,
   type CriticFinding,

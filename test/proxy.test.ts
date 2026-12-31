@@ -12,7 +12,7 @@ import {
   MAX_MAIN_PACK_SLOTS,
   MAX_SIDE_PACKS,
   OVERBURDENED_THRESHOLD,
-} from "../src/sdk/audit.js";
+} from "../src/sdk/audit-loadout.js";
 import { BotPausedError, LiveApiClient, type LiveApiError } from "../src/sdk/client.js";
 import type { CriticFinding } from "../src/sdk/critic.js";
 

@@ -7,7 +7,7 @@ import type {
   PauseReason,
   TaskBeatCategory,
 } from "../protocol/types.js";
-import { DEATH_DEDUPE_MS } from "../sdk/audit.js";
+import { DEATH_DEDUPE_MS } from "../sdk/audit-session.js";
 import { formatHexId, landblockBlock } from "../sdk/spatial.js";
 
 /** Allowed categories for behind-the-scenes Brain notes logged to the session timeline. */

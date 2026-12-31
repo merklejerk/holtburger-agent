@@ -11,16 +11,15 @@ import type {
 import {
   buildLoadoutDigest,
   buildProgressionDigest,
-  buildSessionDigest,
-  buildSessionTimeline,
   collectLaunchWarnings,
   findMissingArmorCoverage,
   formatHighBurdenWarning,
   formatInventorySlotsWarning,
   type LaunchWarningsSummary,
-  readSessionJsonlEvents,
   summarizeInventorySlots,
-} from "../sdk/audit.js";
+} from "../sdk/audit-loadout.js";
+import { buildSessionDigest, readSessionJsonlEvents } from "../sdk/audit-session.js";
+import { buildSessionTimeline } from "../sdk/audit-timeline.js";
 import type { LiveApiClient } from "../sdk/client.js";
 import {
   buildCriticBrief,

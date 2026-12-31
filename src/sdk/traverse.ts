@@ -1,11 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import {
-  assessNearbyThreats,
-  type EngageCombatResult,
-  engageCombat,
-  inferCombatStyle,
-  SAME_FLOOR_MAX_DZ,
-} from "./combat.js";
+import { type EngageCombatResult, engageCombat, inferCombatStyle } from "./combat.js";
+import { assessNearbyThreats, SAME_FLOOR_MAX_DZ } from "./combat-threats.js";
 import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
 import {
   DEFAULT_DOOR_POLICY,

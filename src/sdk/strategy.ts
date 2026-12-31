@@ -3,9 +3,9 @@ import {
   EXPIRING_BUFF_THRESHOLD_SEC,
   getActiveCastBuffsByCategory,
   normalizeIdentifierKey,
-} from "./audit.js";
+} from "./audit-loadout.js";
 import type { LiveApiClient } from "./client.js";
-import type { StateStore } from "./state.js";
+import { parseTrimmedStringArray, type StateStore } from "./state.js";
 
 /** Character-scope state namespace for active high-level progression strategy. */
 export const STRATEGY_NAMESPACE = "strategy";
@@ -66,14 +66,6 @@ export interface BuildDocument {
   notes?: string;
 }
 
-function asStringArray(value: unknown, field: string): string[] {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
-    throw new Error(`Expected "${field}" to be an array of strings.`);
-  }
-  return value.map((v) => v.trim()).filter((v) => v.length > 0);
-}
-
 function expectPlainObject(raw: unknown, label: string): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`${label} must be a JSON object.`);
@@ -106,12 +98,12 @@ export function parseStrategyDocument(
   const longTermGoal = optionalTrimmedString(obj.longTermGoal);
   const huntingZone = optionalTrimmedString(obj.huntingZone);
   const notes = optionalTrimmedString(obj.notes);
-  const landmarks = asStringArray(obj.landmarks, "landmarks");
+  const landmarks = parseTrimmedStringArray(obj.landmarks, "landmarks");
   let milestones: StrategyMilestones | undefined;
   if (obj.milestones !== undefined && obj.milestones !== null) {
     const m = expectPlainObject(obj.milestones, "Strategy milestones");
-    const done = asStringArray(m.done, "milestones.done");
-    const upcoming = asStringArray(m.upcoming, "milestones.upcoming");
+    const done = parseTrimmedStringArray(m.done, "milestones.done");
+    const upcoming = parseTrimmedStringArray(m.upcoming, "milestones.upcoming");
     if (done.length > 0 || upcoming.length > 0) {
       milestones = { done, upcoming };
     }
@@ -126,8 +118,8 @@ export function parseStrategyDocument(
     ...(huntingZone ? { huntingZone } : {}),
     ...(milestones ? { milestones } : {}),
     ...(landmarks.length > 0 ? { landmarks } : {}),
-    upgradeTargets: asStringArray(obj.upgradeTargets, "upgradeTargets"),
-    directives: asStringArray(obj.directives, "directives"),
+    upgradeTargets: parseTrimmedStringArray(obj.upgradeTargets, "upgradeTargets"),
+    directives: parseTrimmedStringArray(obj.directives, "directives"),
     ...(notes ? { notes } : {}),
   };
 }
@@ -158,7 +150,7 @@ export function parseBuildDocument(raw: unknown, nowIso?: string): BuildDocument
     }
     return { kind: t.kind, name, targetRanks: Math.round(t.targetRanks) };
   });
-  const skillCreditPlan = asStringArray(obj.skillCreditPlan, "skillCreditPlan");
+  const skillCreditPlan = parseTrimmedStringArray(obj.skillCreditPlan, "skillCreditPlan");
   const notes = optionalTrimmedString(obj.notes);
 
   return {

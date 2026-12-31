@@ -78,6 +78,15 @@ export function assertValidNamespace(namespace: string): string {
   return normalized;
 }
 
+/** Validate an optional JSON string-array field, returning trimmed non-empty entries (`[]` when absent). */
+export function parseTrimmedStringArray(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+    throw new Error(`Expected "${field}" to be an array of strings.`);
+  }
+  return value.map((v) => v.trim()).filter((v) => v.length > 0);
+}
+
 function slugifySegment(raw: string): string {
   return raw
     .trim()

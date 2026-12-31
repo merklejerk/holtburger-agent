@@ -1,5 +1,5 @@
 import type { LiveApiClient } from "../sdk/client.js";
-import { hasSameFloorHostile } from "../sdk/combat.js";
+import { hasSameFloorHostile } from "../sdk/combat-threats.js";
 import type { LiveApiBridge } from "./live-api-bridge.js";
 
 /** Minimum interval (ms) between automatic stream-mode soul emotes. */

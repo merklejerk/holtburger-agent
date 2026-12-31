@@ -9,9 +9,9 @@ import {
   readInspectionDetails,
   readItemSpells,
   readItemValueAndBurden,
-} from "./audit.js";
+} from "./audit-loadout.js";
 import { healingKitTierRank } from "./reflex.js";
-import type { StateStore } from "./state.js";
+import { parseTrimmedStringArray, type StateStore } from "./state.js";
 
 export { BURDEN_UNITS_PER_STRENGTH, extractMaxBurdenUnits };
 
@@ -205,12 +205,8 @@ export const DEFAULT_LOOT_RULES: Readonly<Omit<LootRulesDocument, "updatedAt">> 
   ],
 };
 
-function asStringArray(value: unknown, field: string): string[] | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
-    throw new Error(`Expected "${field}" to be an array of strings.`);
-  }
-  const cleaned = value.map((v) => v.trim()).filter((v) => v.length > 0);
+function asOptionalStringArray(value: unknown, field: string): string[] | undefined {
+  const cleaned = parseTrimmedStringArray(value, field);
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
@@ -237,7 +233,7 @@ function parseRuleMatch(raw: unknown, ruleId: string): LootRuleMatch {
   const obj = raw as Record<string, unknown>;
   const match: LootRuleMatch = {};
   for (const key of STRING_ARRAY_MATCH_KEYS) {
-    const val = asStringArray(obj[key], `rules[${ruleId}].match.${key}`);
+    const val = asOptionalStringArray(obj[key], `rules[${ruleId}].match.${key}`);
     if (val) match[key] = val;
   }
   for (const key of NUMBER_MATCH_KEYS) {

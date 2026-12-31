@@ -4,32 +4,36 @@ import {
   BURDEN_UNITS_PER_STRENGTH,
   buildLoadoutDigest,
   buildProgressionDigest,
-  buildSessionDigest,
-  buildSessionTimeline,
-  CLI_STEER_CORRELATION_MS,
   collectLaunchWarnings,
-  DEATH_DEDUPE_MS,
   DEFAULT_AMMO_BURDEN_UNITS,
   EXPIRING_BUFF_THRESHOLD_SEC,
   evaluateBurdenGuard,
-  FLEE_PING_PONG_WINDOW_MS,
   formatInventorySlotsWarning,
   HIGH_BURDEN_WARNING_THRESHOLD,
   LOW_FREE_SLOTS_WARNING_THRESHOLD,
   MAX_CHEAPEST_NEXT_RANKS,
   MAX_MAIN_PACK_SLOTS,
   MAX_SIDE_PACKS,
-  MAX_TIMELINE_LINES,
   MIN_ARMOR_PIECES_FOR_IMPEN_WARNING,
   OVERBURDENED_THRESHOLD,
   SPECIALIZATION_CREDITS_CAP,
+  summarizeInventorySlots,
+} from "../src/sdk/audit-loadout.js";
+import {
+  buildSessionDigest,
+  CLI_STEER_CORRELATION_MS,
+  DEATH_DEDUPE_MS,
+  FLEE_PING_PONG_WINDOW_MS,
   SRE_ANOMALY_SPIKE_THRESHOLD,
   SRE_TARGET_THRASH_MIN_KILLS,
   SRE_TARGET_THRASH_RATIO,
-  summarizeInventorySlots,
-  TIMELINE_IDLE_GAP_MS,
   YOURE_TOO_BUSY_DEDUPE_MS,
-} from "../src/sdk/audit.js";
+} from "../src/sdk/audit-session.js";
+import {
+  buildSessionTimeline,
+  MAX_TIMELINE_LINES,
+  TIMELINE_IDLE_GAP_MS,
+} from "../src/sdk/audit-timeline.js";
 import type { StrategistGearDetail } from "../src/sdk/strategy.js";
 
 function makeGear(

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { SessionDigest } from "./audit.js";
+import type { SessionDigest } from "./audit-session.js";
 import { parseCadenceEnvMs } from "./strategy.js";
 
 /** Fixed gitignored repo-local ledger for typed Critic findings routed to Strategist & SRE. */

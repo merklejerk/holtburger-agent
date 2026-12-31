@@ -1,15 +1,11 @@
 export {
-  type AnomalySample,
   type AuditArmorSlotSummary,
   type AuditBackpackUpgrade,
   type AuditDeadJewelry,
-  BRAIN_STALL_WATCHDOG_MS,
   type BurdenGuardLevel,
   type BurdenGuardResult,
   buildLoadoutDigest,
   buildProgressionDigest,
-  buildSessionDigest,
-  buildSessionTimeline,
   collectLaunchWarnings,
   DEFAULT_AMMO_BURDEN_UNITS,
   EXPIRING_BUFF_THRESHOLD_SEC,
@@ -27,7 +23,6 @@ export {
   type LoadoutDigest,
   MAX_CHEAPEST_NEXT_RANKS,
   MAX_SIDE_PACKS,
-  MAX_TIMELINE_LINES,
   MIN_ARCANE_LORE_VITAE_MARGIN,
   MIN_ARMOR_PIECES_FOR_IMPEN_WARNING,
   MIN_AUDIT_ARMOR_DELTA,
@@ -36,16 +31,25 @@ export {
   type ProgressionDigest,
   type ProgressionNextRankEntry,
   type ProgressionTrainedSkill,
+  SPECIALIZATION_CREDITS_CAP,
+  summarizeInventorySlots,
+} from "./audit-loadout.js";
+export {
+  type AnomalySample,
+  BRAIN_STALL_WATCHDOG_MS,
+  buildSessionDigest,
   readSessionJsonlEvents,
   type SessionDigest,
-  SPECIALIZATION_CREDITS_CAP,
   SRE_ANOMALY_SPIKE_THRESHOLD,
   SRE_COMBAT_STALL_THRESHOLD,
   SRE_TARGET_THRASH_MIN_KILLS,
   SRE_TARGET_THRASH_RATIO,
-  summarizeInventorySlots,
+} from "./audit-session.js";
+export {
+  buildSessionTimeline,
+  MAX_TIMELINE_LINES,
   TIMELINE_IDLE_GAP_MS,
-} from "./audit.js";
+} from "./audit-timeline.js";
 export {
   DEFAULT_UNPROJECT_MAX_DISTANCE_M,
   type PixelPoint,
@@ -66,26 +70,28 @@ export {
   type ScreenshotResult,
 } from "./client.js";
 export {
-  assessNearbyThreats,
   type CombatStyle,
   type CombatTactic,
-  checkTargetsLineOfSight,
-  checkTargetsLineOfSightWithClient,
-  classifyThreatHostiles,
   type EngageCombatOptions,
   type EngageCombatResult,
   engageCombat,
-  hasSameFloorHostile,
   inferCombatStyle,
+  selectOffensiveSpell,
+  shouldCastVulnAfterOpeningHit,
+  VULN_MIN_HP_FRACTION,
+} from "./combat.js";
+export {
+  assessNearbyThreats,
+  checkTargetsLineOfSight,
+  checkTargetsLineOfSightWithClient,
+  classifyThreatHostiles,
+  hasSameFloorHostile,
   OPEN_AIR_LOS_MAX_DZ,
   resolveRampHostileLos,
   SAME_FLOOR_MAX_DZ,
-  selectOffensiveSpell,
-  shouldCastVulnAfterOpeningHit,
   type ThreatAssessment,
   type ThreatAssessmentOptions,
-  VULN_MIN_HP_FRACTION,
-} from "./combat.js";
+} from "./combat-threats.js";
 export {
   buildCriticBrief,
   CRITIC_DISMISSED_COOLDOWN_MS,
