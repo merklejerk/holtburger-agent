@@ -24,14 +24,11 @@ import {
   MAX_SIDE_PACKS,
   MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING,
   OVERBURDENED_THRESHOLD,
-  PACK0_BYPASS_STATE_NAMESPACE,
   parseArmorBuffCastOutcomeMessage,
   parseArmorBuffExpiryMessage,
   recordArmorBuffCast,
   recordArmorBuffExpiry,
-  recordPack0Bypass,
   SPECIALIZATION_CREDITS_CAP,
-  seedPack0Bypass,
   selectPickupContainerGuid,
   summarizeInventorySlots,
   summarizeSummonSupply,
@@ -64,7 +61,7 @@ import {
   type StrategistGearDetail,
   shouldRunStrategistCadenceCheckin,
 } from "../src/sdk/strategy.js";
-import { createMemoryStateStore } from "./helpers.js";
+import { createMemoryStateStore, makeContainer, makeInventoryItem } from "./helpers.js";
 
 function makeGear(
   overrides: Partial<StrategistGearDetail> & { guid: number; name: string },
@@ -333,16 +330,18 @@ describe("buildLoadoutDigest", () => {
       self: { guid: 100, burden: OVERBURDENED_THRESHOLD + 0.1 },
       inventory: {
         containers: [
-          {
+          makeContainer({
             guid: 100,
             name: "Main",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
-            pendingItemCount: 0,
+            packCapacity: MAX_SIDE_PACKS,
+            usedItemSlots: 0,
+            usedPackSlots: 0,
             items: [],
-          },
+          }),
         ],
         openWorldContainer: null,
-      } as unknown as LiveApiSchemas["InventoryView"],
+      },
       enchantments: {
         groups: [],
         instances: [
@@ -1082,67 +1081,68 @@ describe("buildSessionDigest", () => {
 describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
   const selfGuid = 0x50001234;
 
-  it("excludes openWorldContainer, side packs in Pack0, and clamps overflowing Pack0 free slots at 0", () => {
+  it("excludes openWorldContainer, reads server usedItemSlots/usedPackSlots, and clamps overflowing Pack0 free slots at 0", () => {
     const pack0Items = [
-      ...Array.from({ length: MAX_MAIN_PACK_SLOTS + 2 }, (_, i) => ({
-        guid: 1000 + i,
-        name: `Item ${i}`,
-        category: "item",
-        container: selfGuid,
-        isRare: false,
-        useCapability: "unsupported" as const,
-      })),
-      {
+      ...Array.from({ length: MAX_MAIN_PACK_SLOTS + 2 }, (_, i) =>
+        makeInventoryItem({
+          guid: 1000 + i,
+          name: `Item ${i}`,
+          category: "item",
+          container: selfGuid,
+          useCapability: "unsupported",
+        }),
+      ),
+      makeInventoryItem({
         guid: 0x80000100,
         name: "Pack 1",
+        slotKind: "container",
         category: "container",
         container: selfGuid,
-        isRare: false,
-        useCapability: "unsupported" as const,
-      },
+        useCapability: "unsupported",
+      }),
     ];
-    const sidePackItems = Array.from({ length: 20 }, (_, i) => ({
-      guid: 2000 + i,
-      name: `Side ${i}`,
-      category: "item",
-      container: 0x80000100,
-      isRare: false,
-      useCapability: "unsupported" as const,
-    }));
-    const corpseItems = Array.from({ length: 12 }, (_, i) => ({
-      guid: 3000 + i,
-      name: `Loot ${i}`,
-      category: "item",
-      container: 0x80999999,
-      isRare: false,
-      useCapability: "unsupported" as const,
-    }));
+    const sidePackItems = Array.from({ length: 20 }, (_, i) =>
+      makeInventoryItem({
+        guid: 2000 + i,
+        name: `Side ${i}`,
+        category: "item",
+        container: 0x80000100,
+        useCapability: "unsupported",
+      }),
+    );
+    const corpseItems = Array.from({ length: 12 }, (_, i) =>
+      makeInventoryItem({
+        guid: 3000 + i,
+        name: `Loot ${i}`,
+        category: "item",
+        container: 0x80999999,
+        useCapability: "unsupported",
+      }),
+    );
 
     const summary = summarizeInventorySlots(
       {
         openWorldContainer: 0x80999999,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
+            packCapacity: MAX_SIDE_PACKS,
             items: pack0Items,
-            pendingItemCount: 0,
-          },
-          {
+          }),
+          makeContainer({
             guid: 0x80000100,
             name: "Pack 1",
             itemCapacity: 24,
             items: sidePackItems,
-            pendingItemCount: 0,
-          },
-          {
+          }),
+          makeContainer({
             guid: 0x80999999,
             name: "Corpse",
             itemCapacity: 40,
             items: corpseItems,
-            pendingItemCount: 0,
-          },
+          }),
         ],
       },
       selfGuid,
@@ -1170,34 +1170,39 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
       {
         openWorldContainer: null,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
-            items: Array.from({ length: MAX_MAIN_PACK_SLOTS + 2 }, (_, i) => ({
-              guid: 1000 + i,
-              name: `Item ${i}`,
-              category: "item",
-              container: selfGuid,
-              isRare: false,
-              useCapability: "unsupported" as const,
-            })),
-            pendingItemCount: 0,
-          },
-          {
+            packCapacity: MAX_SIDE_PACKS,
+            usedItemSlots: MAX_MAIN_PACK_SLOTS + 2,
+            usedPackSlots: 1,
+            items: Array.from({ length: MAX_MAIN_PACK_SLOTS + 2 }, (_, i) =>
+              makeInventoryItem({
+                guid: 1000 + i,
+                name: `Item ${i}`,
+                category: "item",
+                container: selfGuid,
+                useCapability: "unsupported",
+              }),
+            ),
+          }),
+          makeContainer({
             guid: 0x80000100,
             name: "Pack 1",
             itemCapacity: 24,
-            items: Array.from({ length: 24 }, (_, i) => ({
-              guid: 2000 + i,
-              name: `Side ${i}`,
-              category: "item",
-              container: 0x80000100,
-              isRare: false,
-              useCapability: "unsupported" as const,
-            })),
-            pendingItemCount: 0,
-          },
+            usedItemSlots: 24,
+            usedPackSlots: 0,
+            items: Array.from({ length: 24 }, (_, i) =>
+              makeInventoryItem({
+                guid: 2000 + i,
+                name: `Side ${i}`,
+                category: "item",
+                container: 0x80000100,
+                useCapability: "unsupported",
+              }),
+            ),
+          }),
         ],
       },
       selfGuid,
@@ -1210,34 +1215,37 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
       `Only 1/${MAX_SIDE_PACKS} side packs — buy 65p vendor Packs`,
     );
 
-    const sidePacks = Array.from({ length: MAX_SIDE_PACKS }, (_, i) => ({
-      guid: 0x80000200 + i,
-      name: `Pack ${i + 1}`,
-      itemCapacity: 24,
-      items: [],
-      pendingItemCount: 0,
-    }));
+    const sidePacks = Array.from({ length: MAX_SIDE_PACKS }, (_, i) =>
+      makeContainer({
+        guid: 0x80000200 + i,
+        name: `Pack ${i + 1}`,
+        itemCapacity: 24,
+        items: [],
+      }),
+    );
     const roomy = summarizeInventorySlots(
       {
         openWorldContainer: null,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
+            packCapacity: MAX_SIDE_PACKS,
+            usedItemSlots: MAX_MAIN_PACK_SLOTS - LOW_FREE_SLOTS_WARNING_THRESHOLD - 1,
+            usedPackSlots: MAX_SIDE_PACKS,
             items: Array.from(
               { length: MAX_MAIN_PACK_SLOTS - LOW_FREE_SLOTS_WARNING_THRESHOLD - 1 },
-              (_, i) => ({
-                guid: 1000 + i,
-                name: `Item ${i}`,
-                category: "item",
-                container: selfGuid,
-                isRare: false,
-                useCapability: "unsupported" as const,
-              }),
+              (_, i) =>
+                makeInventoryItem({
+                  guid: 1000 + i,
+                  name: `Item ${i}`,
+                  category: "item",
+                  container: selfGuid,
+                  useCapability: "unsupported",
+                }),
             ),
-            pendingItemCount: 0,
-          },
+          }),
           ...sidePacks,
         ],
       },
@@ -1250,13 +1258,15 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
       {
         openWorldContainer: null,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
+            packCapacity: MAX_SIDE_PACKS,
+            usedItemSlots: 0,
+            usedPackSlots: 2,
             items: [],
-            pendingItemCount: 0,
-          },
+          }),
           ...sidePacks.slice(0, 2),
         ],
       },
@@ -1273,51 +1283,54 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
     );
   });
 
-  it("counts Vanilla EoR spell foci toward both sidePackCount and Pack0 item usage", () => {
+  it("counts Vanilla EoR spell foci toward sidePackCount (usedPackSlots) and NOT Pack0 item usage (usedItemSlots)", () => {
     const selfGuid = 0x5006d71c;
-    const sixBags = Array.from({ length: MAX_SIDE_PACKS - 1 }, (_, i) => ({
-      guid: 0x80002000 + i,
-      name: i === 1 ? "Sack" : "Pack",
-      itemCapacity: 24,
-      items: [],
-      pendingItemCount: 0,
-    }));
+    const sixBags = Array.from({ length: MAX_SIDE_PACKS - 1 }, (_, i) =>
+      makeContainer({
+        guid: 0x80002000 + i,
+        name: i === 1 ? "Sack" : "Pack",
+        itemCapacity: 24,
+        items: [],
+      }),
+    );
     const summary = summarizeInventorySlots(
       {
         openWorldContainer: null,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: MAX_MAIN_PACK_SLOTS,
+            packCapacity: MAX_SIDE_PACKS,
             items: [
-              ...sixBags.map((b) => ({
-                guid: b.guid,
-                name: b.name,
-                category: "container" as const,
-                container: selfGuid,
-                isRare: false,
-                useCapability: "unavailable" as const,
-              })),
-              {
+              ...sixBags.map((b) =>
+                makeInventoryItem({
+                  guid: b.guid,
+                  name: b.name ?? "Pack",
+                  slotKind: "container",
+                  category: "container",
+                  container: selfGuid,
+                  useCapability: "unavailable",
+                }),
+              ),
+              makeInventoryItem({
                 guid: 0x80003001,
                 name: "Foci of Shadow",
-                category: "item" as const,
+                slotKind: "foci",
+                category: "item",
                 container: selfGuid,
-                isRare: false,
-                useCapability: "unavailable" as const,
-              },
-              {
+                useCapability: "unavailable",
+              }),
+              makeInventoryItem({
                 guid: 0x80003002,
                 name: "Lead Scarab",
-                category: "item" as const,
+                slotKind: "item",
+                category: "item",
                 container: selfGuid,
-                isRare: false,
-                useCapability: "unavailable" as const,
-              },
+                useCapability: "unavailable",
+              }),
             ],
-            pendingItemCount: 0,
-          },
+          }),
           ...sixBags,
         ],
       },
@@ -1325,120 +1338,123 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
     );
     expect(summary?.sidePackCount).toBe(MAX_SIDE_PACKS);
     expect(summary?.capacity).toBe(MAX_MAIN_PACK_SLOTS + (MAX_SIDE_PACKS - 1) * 24);
-    expect(summary?.used).toBe(2);
-    expect(summary?.bags[0]?.used).toBe(2);
+    expect(summary?.used).toBe(1);
+    expect(summary?.bags[0]?.used).toBe(1);
     expect(formatInventorySlotsWarning(summary)).toBeNull();
   });
 
-  it("routes pickup to the roomiest side pack when Pack0 is full (including Spell Foci) or excluded", () => {
+  it("routes pickup to the roomiest side pack when Pack0 usedItemSlots hits capacity or is excluded", () => {
     const selfGuid = 0x5006d71c;
     const sackGuid = 0x816eda93;
     const partialPackGuid = 0x801ebc12;
     const corpseGuid = 0x80999999;
-    const fullWithFoci = {
+    const fullPack0 = {
       openWorldContainer: corpseGuid,
       containers: [
-        {
+        makeContainer({
           guid: selfGuid,
           name: "Player",
           itemCapacity: MAX_MAIN_PACK_SLOTS,
-          pendingItemCount: 0,
+          packCapacity: MAX_SIDE_PACKS,
           items: [
-            ...Array.from({ length: MAX_MAIN_PACK_SLOTS - 2 }, (_, i) => ({
-              guid: 1000 + i,
-              name: `Item ${i}`,
-              category: "item" as const,
-              container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            })),
-            {
+            ...Array.from({ length: MAX_MAIN_PACK_SLOTS }, (_, i) =>
+              makeInventoryItem({
+                guid: 1000 + i,
+                name: `Item ${i}`,
+                slotKind: "item",
+                category: "item",
+                container: selfGuid,
+                useCapability: "unavailable",
+              }),
+            ),
+            makeInventoryItem({
               guid: 0x80b03877,
               name: "Foci of Artifice",
-              category: "item" as const,
+              slotKind: "foci",
+              category: "item",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            },
-            {
+              useCapability: "unavailable",
+            }),
+            makeInventoryItem({
               guid: 0x8170c551,
               name: "Foci of Shadow",
-              category: "item" as const,
+              slotKind: "foci",
+              category: "item",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            },
-            {
+              useCapability: "unavailable",
+            }),
+            makeInventoryItem({
               guid: sackGuid,
               name: "Sack",
-              category: "container" as const,
+              slotKind: "container",
+              category: "container",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            },
-            {
+              useCapability: "unavailable",
+            }),
+            makeInventoryItem({
               guid: partialPackGuid,
               name: "Pack",
-              category: "container" as const,
+              slotKind: "container",
+              category: "container",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            },
+              useCapability: "unavailable",
+            }),
           ],
-        },
-        {
+        }),
+        makeContainer({
           guid: partialPackGuid,
           name: "Pack",
           itemCapacity: 24,
-          pendingItemCount: 0,
-          items: Array.from({ length: 10 }, (_, i) => ({
-            guid: 5000 + i,
-            name: `Stored ${i}`,
-            category: "item" as const,
-            container: partialPackGuid,
-            isRare: false,
-            useCapability: "unavailable" as const,
-          })),
-        },
-        {
+          items: Array.from({ length: 10 }, (_, i) =>
+            makeInventoryItem({
+              guid: 5000 + i,
+              name: `Stored ${i}`,
+              category: "item",
+              container: partialPackGuid,
+              useCapability: "unavailable",
+            }),
+          ),
+        }),
+        makeContainer({
           guid: sackGuid,
           name: "Sack",
           itemCapacity: 24,
-          pendingItemCount: 0,
           items: [],
-        },
-        {
+        }),
+        makeContainer({
           guid: corpseGuid,
           name: "Corpse",
           itemCapacity: 40,
-          pendingItemCount: 0,
           items: [],
-        },
+        }),
       ],
     };
 
-    const summary = summarizeInventorySlots(fullWithFoci, selfGuid);
+    const summary = summarizeInventorySlots(fullPack0, selfGuid);
     expect(summary?.bags[0]).toMatchObject({
       name: "Pack0",
       used: MAX_MAIN_PACK_SLOTS,
       capacity: MAX_MAIN_PACK_SLOTS,
       free: 0,
     });
+    expect(summary?.sidePackCount).toBe(4);
     expect(formatInventorySlotsWarning(summary)).toContain("Pack0 full");
-    expect(selectPickupContainerGuid(fullWithFoci, selfGuid)).toBe(sackGuid);
-    expect(selectPickupContainerGuid(fullWithFoci, selfGuid, new Set([sackGuid]))).toBe(
+    expect(selectPickupContainerGuid(fullPack0, selfGuid)).toBe(sackGuid);
+    expect(selectPickupContainerGuid(fullPack0, selfGuid, new Set([sackGuid]))).toBe(
       partialPackGuid,
     );
 
-    const afterPickup = applyOptimisticPickup(fullWithFoci, sackGuid, selfGuid);
+    const afterPickup = applyOptimisticPickup(fullPack0, sackGuid, selfGuid);
+    expect(afterPickup.containers.find((c) => c.guid === sackGuid)?.usedItemSlots).toBe(1);
     expect(afterPickup.containers.find((c) => c.guid === sackGuid)?.pendingItemCount).toBe(1);
-    expect(fullWithFoci.containers.find((c) => c.guid === sackGuid)?.pendingItemCount).toBe(0);
+    expect(fullPack0.containers.find((c) => c.guid === sackGuid)?.usedItemSlots).toBe(0);
+    expect(fullPack0.containers.find((c) => c.guid === sackGuid)?.pendingItemCount).toBe(0);
 
     // Pack0 with space returns null (default allocation), unless Pack0 itself is excluded.
     const pack0WithSpace = {
-      ...fullWithFoci,
-      containers: fullWithFoci.containers.map((c) =>
-        c.guid === selfGuid ? { ...c, items: c.items.slice(1) } : c,
+      ...fullPack0,
+      containers: fullPack0.containers.map((c) =>
+        c.guid === selfGuid ? { ...c, usedItemSlots: c.usedItemSlots - 1 } : c,
       ),
     };
     expect(selectPickupContainerGuid(pack0WithSpace, selfGuid)).toBeNull();
@@ -1452,27 +1468,31 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
         {
           openWorldContainer: null,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: MAX_MAIN_PACK_SLOTS,
-              pendingItemCount: 0,
-              items: Array.from({ length: pack0Used }, (_, i) => ({
-                guid: 1000 + i,
-                name: `Item ${i}`,
-                category: "item" as const,
-                container: selfGuid,
-                isRare: false,
-                useCapability: "unsupported" as const,
-              })),
-            },
-            ...Array.from({ length: MAX_SIDE_PACKS }, (_, i) => ({
-              guid: 0x80000200 + i,
-              name: `Pack ${i + 1}`,
-              itemCapacity: 24,
-              pendingItemCount: 0,
-              items: [],
-            })),
+              packCapacity: MAX_SIDE_PACKS,
+              usedItemSlots: pack0Used,
+              usedPackSlots: MAX_SIDE_PACKS,
+              items: Array.from({ length: pack0Used }, (_, i) =>
+                makeInventoryItem({
+                  guid: 1000 + i,
+                  name: `Item ${i}`,
+                  category: "item",
+                  container: selfGuid,
+                  useCapability: "unsupported",
+                }),
+              ),
+            }),
+            ...Array.from({ length: MAX_SIDE_PACKS }, (_, i) =>
+              makeContainer({
+                guid: 0x80000200 + i,
+                name: `Pack ${i + 1}`,
+                itemCapacity: 24,
+                items: [],
+              }),
+            ),
           ],
         },
         selfGuid,
@@ -1493,43 +1513,41 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
   it("warns on uncompacted loose Pyreal stacks and ignores Trade Notes, Pyreal Scarabs, and open world containers", () => {
     const selfGuid = 0x5006d71c;
     const corpseGuid = 0x80999999;
-    const makeMoney = (guid: number, name: string, stackCount: number, container = selfGuid) => ({
-      guid,
-      name,
-      category: "money" as const,
-      container,
-      stackCount,
-      isRare: false,
-      useCapability: "unsupported" as const,
-    });
-    const playerBag = {
+    const makeMoney = (guid: number, name: string, stackCount: number, container = selfGuid) =>
+      makeInventoryItem({
+        guid,
+        name,
+        category: "money",
+        container,
+        stackCount,
+        useCapability: "unsupported",
+      });
+    const playerBag = makeContainer({
       guid: selfGuid,
       name: "Player",
       itemCapacity: MAX_MAIN_PACK_SLOTS,
-      pendingItemCount: 0,
+      packCapacity: MAX_SIDE_PACKS,
       items: [
         ...Array.from({ length: HIGH_PYREAL_STACKS_WARNING_THRESHOLD - 1 }, (_, i) =>
           makeMoney(2000 + i, "Pyreal", 25_000),
         ),
         makeMoney(2901, "Trade Note (250,000)", 1),
-        {
+        makeInventoryItem({
           guid: 2902,
           name: "Pyreal Scarab",
-          category: "consumable" as const,
+          category: "consumable",
           container: selfGuid,
           stackCount: 50,
-          isRare: false,
-          useCapability: "unsupported" as const,
-        },
+          useCapability: "unsupported",
+        }),
       ],
-    };
-    const corpseBag = {
+    });
+    const corpseBag = makeContainer({
       guid: corpseGuid,
       name: "Corpse",
       itemCapacity: 40,
-      pendingItemCount: 0,
       items: [makeMoney(3000, "Pyreal", 5_000, corpseGuid)],
-    };
+    });
     const belowThreshold = {
       openWorldContainer: corpseGuid,
       containers: [playerBag, corpseBag],
@@ -1539,7 +1557,11 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
     const bloated = {
       openWorldContainer: corpseGuid,
       containers: [
-        { ...playerBag, items: [...playerBag.items, makeMoney(2500, "Pyreal", 12_500)] },
+        {
+          ...playerBag,
+          usedItemSlots: playerBag.usedItemSlots + 1,
+          items: [...playerBag.items, makeMoney(2500, "Pyreal", 12_500)],
+        },
         corpseBag,
       ],
     };
@@ -1552,134 +1574,58 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
     expect(buildLoadoutDigest({ inventory: bloated }).warnings).toContain(msg);
   });
 
-  it("persists Pack0 save-failure bypass across tasks and auto-clears when Pack0 frees space", () => {
-    const selfGuid = 0x5006d71c;
-    const store = new Map<string, unknown>();
-    const fakeState = {
-      rootDir: "/tmp/fake",
-      identity: { worldName: "Coldeve", characterName: "Test", characterGuid: selfGuid },
-      hasScope: () => true,
-      resolvePath: (_s: string, ns: string) => ns,
-      get: <T>(_s: string, ns: string) => (store.get(ns) as T | undefined) ?? null,
-      set: (_s: string, ns: string, v: unknown) => {
-        store.set(ns, v);
-      },
-      update: <T>(_s: string, ns: string, fn: (c: T | null) => T) => {
-        const next = fn((store.get(ns) as T | undefined) ?? null);
-        store.set(ns, next);
-        return next;
-      },
-      delete: (_s: string, ns: string) => store.delete(ns),
-      list: () => [...store.keys()],
-    };
-    const makeInv = (regularCount: number, sidePackCount = 1) => ({
-      openWorldContainer: null,
-      containers: [
-        {
-          guid: selfGuid,
-          name: "Player",
-          itemCapacity: MAX_MAIN_PACK_SLOTS,
-          pendingItemCount: 0,
-          items: [
-            ...Array.from({ length: regularCount }, (_, i) => ({
-              guid: 1000 + i,
-              name: `Item ${i}`,
-              category: "item" as const,
-              container: selfGuid,
-              isRare: false,
-              useCapability: "unsupported" as const,
-            })),
-            ...Array.from({ length: sidePackCount }, (_, i) => ({
-              guid: 0x80000200 + i,
-              name: "Pack",
-              category: "container" as const,
-              container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
-            })),
-          ],
-        },
-      ],
-    });
-
-    const inv100 = makeInv(100, 5);
-    expect(recordPack0Bypass(fakeState, inv100, selfGuid, 1234)).toEqual({
-      failedAtUsed: 100,
-      failedAtRaw: 105,
-      recordedAt: 1234,
-    });
-    expect(store.has(PACK0_BYPASS_STATE_NAMESPACE)).toBe(true);
-
-    // Same occupancy -> seeds Pack0 exclusion.
-    const excluded1 = new Set<number>();
-    expect(seedPack0Bypass(fakeState, makeInv(100, 5), selfGuid, excluded1)).not.toBeNull();
-    expect(excluded1.has(selfGuid)).toBe(true);
-
-    // Fewer items in Pack0 -> auto-clears stored bypass.
-    const excluded2 = new Set<number>();
-    expect(seedPack0Bypass(fakeState, makeInv(99, 5), selfGuid, excluded2)).toBeNull();
-    expect(excluded2.has(selfGuid)).toBe(false);
-    expect(store.has(PACK0_BYPASS_STATE_NAMESPACE)).toBe(false);
-  });
-
   it("warns on low carried scarabs or prismatic tapers without false-warning non-casters", () => {
     const selfGuid = 0x5006d71c;
     const baseInv = {
       openWorldContainer: null,
       containers: [
-        {
+        makeContainer({
           guid: selfGuid,
           name: "Player",
           itemCapacity: MAX_MAIN_PACK_SLOTS,
           items: [
-            {
+            makeInventoryItem({
               guid: 1,
               name: "Silver Scarab",
               category: "consumable",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
+              useCapability: "unavailable",
               stackCount: 2,
-            },
-            {
+            }),
+            makeInventoryItem({
               guid: 2,
               name: "Lead Scarab",
               category: "consumable",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
+              useCapability: "unavailable",
               stackCount: 25,
-            },
-            {
+            }),
+            makeInventoryItem({
               guid: 3,
               name: "Prismatic Taper",
               category: "spell_component",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
+              useCapability: "unavailable",
               stackCount: 1,
-            },
-            {
+            }),
+            makeInventoryItem({
               guid: 4,
               name: "Mechanical Scarab",
               category: "jewelry",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
+              useCapability: "unavailable",
               stackCount: 1,
-            },
-            {
+            }),
+            makeInventoryItem({
               guid: 5,
               name: "Decorative Scarab",
               category: "item",
               container: selfGuid,
-              isRare: false,
-              useCapability: "unavailable" as const,
+              useCapability: "unavailable",
               stackCount: 1,
-            },
+            }),
           ],
-          pendingItemCount: 0,
-        },
+        }),
       ],
     };
     const digest = buildLoadoutDigest({ inventory: baseInv });
@@ -1697,7 +1643,12 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
       inventory: {
         openWorldContainer: null,
         containers: [
-          { guid: selfGuid, name: "Player", itemCapacity: 102, items: [], pendingItemCount: 0 },
+          makeContainer({
+            guid: selfGuid,
+            name: "Player",
+            itemCapacity: MAX_MAIN_PACK_SLOTS,
+            items: [],
+          }),
         ],
       },
     });
@@ -2557,54 +2508,49 @@ describe("buildLoadoutDigest armor Impenetrability warning & buildProgressionDig
       openWorldContainer: null,
       projectileSupply: { kind: "finite" as const, count: 168 },
       containers: [
-        {
+        makeContainer({
           guid: 0x50000001,
           name: "Pack0",
           itemCapacity: MAX_MAIN_PACK_SLOTS,
-          pendingItemCount: 0,
           items: [
-            {
+            makeInventoryItem({
               guid: 0x80001001,
               name: "Deadly Armor Piercing Arrow",
               wcid: 15431,
               stackCount: 150,
               container: 0x50000001,
               category: "weapon",
-              isRare: false,
-              useCapability: "unsupported" as const,
-            },
-            {
+              useCapability: "unsupported",
+            }),
+            makeInventoryItem({
               guid: 0x80001002,
               name: "Deadly Armor Piercing Arrow",
               wcid: 15431,
               stackCount: 134,
               container: 0x50000001,
               category: "weapon",
-              isRare: false,
-              useCapability: "unsupported" as const,
-            },
-            {
+              useCapability: "unsupported",
+            }),
+            makeInventoryItem({
               guid: 0x80001003,
               name: "Deadly Lightning Arrow",
               wcid: 15434,
               stackCount: 350,
               container: 0x50000001,
               category: "weapon",
-              isRare: false,
-              useCapability: "unsupported" as const,
-            },
-            {
+              useCapability: "unsupported",
+            }),
+            makeInventoryItem({
               guid: 0x80001004,
               name: "Wrapped Bundle of Arrowheads",
               wcid: 99999,
               stackCount: 4,
               container: 0x50000001,
               category: "item",
-              isRare: false,
-              useCapability: "unsupported" as const,
-            },
+              useCapability: "unsupported",
+            }),
           ],
-        },
+        }),
       ],
     };
 
@@ -3275,5 +3221,87 @@ describe("stepIdleCheckWatchdog & strategist cadence gate", () => {
     expect(resolveIdleCheckMs(undefined)).toBe(DEFAULT_IDLE_CHECK_MS);
     expect(resolveIdleCheckMs("0")).toBe(0);
     expect(resolveIdleCheckMs("120000")).toBe(120_000);
+  });
+
+  it("classifies TUI navigationDetail (in-void / unavailable-owner) and correlates cli steer failures", () => {
+    const base = 1_700_000_000_000;
+    const digest = buildSessionDigest(
+      [
+        {
+          ts: base + 1_000,
+          kind: "struggle",
+          category: "nav",
+          summary: "Navigation timed-out (in-void)",
+          details: {
+            outcome: "timed-out",
+            stuckDetail: null,
+            navigationDetail: { inVoid: true, unavailableOwner: null, candidatePosition: null },
+            landblockId: 0x8a0202d2,
+          },
+        },
+        {
+          ts: base + 2_000,
+          kind: "struggle",
+          category: "nav",
+          summary: "Navigation stuck (unavailable-owner 0x8A020288)",
+          details: {
+            outcome: "stuck",
+            stuckDetail: null,
+            navigationDetail: {
+              inVoid: false,
+              unavailableOwner: 0x8a020288,
+              candidatePosition: null,
+            },
+            landblockId: 0x8a0201d1,
+          },
+        },
+        {
+          ts: base + 2_000 + Math.floor(CLI_STEER_CORRELATION_MS / 2),
+          kind: "command-result",
+          caller: "cli",
+          commandKind: "steer",
+          outcome: {
+            kind: "navigation",
+            outcome: "stuck",
+            stuckDetail: null,
+            navigationDetail: {
+              inVoid: false,
+              unavailableOwner: 0x8a020288,
+              candidatePosition: null,
+            },
+          },
+        },
+        {
+          ts: base + 4_000,
+          kind: "struggle",
+          category: "nav",
+          summary: "Navigation timed-out (timed-out)",
+          details: {
+            outcome: "timed-out",
+            stuckDetail: null,
+            navigationDetail: null,
+            landblockId: 0x8a0201d1,
+          },
+        },
+        {
+          ts: base + 4_000 + Math.floor(CLI_STEER_CORRELATION_MS / 2),
+          kind: "command-result",
+          caller: "cli",
+          commandKind: "steer",
+          outcome: {
+            kind: "navigation",
+            outcome: "timed-out",
+            stuckDetail: null,
+            navigationDetail: null,
+          },
+        },
+      ],
+      base,
+    );
+    expect(digest.anomalies.counts["in-void"]).toBe(1);
+    expect(digest.anomalies.counts["cli-steer-stuck"]).toBe(2);
+    expect(digest.anomalies.counts["nav-stuck"]).toBeUndefined();
+    expect(digest.anomalies.counts["timed-out"]).toBeUndefined();
+    expect(digest.anomalies.counts["unavailable-owner"]).toBeUndefined();
   });
 });

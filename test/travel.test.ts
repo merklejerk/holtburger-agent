@@ -20,7 +20,14 @@ import travelTask, {
   selectTownNetworkWingAnchors,
   tryCastPortalRecall,
 } from "../src/tasks/travel.js";
-import { makeEntity, makeSelfView, makeTaskContext, makeWorldPos } from "./helpers.js";
+import {
+  makeContainer,
+  makeEntity,
+  makeInventoryItem,
+  makeSelfView,
+  makeTaskContext,
+  makeWorldPos,
+} from "./helpers.js";
 
 describe("travel resolveTravelEntityTarget", () => {
   it("resolves numeric GUIDs directly via getEntityDetail without crowded-town truncation", async () => {
@@ -473,7 +480,7 @@ describe("pickupWorldEntity", () => {
     await expect(pickupWorldEntity(pausedCtx, book)).rejects.toBeInstanceOf(PausedInterruptedError);
   });
 
-  it("routes pickup to a free side pack when Pack0 is full (including Spell Foci)", async () => {
+  it("routes pickup to a free side pack when Pack0 is full", async () => {
     const selfGuid = 0x5006d71c;
     const sackGuid = 0x816eda93;
     const command = vi.fn(async () => ({
@@ -488,31 +495,30 @@ describe("pickupWorldEntity", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: null,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 2,
-              pendingItemCount: 0,
+              packCapacity: 7,
+              usedPackSlots: 1,
               items: [
-                {
+                makeInventoryItem({
                   guid: 1,
                   name: "Staff",
                   category: "weapon",
                   container: selfGuid,
-                  isRare: false,
                   useCapability: "unavailable",
-                },
-                {
+                }),
+                makeInventoryItem({
                   guid: 2,
-                  name: "Foci of Artifice",
-                  category: "item",
+                  name: "Wand",
+                  category: "weapon",
                   container: selfGuid,
-                  isRare: false,
                   useCapability: "unavailable",
-                },
+                }),
               ],
-            },
-            { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+            }),
+            makeContainer({ guid: sackGuid, name: "Sack", itemCapacity: 24 }),
           ],
         })),
         command,
@@ -538,8 +544,14 @@ describe("pickupWorldEntity", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: null,
           containers: [
-            { guid: selfGuid, name: "Player", itemCapacity: 2, pendingItemCount: 0, items: [] },
-            { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+            makeContainer({
+              guid: selfGuid,
+              name: "Player",
+              itemCapacity: 2,
+              packCapacity: 7,
+              usedPackSlots: 1,
+            }),
+            makeContainer({ guid: sackGuid, name: "Sack", itemCapacity: 24 }),
           ],
         })),
         command: vi.fn(async (cmd: { target?: { container?: number | null } }) => {
@@ -584,22 +596,21 @@ describe("pickupWorldEntity", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: null,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 1,
-              pendingItemCount: 0,
+              packCapacity: 7,
               items: [
-                {
+                makeInventoryItem({
                   guid: 1,
                   name: "Staff",
                   category: "weapon",
                   container: selfGuid,
-                  isRare: false,
                   useCapability: "unavailable",
-                },
+                }),
               ],
-            },
+            }),
           ],
         })),
         command: vi.fn(async () => ({

@@ -27,13 +27,11 @@ import {
   type PortalTiesDocument,
   parseNumberArg,
   parseUint32Id,
-  recordPack0Bypass,
   resolveCellFloorPosition,
   resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,
   type SurvivalPosture,
-  seedPack0Bypass,
   selectMatchingPortalRecall,
   selectPickupContainerGuid,
   summarizeInventorySlots,
@@ -516,16 +514,6 @@ export async function pickupWorldEntity(
         ? options.inventory
         : await ctx.client.getInventory(ctx.signal).catch(catchNonPause);
     const triedContainers = new Set<number>(options?.excludedContainers);
-    const seededBypass = seedPack0Bypass(ctx.state, inventory, selfGuid, triedContainers);
-    if (seededBypass) {
-      if (options?.excludedContainers && selfGuid !== null) {
-        options.excludedContainers.add(toUint32(selfGuid));
-      }
-      ctx.beat?.(
-        "loot",
-        `Bypassing Pack0 (using side packs) after prior save failure at ${seededBypass.failedAtUsed} (raw=${seededBypass.failedAtRaw})`,
-      );
-    }
     let targetContainer = selectPickupContainerGuid(inventory, selfGuid, triedContainers);
     if (targetContainer !== null) {
       ctx.beat?.(
@@ -536,7 +524,6 @@ export async function pickupWorldEntity(
 
     let rejectedContainerGuid: number | null = null;
     let retriedFallback = false;
-    let latestFreshInv: LiveApiSchemas["InventoryView"] | null = null;
     for (;;) {
       const res = await ctx.client.command(
         {
@@ -555,7 +542,6 @@ export async function pickupWorldEntity(
         }
         if (isBareInventorySaveFailedError(errText)) {
           const freshInv = await ctx.client.getInventory(ctx.signal).catch(catchNonPause);
-          if (freshInv) latestFreshInv = freshInv;
           const failedGuid =
             targetContainer !== null
               ? toUint32(targetContainer)
@@ -589,13 +575,8 @@ export async function pickupWorldEntity(
       if (!res.accepted) {
         return { picked: false, error: "command not accepted" };
       }
-      if (retriedFallback && rejectedContainerGuid !== null) {
-        if (options?.excludedContainers) {
-          options.excludedContainers.add(rejectedContainerGuid);
-        }
-        if (selfGuid !== null && rejectedContainerGuid === toUint32(selfGuid) && latestFreshInv) {
-          recordPack0Bypass(ctx.state, latestFreshInv, selfGuid);
-        }
+      if (retriedFallback && rejectedContainerGuid !== null && options?.excludedContainers) {
+        options.excludedContainers.add(rejectedContainerGuid);
       }
       return targetContainer !== null
         ? { picked: true, container: targetContainer }

@@ -235,6 +235,19 @@ export function formatEntityTag(label: string, guid: number): string {
   return `[${safeLabel}](${formatHexId(unsigned)})`;
 }
 
+/**
+ * Return `true` when an explicit indoor ray origin punched outside its requested EnvCell
+ * (signaled by Live API v3.2.0 `resolvedOrigin` moving into a different cell or outdoors).
+ */
+export function rayOriginPunchedOutOfCell(
+  requestedFrom: LiveApiSchemas["WorldPosition"],
+  hit: Pick<LiveApiSchemas["RaycastHitView"], "resolvedOrigin"> | undefined,
+): boolean {
+  if (!hit?.resolvedOrigin) return false;
+  if (!isIndoorLandblock(requestedFrom.landblockId)) return false;
+  return toUint32(hit.resolvedOrigin.landblockId) !== toUint32(requestedFrom.landblockId);
+}
+
 /** Format outdoor AC coordinates into a clickable h3d waypoint string (e.g. `42.3N, 15.8E`), matching AC truncation toward zero. */
 export function formatOutdoorCoords(
   coords: Pick<LiveApiSchemas["OutdoorCoordsView"], "lat" | "lon"> & { label?: string },

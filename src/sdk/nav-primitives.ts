@@ -6,6 +6,7 @@ import {
   landblockBlock,
   outdoorGlobalXY,
   parseUint32Id,
+  rayOriginPunchedOutOfCell,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -93,6 +94,56 @@ export interface RunSteerOptions {
 export interface SteerResult {
   outcome: LiveApiSchemas["LocalNavigationOutcome"] | "timed-out";
   stuckDetail?: LiveApiSchemas["LocalNavigationStuckDetail"] | null;
+  navigationDetail?: LiveApiSchemas["NavigationStallDetail"] | null;
+}
+
+/**
+ * Normalize a navigation failure (`stuck` / `timed-out`) into a single coarse reason key shared
+ * across `nav.ts`, `session-log.ts`, and `audit-session.ts` correlation:
+ * physical `stuckDetail.reason` → TUI `navigationDetail` (`unavailable-owner` / `in-void`) → `fallback`.
+ */
+export function classifyNavigationFailureReason(
+  stuckDetail: { reason?: unknown } | null | undefined,
+  navigationDetail: { inVoid?: unknown; unavailableOwner?: unknown } | null | undefined,
+  fallback: string,
+): string {
+  if (typeof stuckDetail?.reason === "string" && stuckDetail.reason.length > 0) {
+    return stuckDetail.reason;
+  }
+  if (
+    typeof navigationDetail?.unavailableOwner === "number" &&
+    Number.isFinite(navigationDetail.unavailableOwner)
+  ) {
+    return "unavailable-owner";
+  }
+  if (navigationDetail?.inVoid === true) {
+    return "in-void";
+  }
+  return fallback;
+}
+
+/**
+ * Format a compact diagnostic label for Live API v3.2.0 `NavigationStallDetail` (TUI noclip
+ * `stuck` / `timed-out` outcomes), or `null` when absent/uninformative.
+ */
+export function formatNavigationStallDetail(
+  detail: LiveApiSchemas["NavigationStallDetail"] | null | undefined,
+): string | null {
+  if (!detail) return null;
+  const parts: string[] = [];
+  if (typeof detail.unavailableOwner === "number" && Number.isFinite(detail.unavailableOwner)) {
+    parts.push(`unavailable-owner ${formatHexId(detail.unavailableOwner)}`);
+  }
+  if (detail.inVoid) {
+    parts.push("in-void");
+  }
+  if (detail.candidatePosition) {
+    const pos = detail.candidatePosition;
+    parts.push(
+      `candidate ${formatHexId(pos.landblockId)}(${pos.coords.x.toFixed(1)},${pos.coords.y.toFixed(1)},${pos.coords.z.toFixed(1)})`,
+    );
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +571,7 @@ export async function runSteer(
           continue;
         }
         if (finishedId === correlationId) {
-          const { outcome, stuckDetail } = envelope.event.finished;
+          const { outcome, stuckDetail, navigationDetail } = envelope.event.finished;
           const recentInStrideAction =
             lastInStrideActionAt > 0 &&
             Date.now() - lastInStrideActionAt <= IN_STRIDE_RESUME_WINDOW_MS;
@@ -547,7 +598,11 @@ export async function runSteer(
             sinceSeq = Math.max(sinceSeq, initial.latestEventSeq);
             break;
           }
-          return { outcome, stuckDetail: stuckDetail ?? null };
+          return {
+            outcome,
+            stuckDetail: stuckDetail ?? null,
+            navigationDetail: navigationDetail ?? null,
+          };
         }
       }
     }
@@ -1687,7 +1742,7 @@ export async function hasInteractionLineOfSight(
     return false;
   }
   const hit = preview.results[0];
-  return hit !== undefined && !hit.hit && !hit.uncovered;
+  return hit !== undefined && !hit.hit && !hit.uncovered && !rayOriginPunchedOutOfCell(from, hit);
 }
 
 /** Return living hostiles physically crowding the player (`<= 2.5m`), closest first. */

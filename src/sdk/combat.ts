@@ -58,6 +58,7 @@ import {
   formatHexId,
   isIndoorLandblock,
   landblockBlock,
+  rayOriginPunchedOutOfCell,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -2023,7 +2024,8 @@ async function stepCombatMovement(
     combatState !== null &&
     !isCombatSequenceActive(combatState)
   ) {
-    const cellId = toUint32(self.position.landblockId);
+    const selfPos = self.position;
+    const cellId = toUint32(selfPos.landblockId);
     if (state.cornerBack.cellId !== cellId) {
       state.cornerBack.cellId = cellId;
       state.cornerBack.count = 0;
@@ -2037,7 +2039,7 @@ async function stepCombatMovement(
           {
             kind: "raycast",
             includeDynamicDoors: true,
-            rays: buildCornerScanRays(self.position),
+            rays: buildCornerScanRays(selfPos),
           },
           ctx.signal,
         )
@@ -2046,9 +2048,11 @@ async function stepCombatMovement(
         // Always advance cooldown even when no corner exists so open rooms don't spam 8-ray scans every tick.
         state.cornerBack.lastAt = now;
         const hitDistances = rayRes.results.map((r) =>
-          r.hit && r.distance != null ? r.distance : null,
+          r.hit && r.distance != null && !r.uncovered && !rayOriginPunchedOutOfCell(selfPos, r)
+            ? r.distance
+            : null,
         );
-        const centroid = computeAttackerCentroid(self.position, activeAttackers);
+        const centroid = computeAttackerCentroid(selfPos, activeAttackers);
         const preferAwayAngleRad = centroid
           ? Math.atan2(self.position.coords.y - centroid.y, self.position.coords.x - centroid.x)
           : null;

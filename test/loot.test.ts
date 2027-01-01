@@ -15,7 +15,13 @@ import lootTask, {
   parseLootMatchTerms,
   resolveItemDetailsBatched,
 } from "../src/tasks/loot.js";
-import { makeEntity, makeInventoryItem, makeSelfView, makeTaskContext } from "./helpers.js";
+import {
+  makeContainer,
+  makeEntity,
+  makeInventoryItem,
+  makeSelfView,
+  makeTaskContext,
+} from "./helpers.js";
 
 function makeCorpse(guid: number, name: string): LiveApiSchemas["EntitySummary"] {
   return makeEntity({
@@ -696,16 +702,15 @@ describe("loot fast corpse recovery", () => {
       }
       return { accepted: true, outcome: null };
     });
-    const fullBag = {
+    const fullBag = makeContainer({
       guid: selfGuid,
       name: "Player",
       itemCapacity: 2,
-      pendingItemCount: 0,
       items: [
         makeInventoryItem({ guid: 1, name: "Junk 1", category: "item" }),
         makeInventoryItem({ guid: 2, name: "Junk 2", category: "item" }),
       ],
-    };
+    });
     const ctx = makeTaskContext({
       client: {
         getSelf: vi.fn(async () =>
@@ -780,7 +785,7 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: corpse.guid,
           containers: [
-            { guid: selfGuid, name: "Player", itemCapacity: 1, pendingItemCount: 0, items: [] },
+            makeContainer({ guid: selfGuid, name: "Player", itemCapacity: 1 }),
             { guid: corpse.guid, name: corpse.name, items: corpseItems, pendingItemCount: 0 },
           ],
         })),
@@ -830,16 +835,15 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: null,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 2,
-              pendingItemCount: 0,
               items: [
                 makeInventoryItem({ guid: 1, name: "Junk 1", category: "item" }),
                 makeInventoryItem({ guid: 2, name: "Junk 2", category: "item" }),
               ],
-            },
+            }),
           ],
         })),
         getSpells: vi.fn(async () => []),
@@ -1041,7 +1045,7 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: corpse.guid,
           containers: [
-            { guid: selfGuid, name: "Player", itemCapacity: 10, pendingItemCount: 0, items: [] },
+            makeContainer({ guid: selfGuid, name: "Player", itemCapacity: 10 }),
             { guid: corpse.guid, name: corpse.name, pendingItemCount: 0, items: [pyreal] },
           ],
         })),
@@ -1098,16 +1102,15 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: chest.guid,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 2,
-              pendingItemCount: 0,
               items: [
                 makeInventoryItem({ guid: 101, name: "Staff", category: "weapon" }),
                 makeInventoryItem({ guid: 102, name: "Ring", category: "jewelry" }),
               ],
-            },
+            }),
             { guid: chest.guid, name: chest.name, pendingItemCount: 0, items: chestItems },
           ],
         })),
@@ -1168,30 +1171,19 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: chest.guid,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 2,
-              pendingItemCount: 0,
+              packCapacity: 7,
+              usedPackSlots: 2,
               items: [
                 makeInventoryItem({ guid: 101, name: "Staff", category: "weapon" }),
-                makeInventoryItem({ guid: 102, name: "Foci of Shadow", category: "item" }),
+                makeInventoryItem({ guid: 102, name: "Wand", category: "weapon" }),
               ],
-            },
-            {
-              guid: sackGuid,
-              name: "Sack",
-              itemCapacity: 1,
-              pendingItemCount: 0,
-              items: [],
-            },
-            {
-              guid: packGuid,
-              name: "Pack",
-              itemCapacity: 24,
-              pendingItemCount: 0,
-              items: [],
-            },
+            }),
+            makeContainer({ guid: sackGuid, name: "Sack", itemCapacity: 1 }),
+            makeContainer({ guid: packGuid, name: "Pack", itemCapacity: 24 }),
             { guid: chest.guid, name: chest.name, pendingItemCount: 0, items: chestItems },
           ],
         })),
@@ -1261,14 +1253,15 @@ describe("loot fast corpse recovery", () => {
         getInventory: vi.fn(async () => ({
           openWorldContainer: chest.guid,
           containers: [
-            {
+            makeContainer({
               guid: selfGuid,
               name: "Player",
               itemCapacity: 2,
-              pendingItemCount: 0,
+              packCapacity: 7,
+              usedPackSlots: 1,
               items: [makeInventoryItem({ guid: 101, name: "Staff", category: "weapon" })],
-            },
-            { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+            }),
+            makeContainer({ guid: sackGuid, name: "Sack", itemCapacity: 24 }),
             { guid: chest.guid, name: chest.name, pendingItemCount: 0, items: chestItems },
           ],
         })),
@@ -1299,14 +1292,15 @@ describe("loot fast corpse recovery", () => {
       getInventory: vi.fn(async () => ({
         openWorldContainer: chest.guid,
         containers: [
-          {
+          makeContainer({
             guid: selfGuid,
             name: "Player",
             itemCapacity: 4,
-            pendingItemCount: 0,
+            packCapacity: 7,
+            usedPackSlots: 1,
             items: [makeInventoryItem({ guid: 101, name: "Staff", category: "weapon" })],
-          },
-          { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+          }),
+          makeContainer({ guid: sackGuid, name: "Sack", itemCapacity: 24 }),
           { guid: chest.guid, name: chest.name, pendingItemCount: 0, items: chestItems },
         ],
       })),
@@ -1375,98 +1369,6 @@ describe("loot fast corpse recovery", () => {
     expect(res2.itemsLooted).toBe(1);
     expect(pickupTargets.map((t) => t.container)).toEqual([null, sackGuid, null, sackGuid]);
     expect(unpoisoned.has(selfGuid)).toBe(true);
-  });
-
-  it("reuses persisted Pack0 save-failure bypass in a new task until Pack0 shrinks", async () => {
-    const selfGuid = 0x5006d71c;
-    const sackGuid = 0x816eda93;
-    const chest = { ...makeCorpse(0x7df610e9, "Runed Chest"), distanceToSelf: 1 };
-    const chestItems = [
-      makeInventoryItem({ guid: 0x819a0d21, name: "Quest Note", category: "writable" }),
-    ];
-    let pack0ItemCount = 2;
-    const pickupTargets: Array<number | null> = [];
-    const client = {
-      getSelf: vi.fn(async () => makeSelfView({ guid: selfGuid, combatMode: "peace" })),
-      getInventory: vi.fn(async () => ({
-        openWorldContainer: chest.guid,
-        containers: [
-          {
-            guid: selfGuid,
-            name: "Player",
-            itemCapacity: 4,
-            pendingItemCount: 0,
-            items: Array.from({ length: pack0ItemCount }, (_, i) =>
-              makeInventoryItem({ guid: 100 + i, name: `Gear ${i}`, category: "weapon" }),
-            ),
-          },
-          { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
-          { guid: chest.guid, name: chest.name, pendingItemCount: 0, items: chestItems },
-        ],
-      })),
-      getSpells: vi.fn(async () => []),
-      getEquipment: vi.fn(async () => ({ items: [] })),
-      getSelfSheet: vi.fn(async () => null),
-      command: vi.fn(
-        async (cmd: {
-          kind: string;
-          item?: number;
-          target?: { kind?: string; container?: number | null };
-        }) => {
-          if (cmd.kind === "use-entity") {
-            return {
-              accepted: true,
-              outcome: { kind: "busy" as const, operation: "use" as const, succeeded: true },
-            };
-          }
-          if (cmd.kind === "inventory" && cmd.target?.kind === "pickup") {
-            const targetContainer = cmd.target.container ?? null;
-            pickupTargets.push(targetContainer);
-            if (targetContainer === null && pack0ItemCount >= 2) {
-              return {
-                accepted: true,
-                outcome: {
-                  kind: "inventory" as const,
-                  item: cmd.item ?? 0,
-                  settledBy: "rejected" as const,
-                  error: `Inventory save failed for 0x${(cmd.item ?? 0).toString(16).toUpperCase()}`,
-                },
-              };
-            }
-            return {
-              accepted: true,
-              outcome: {
-                kind: "inventory" as const,
-                item: cmd.item ?? 0,
-                settledBy: "updated" as const,
-              },
-            };
-          }
-          return { accepted: true, outcome: null };
-        },
-      ),
-    };
-
-    // Task 1 hits Pack0 save failure, retries into side pack, and persists bypass in shared state.
-    const ctx1 = makeTaskContext({ client });
-    vi.spyOn(ctx1, "sleep").mockResolvedValue(undefined);
-    await openAndLootWorldContainer(ctx1, chest.guid, chest.name);
-    expect(pickupTargets).toEqual([null, sackGuid]);
-
-    // Task 2 starts with a brand-new empty excludedContainers Set but shares ctx1.state -> skips Pack0 immediately.
-    pickupTargets.length = 0;
-    const ctx2 = makeTaskContext({ client, state: ctx1.state });
-    vi.spyOn(ctx2, "sleep").mockResolvedValue(undefined);
-    await openAndLootWorldContainer(ctx2, chest.guid, chest.name);
-    expect(pickupTargets).toEqual([sackGuid]);
-
-    // Once Pack0 shrinks below the failing count, Task 3 clears the bypass and tries Pack0 again.
-    pack0ItemCount = 1;
-    pickupTargets.length = 0;
-    const ctx3 = makeTaskContext({ client, state: ctx1.state });
-    vi.spyOn(ctx3, "sleep").mockResolvedValue(undefined);
-    await openAndLootWorldContainer(ctx3, chest.guid, chest.name);
-    expect(pickupTargets).toEqual([null]);
   });
 
   it("supports --max-corpses flag to limit how many nearby corpses are looted", async () => {

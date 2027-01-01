@@ -197,11 +197,39 @@ export function makeEntity(
 export function makeInventoryItem(
   overrides: Partial<LiveApiSchemas["InventoryItemView"]> & { guid: number; name: string },
 ): LiveApiSchemas["InventoryItemView"] {
+  const category = overrides.category ?? "consumable";
+  const defaultSlotKind: LiveApiSchemas["InventorySlotKind"] =
+    category === "container" ? "container" : "item";
   return {
     container: 100,
-    category: "consumable",
+    slotKind: defaultSlotKind,
+    category,
     isRare: false,
     useCapability: "direct",
+    ...overrides,
+  };
+}
+
+export function makeContainer(
+  overrides: Partial<LiveApiSchemas["ContainerView"]> & { guid: number },
+): LiveApiSchemas["ContainerView"] {
+  const items = overrides.items ?? [];
+  const pendingItemCount = overrides.pendingItemCount ?? 0;
+  const usedItemSlots =
+    overrides.usedItemSlots ??
+    items.filter((i) => i.slotKind === "item" || i.slotKind === "pending").length +
+      pendingItemCount;
+  const usedPackSlots =
+    overrides.usedPackSlots ??
+    items.filter((i) => i.slotKind === "container" || i.slotKind === "foci").length;
+  return {
+    name: "Pack",
+    itemCapacity: 24,
+    packCapacity: null,
+    usedItemSlots,
+    usedPackSlots,
+    items,
+    pendingItemCount,
     ...overrides,
   };
 }

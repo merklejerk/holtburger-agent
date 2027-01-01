@@ -4,6 +4,175 @@
  */
 
 export interface paths {
+    "/v1/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get client capabilities and session metadata
+         * @description Returns API version, client kind, mounted capabilities, lifecycle state, character identity, pause state, and latest event sequence.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Top-level metadata returned by `GET /v1/info`. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApiInfo"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/schemas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List OpenAPI component schema names
+         * @description Returns the sorted list of schema names available under `GET /v1/schema/{name}`.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": string[];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/schema/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get one OpenAPI component schema by name
+         * @description Returns the single JSON Schema definition from `components.schemas[name]` (case-insensitive fallback) without downloading the full OpenAPI document.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": unknown;
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll or long-poll semantic events
+         * @description Returns ordered events with `seq > since`, optionally filtered by comma-separated `topics` and long-polled up to `waitMs` (max 30000ms).
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Return events with `seq > since` (default `0`). */
+                    since?: number;
+                    /**
+                     * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
+                     *      Valid topics match `ApiEventTopic`.
+                     */
+                    topics?: string | null;
+                    /** @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`). */
+                    waitMs?: number;
+                    /** @description Maximum number of events to return in one page (`1..=500`, default `100`). */
+                    limit?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cursor-paginated response from `GET /v1/events`. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["EventsPage"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/characters": {
         parameters: {
             query?: never;
@@ -42,14 +211,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/combat": {
+    "/v1/self": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Get combat stance and engagement state */
+        /**
+         * Get local player vitals, pose, and status
+         * @description Returns current local player GUID, name, world position, outdoor map coordinates (when outdoors), heading, health/stamina/mana, pyreals, burden, combat mode, busy operation, confirmation, and navigation status.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SelfView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/sheet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get full character sheet
+         * @description Returns level, XP, attributes, vitals breakdown, skills, armor, resistances, vitae, and titles.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -64,7 +275,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["CombatView"];
+                        "application/json": components["schemas"]["CharacterSheetView"] | null;
                     };
                 };
             };
@@ -77,58 +288,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/command": {
+    "/v1/self/enchantments": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Execute a live automation or UI/HUD command
-         * @description Submits an `ApiCommand` wrapped in `{"command": {"kind": "...", ...}}` with an optional `wait` policy (`accepted` or `settled`). All errors return structured JSON `{"code", "message"}`.
+         * Get active enchantments
+         * @description Returns active buffs, debuffs, and enchantment layers on the local player.
          */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            /** @description Request envelope for `POST /v1/command`. */
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["CommandRequest"];
-                };
-            };
-            responses: {
-                /** @description Response returned by `POST /v1/command` and WS `command` requests. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["CommandResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/content/skills": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List static skill definitions */
         get: {
             parameters: {
                 query?: never;
@@ -143,7 +313,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SkillDefinitionView"][];
+                        "application/json": components["schemas"]["ResolvedEnchantments"] | null;
                     };
                 };
             };
@@ -156,7 +326,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/content/spell-components": {
+    "/v1/self/spells": {
         parameters: {
             query?: never;
             header?: never;
@@ -164,15 +334,48 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List or search the spell component catalog
-         * @description Maps formula component IDs to names, categories, and item template IDs (WCIDs) for restocking.
+         * Get known spells and cast target
+         * @description Returns known spell IDs and the active spell cast target GUID.
          */
         get: {
             parameters: {
-                query?: {
-                    /** @description Case-insensitive substring match on component name. */
-                    search?: string | null;
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Known spells and active cast target (`GET /v1/self/spells`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpellbookView"];
+                    };
                 };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/recalls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List available recall destinations */
+        get: {
+            parameters: {
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -184,7 +387,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SpellComponentView"][];
+                        "application/json": components["schemas"]["RecallDestination"][];
                     };
                 };
             };
@@ -197,7 +400,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/content/spells": {
+    "/v1/self/options": {
         parameters: {
             query?: never;
             header?: never;
@@ -205,37 +408,25 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Search static spell catalog
-         * @description Filter definitions by name, school, known spells, or comma-separated spell IDs. Request `include=effectiveComponents` for the active character's foci-aware formula and resolved item template IDs.
+         * Get server-stored character options
+         * @description Returns all server-stored CharacterOption flags (e.g. IgnoreFellowshipRequests, AutoRepeatAttacks).
          */
         get: {
             parameters: {
-                query?: {
-                    /** @description Restrict results to spells for which the character currently carries all effective components. */
-                    hasComponents?: boolean;
-                    /** @description Comma-separated decimal spell IDs. */
-                    ids?: string | null;
-                    /** @description Include the active character's effective ingredients. */
-                    include?: components["schemas"]["SpellInclude"] | null;
-                    /** @description When `true`, returns only spells known by the local character. */
-                    known?: boolean;
-                    /** @description Case-insensitive substring match on magic school name. */
-                    school?: string | null;
-                    /** @description Case-insensitive substring match on spell name. */
-                    search?: string | null;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
+                /** @description Server-stored character preference flags (`GET /v1/self/options`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SpellDefinitionView"][];
+                        "application/json": components["schemas"]["CharacterOptionsView"];
                     };
                 };
             };
@@ -248,7 +439,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/content/spells/{id}": {
+    "/v1/self/component-targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get saved component restock targets */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Saved targets for the active character, independent of vendor and catalog availability. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ComponentTargets"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/self/death-locations": {
         parameters: {
             query?: never;
             header?: never;
@@ -256,31 +483,25 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get a spell definition by ID
-         * @description Request `include=effectiveComponents` for the active character's resolved ingredients.
+         * Get recorded death locations
+         * @description Returns the last outdoor death location and recent death locations.
          */
         get: {
             parameters: {
-                query?: {
-                    /** @description Include the active character's effective ingredients. */
-                    include?: components["schemas"]["SpellInclude"] | null;
-                };
+                query?: never;
                 header?: never;
-                path: {
-                    /** @description Decimal spell ID. */
-                    id: number;
-                };
+                path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Static spell metadata from `SpellCatalog`. */
+                /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["SpellDefinitionView"];
+                        "application/json": components["schemas"]["DeathLocationsView"];
                     };
                 };
             };
@@ -307,6 +528,8 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
+                    /** @description Maximum distance in meters from the local player. */
+                    maxDistance?: number | null;
                     /**
                      * @description Comma-separated entity categories to include: `player`, `npc`, `vendor`, `monster`,
                      *      `weapon`, `apparel`, `container`, `item`, `consumable`, `money`, `key`, `writable`,
@@ -315,24 +538,22 @@ export interface paths {
                      *      a dedicated category and often appear under `door`, `item`, `static_object`, or `unknown`.
                      */
                     category?: string | null;
+                    /** @description Case-insensitive substring match against the entity name. */
+                    name?: string | null;
+                    /** @description Exact Weenie Class ID (WCID) filter. */
+                    wcid?: number | null;
                     /**
                      * @description Restrict results to entities directly contained inside this container GUID (e.g. a backpack
                      *      or `InventoryView.openWorldContainer`).
                      */
                     container?: components["schemas"]["Guid"] | null;
+                    /** @description Maximum number of nearest entities to return (results are sorted by ascending `distanceToSelf`). */
+                    limit?: number | null;
                     /**
                      * @description When `true`, attaches derived gameplay `facts` (including `blocksMovement`, `isOpen`, `isLocked`,
                      *      `useCapability`) to each returned `EntitySummary`, avoiding N+1 `entity-detail` round-trips.
                      */
                     includeFacts?: boolean;
-                    /** @description Maximum number of nearest entities to return (results are sorted by ascending `distanceToSelf`). */
-                    limit?: number | null;
-                    /** @description Maximum distance in meters from the local player. */
-                    maxDistance?: number | null;
-                    /** @description Case-insensitive substring match against the entity name. */
-                    name?: string | null;
-                    /** @description Exact Weenie Class ID (WCID) filter. */
-                    wcid?: number | null;
                     /**
                      * @description When `true`, restricts results to independent world-placed non-projectile entities
                      *      (`container == null && wielder == null`, excluding carried/wielded gear, parent-attached
@@ -416,6 +637,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get inventory containers and currency
+         * @description Returns pyreals, burden, carried containers with item GUIDs, open world container, and projectile supply.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["InventoryView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/equipment": {
         parameters: {
             query?: never;
@@ -454,45 +713,100 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/events": {
+    "/v1/combat": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Poll or long-poll semantic events
-         * @description Returns ordered events with `seq > since`, optionally filtered by comma-separated `topics` and long-polled up to `waitMs` (max 30000ms).
-         */
+        /** Get combat stance and engagement state */
         get: {
             parameters: {
-                query?: {
-                    /** @description Maximum number of events to return in one page (`1..=500`, default `100`). */
-                    limit?: number;
-                    /** @description Return events with `seq > since` (default `0`). */
-                    since?: number;
-                    /**
-                     * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
-                     *      Valid topics match `ApiEventTopic`.
-                     */
-                    topics?: string | null;
-                    /** @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`). */
-                    waitMs?: number;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Cursor-paginated response from `GET /v1/events`. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["EventsPage"];
+                        "application/json": components["schemas"]["CombatView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/trade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get active player-to-player trade state */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TradeView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vendor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get currently open vendor inventory and rates */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["VendorView"] | null;
                     };
                 };
             };
@@ -541,17 +855,14 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/hud/bars": {
+    "/v1/social": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get configured action bars and spell bar (h3d only)
-         * @description Returns a read-only snapshot of the active character's configured h3d action bars (item shortcuts, named equipment loadouts, chat macros) and spell bar tabs.
-         */
+        /** Get fellowship, allegiance, friends, squelch, and contracts */
         get: {
             parameters: {
                 query?: never;
@@ -561,13 +872,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
+                /** @description Combined social state (`GET /v1/social`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["HudBarsView"];
+                        "application/json": components["schemas"]["SocialView"];
                     };
                 };
             };
@@ -580,7 +891,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/hud/chat-rules": {
+    "/v1/selection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get currently selected entity GUID */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SelectionView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/hud/waypoint": {
         parameters: {
             query?: never;
             header?: never;
@@ -588,8 +935,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get active declarative chat-filter rules (h3d only)
-         * @description Returns all active non-expired declarative chat-filter rules mirrored by h3d (with ID, namespace, channels, matcher, action, and remaining TTL) plus the maximum rule capacity.
+         * Get active outdoor navigation waypoint (h3d only)
+         * @description Returns the active outdoor navigation waypoint shown on h3d's compass, minimap, and world map, or `null` when unset.
          */
         get: {
             parameters: {
@@ -600,13 +947,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
+                /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["HudChatRulesView"];
+                        "application/json": components["schemas"]["WaypointView"];
                     };
                 };
             };
@@ -697,7 +1044,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/hud/waypoint": {
+    "/v1/hud/bars": {
         parameters: {
             query?: never;
             header?: never;
@@ -705,8 +1052,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get active outdoor navigation waypoint (h3d only)
-         * @description Returns the active outdoor navigation waypoint shown on h3d's compass, minimap, and world map, or `null` when unset.
+         * Get configured action bars and spell bar (h3d only)
+         * @description Returns a read-only snapshot of the active character's configured h3d action bars (item shortcuts, named equipment loadouts, chat macros) and spell bar tabs.
          */
         get: {
             parameters: {
@@ -717,13 +1064,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
+                /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["WaypointView"];
+                        "application/json": components["schemas"]["HudBarsView"];
                     };
                 };
             };
@@ -736,7 +1083,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/info": {
+    "/v1/hud/chat-rules": {
         parameters: {
             query?: never;
             header?: never;
@@ -744,8 +1091,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get client capabilities and session metadata
-         * @description Returns API version, client kind, mounted capabilities, lifecycle state, character identity, pause state, and latest event sequence.
+         * Get active declarative chat-filter rules (h3d only)
+         * @description Returns all active non-expired declarative chat-filter rules mirrored by h3d (with ID, namespace, channels, matcher, action, and remaining TTL) plus the maximum rule capacity.
          */
         get: {
             parameters: {
@@ -756,13 +1103,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Top-level metadata returned by `GET /v1/info`. */
+                /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ApiInfo"];
+                        "application/json": components["schemas"]["HudChatRulesView"];
                     };
                 };
             };
@@ -775,7 +1122,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/inventory": {
+    "/v1/world/cells": {
         parameters: {
             query?: never;
             header?: never;
@@ -783,147 +1130,28 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get inventory containers and currency
-         * @description Returns pyreals, burden, carried containers with item GUIDs, open world container, and projectile supply.
+         * Get resident indoor cell-portal topology
+         * @description Returns the indoor EnvCell connectivity graph (origins, visibility lists, and landblock-space doorway portal polygons/centers) for the player's current landblock or an optional decimal `landblock` ID.
          */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock. */
+                    landblock?: number | null;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
+                /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["InventoryView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Evaluate a read-only world preview
-         * @description Synchronously evaluates item-use eligibility, salvage outcome, vendor trade totals, spell inspection + readiness, outdoor coordinate conversion, static raycasts, or sphere sweeps without mutating world state.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            /** @description Synchronous read-only world preview requests served by `POST /v1/preview`. */
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["ApiPreviewRequest"];
-                };
-            };
-            responses: {
-                /** @description Discriminated union of responses returned by `POST /v1/preview` and WS `preview` requests. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ApiPreviewResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/schema/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get one OpenAPI component schema by name
-         * @description Returns the single JSON Schema definition from `components.schemas[name]` (case-insensitive fallback) without downloading the full OpenAPI document.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
-                    name: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": unknown;
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/schemas": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List OpenAPI component schema names
-         * @description Returns the sorted list of schema names available under `GET /v1/schema/{name}`.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": string[];
+                        "application/json": components["schemas"]["WorldCellsView"];
                     };
                 };
             };
@@ -980,43 +1208,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/selection": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get currently selected entity GUID */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SelectionView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self": {
+    "/v1/content/spells": {
         parameters: {
             query?: never;
             header?: never;
@@ -1024,424 +1216,24 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get local player vitals, pose, and status
-         * @description Returns current local player GUID, name, world position, outdoor map coordinates (when outdoors), heading, health/stamina/mana, pyreals, burden, combat mode, busy operation, confirmation, and navigation status.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SelfView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/component-targets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get saved component restock targets */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Saved targets for the active character, independent of vendor and catalog availability. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ComponentTargets"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/death-locations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get recorded death locations
-         * @description Returns the last outdoor death location and recent death locations.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["DeathLocationsView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/enchantments": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get active enchantments
-         * @description Returns active buffs, debuffs, and enchantment layers on the local player.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ResolvedEnchantments"] | null;
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/options": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get server-stored character options
-         * @description Returns all server-stored CharacterOption flags (e.g. IgnoreFellowshipRequests, AutoRepeatAttacks).
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Server-stored character preference flags (`GET /v1/self/options`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["CharacterOptionsView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/recalls": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List available recall destinations */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["RecallDestination"][];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/sheet": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get full character sheet
-         * @description Returns level, XP, attributes, vitals breakdown, skills, armor, resistances, vitae, and titles.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["CharacterSheetView"] | null;
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/self/spells": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get known spells and cast target
-         * @description Returns known spell IDs and the active spell cast target GUID.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Known spells and active cast target (`GET /v1/self/spells`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SpellbookView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/social": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get fellowship, allegiance, friends, squelch, and contracts */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Combined social state (`GET /v1/social`). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["SocialView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/trade": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get active player-to-player trade state */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["TradeView"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/vendor": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get currently open vendor inventory and rates */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["VendorView"] | null;
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/world/cells": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get resident indoor cell-portal topology
-         * @description Returns the indoor EnvCell connectivity graph (origins, visibility lists, and landblock-space doorway portal polygons/centers) for the player's current landblock or an optional decimal `landblock` ID.
+         * Search static spell catalog
+         * @description Filter definitions by name, school, known spells, or comma-separated spell IDs. Request `include=effectiveComponents` for the active character's foci-aware formula and resolved item template IDs.
          */
         get: {
             parameters: {
                 query?: {
-                    /** @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock. */
-                    landblock?: number | null;
+                    /** @description Case-insensitive substring match on spell name. */
+                    search?: string | null;
+                    /** @description Case-insensitive substring match on magic school name. */
+                    school?: string | null;
+                    /** @description When `true`, returns only spells known by the local character. */
+                    known?: boolean;
+                    /** @description Restrict results to spells for which the character currently carries all effective components. */
+                    hasComponents?: boolean;
+                    /** @description Comma-separated decimal spell IDs. */
+                    ids?: string | null;
+                    /** @description Include the active character's effective ingredients. */
+                    include?: components["schemas"]["SpellInclude"] | null;
                 };
                 header?: never;
                 path?: never;
@@ -1449,19 +1241,227 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["WorldCellsView"];
+                        "application/json": components["schemas"]["SpellDefinitionView"][];
                     };
                 };
             };
         };
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/content/spells/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a spell definition by ID
+         * @description Request `include=effectiveComponents` for the active character's resolved ingredients.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Include the active character's effective ingredients. */
+                    include?: components["schemas"]["SpellInclude"] | null;
+                };
+                header?: never;
+                path: {
+                    /** @description Decimal spell ID. */
+                    id: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Static spell metadata from `SpellCatalog`. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpellDefinitionView"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/content/spell-components": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List or search the spell component catalog
+         * @description Maps formula component IDs to names, categories, and item template IDs (WCIDs) for restocking.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Case-insensitive substring match on component name. */
+                    search?: string | null;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SpellComponentView"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/content/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List static skill definitions */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SkillDefinitionView"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate a read-only world preview
+         * @description Synchronously evaluates item-use eligibility, salvage outcome, vendor trade totals, spell inspection + readiness, outdoor coordinate conversion, static raycasts, or sphere sweeps without mutating world state.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            /** @description Synchronous read-only world preview requests served by `POST /v1/preview`. */
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ApiPreviewRequest"];
+                };
+            };
+            responses: {
+                /** @description Discriminated union of responses returned by `POST /v1/preview` and WS `preview` requests. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ApiPreviewResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/command": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute a live automation or UI/HUD command
+         * @description Submits an `ApiCommand` wrapped in `{"command": {"kind": "...", ...}}` with an optional `wait` policy (`accepted` or `settled`). All errors return structured JSON `{"code", "message"}`.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            /** @description Request envelope for `POST /v1/command`. */
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CommandRequest"];
+                };
+            };
+            responses: {
+                /** @description Response returned by `POST /v1/command` and WS `command` requests. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CommandResponse"];
+                    };
+                };
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -1492,9 +1492,9 @@ export interface paths {
                 101: {
                     headers: {
                         connection?: "upgrade";
+                        upgrade?: "websocket";
                         "sec-websocket-key"?: string;
                         "sec-websocket-protocol"?: string;
-                        upgrade?: "websocket";
                         [name: string]: unknown;
                     };
                     content?: never;
@@ -1513,36 +1513,2006 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** @description The direct stat/property heading affected by a modifier. */
-        AffectedStat: {
+        /** @description Top-level metadata returned by `GET /v1/info`. */
+        ApiInfo: {
+            apiVersion: string;
+            /**
+             * @description Deterministic 16-hex-char fingerprint of the canonicalized OpenAPI 3.1 contract
+             *      (matches `GET /v1/openapi.json`'s `ETag`). Changes automatically whenever any route,
+             *      command, preview, event, or schema field changes.
+             */
+            schemaHash?: string | null;
+            client: string;
+            capabilities: string[];
+            /** @description Core movement composition policy (`"physical"` for 3D swept collision/jumps, `"navigation"` for reduced point-containment noclip). */
+            movementPolicy: components["schemas"]["MovementPolicyView"];
+            /** @description Coarse lifecycle phase string (`"in-world"`, `"portal-space"`, etc.), unified with discovery records. */
+            lifecycle: components["schemas"]["LifecyclePhase"];
+            /** @description Full tagged lifecycle payload carrying phase-specific metadata (e.g. character slots or portal cause). */
+            lifecycleDetail: components["schemas"]["LifecyclePhaseView"];
+            /** Format: uint64 */
+            worldGeneration: number;
+            worldName?: string | null;
+            accountName: string;
+            characterGuid?: components["schemas"]["Guid"] | null;
+            characterName?: string | null;
+            automationPaused: boolean;
+            /** @description Whether physical dynamic-entity obstruction (doors/creatures) is active for local movement. */
+            entityCollisionEnabled: boolean;
+            /** Format: uint64 */
+            latestEventSeq: number;
+        };
+        /** @description Core movement composition policy advertised by `GET /v1/info`. */
+        MovementPolicyView: "physical" | "navigation";
+        /**
+         * @description Coarse client lifecycle phase identifier shared identically across discovery records,
+         *      `GET /v1/info`, and settlement outcomes (`"in-world"`, `"portal-space"`, etc.).
+         * @enum {string}
+         */
+        LifecyclePhase: "connecting" | "authenticating" | "character-selection" | "entering-world" | "portal-space" | "in-world" | "logging-out" | "exiting";
+        /** @description Detailed client lifecycle state advertised in `ApiInfo.lifecycleDetail` and `lifecycle` events. */
+        LifecyclePhaseView: {
+            /** @constant */
+            kind: "connecting";
+        } | {
+            /** @constant */
+            kind: "authenticating";
+        } | {
             /** Format: uint32 */
-            key: number;
+            maxSlots: number;
+            characters: components["schemas"]["ClientCharacterSummary"][];
+            rejection?: string | null;
+            /** @constant */
+            kind: "character-selection";
+        } | {
+            characterGuid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "entering-world";
+        } | {
+            /** Format: uint64 */
+            worldGeneration: number;
+            cause: components["schemas"]["ClientWorldActivationCause"];
+            /** @constant */
+            kind: "portal-space";
+        } | {
+            /** @constant */
+            kind: "in-world";
+        } | {
+            /** @constant */
+            kind: "logging-out";
+        } | {
+            reason: string;
+            /** @constant */
+            kind: "exiting";
+        };
+        /** @description Existing-character identity needed by the first-cut selection screen. */
+        ClientCharacterSummary: {
+            /** @description Server-assigned character identity used for world entry. */
+            guid: components["schemas"]["Guid"];
+            /** @description Server-provided character name. */
+            name: string;
+            /**
+             * Format: uint32
+             * @description Stable ordinal in the server-provided character list.
+             */
+            slot: number;
+            /**
+             * Format: uint32
+             * @description Server deletion timestamp; zero denotes an active character.
+             */
+            deleteTime: number;
+        };
+        /** Format: uint32 */
+        Guid: number;
+        /**
+         * @description Replacement activation causes proven by the protocol/retail trace.
+         * @enum {string}
+         */
+        ClientWorldActivationCause: "initial-entry" | "teleport";
+        SchemaNamePath: {
+            /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
+            name: string;
+        };
+        EventsQuery: {
+            /**
+             * Format: uint64
+             * @description Return events with `seq > since` (default `0`).
+             * @default 0
+             */
+            since: number;
+            /**
+             * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
+             *      Valid topics match `ApiEventTopic`.
+             * @default null
+             */
+            topics: string | null;
+            /**
+             * Format: uint32
+             * @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`).
+             * @default 0
+             */
+            waitMs: number;
+            /**
+             * Format: uint
+             * @description Maximum number of events to return in one page (`1..=500`, default `100`).
+             * @default 100
+             */
+            limit: number;
+        };
+        /** @description Cursor-paginated response from `GET /v1/events`. */
+        EventsPage: {
+            events: components["schemas"]["ApiEventEnvelope"][];
+            /** Format: uint64 */
+            nextSeq: number;
+            /**
+             * Format: uint64
+             * @description Non-null when events older than the requested `since` cursor were evicted from the ring buffer.
+             */
+            droppedBefore?: number | null;
+        };
+        /** @description Ordered event envelope returned by `GET /v1/events` and pushed on `WS /v1/ws`. */
+        ApiEventEnvelope: {
+            /** Format: uint64 */
+            seq: number;
+            /** Format: uint64 */
+            timestampMs: number;
+            topic: components["schemas"]["ApiEventTopic"];
+            event: components["schemas"]["ApiEvent"];
+        };
+        /**
+         * @description Subscription topics for `GET /v1/events` and `WS /v1/ws`.
+         * @enum {string}
+         */
+        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "books" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "housing" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation" | "custom_opcodes";
+        /** @description Semantic event payload stored in the `seq`-indexed ring buffer and pushed to subscribers. */
+        ApiEvent: {
+            lifecycle: components["schemas"]["LifecyclePhaseView"];
+            /** @constant */
+            kind: "lifecycle-changed";
+        } | {
+            busy?: components["schemas"]["BusyOperationKind"] | null;
+            /** @constant */
+            kind: "busy-state-changed";
+        } | {
+            operation: components["schemas"]["BusyOperationKind"];
+            succeeded: boolean;
+            error?: string | null;
+            weenieError?: string | null;
+            timedOut: boolean;
+            /** @constant */
+            kind: "busy-operation-finished";
+        } | {
+            confirmation?: components["schemas"]["ConfirmationView"] | null;
+            /** @constant */
+            kind: "confirmation-changed";
+        } | {
+            /** @description Origin of the error notice: `"wire"`, `"weenie"`, `"client"`, `"container"`, or `"chat"`. */
+            source: string;
+            message: string;
+            weenieError?: string | null;
+            /** @description Associated item GUID when the error originated from `InventoryServerSaveFailed`. */
+            itemGuid?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "error-notice";
+        } | {
+            item: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "inventory-item-examined";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "world-container-closed";
+        } | {
+            /** @constant */
+            kind: "vitals-updated";
+        } | {
+            /** @constant */
+            kind: "enchantments-updated";
+        } | {
+            spellIds: number[];
+            /** @constant */
+            kind: "spellbook-updated";
+        } | {
+            /** @constant */
+            kind: "character-sheet-updated";
+        } | {
+            feedback: components["schemas"]["ProgressionFeedbackView"];
+            /** @constant */
+            kind: "progression-feedback";
+        } | {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            wcid?: number | null;
+            /** @constant */
+            kind: "entity-spawned";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "entity-despawned";
+        } | {
+            upserted: components["schemas"]["Guid"][];
+            removed: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "entity-facts-changed";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** Format: float */
+            healthFraction: number;
+            /** @constant */
+            kind: "entity-health-updated";
+        } | {
+            guid: components["schemas"]["Guid"];
+            factsOnly: boolean;
+            status: components["schemas"]["AppraisalStatus"];
+            reason?: string | null;
+            inspection?: components["schemas"]["ObjectInspectionView"] | null;
+            /** @constant */
+            kind: "appraisal-completed";
+        } | {
+            mode: string;
+            /** @constant */
+            kind: "combat-mode-updated";
+        } | {
+            detail: components["schemas"]["CombatFeedbackDetail"];
+            /** @constant */
+            kind: "combat-feedback";
+        } | {
+            state: components["schemas"]["ClientCombatControlState"];
+            target?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "combat-status-updated";
+        } | {
+            target?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "spell-cast-target-updated";
+        } | {
+            /** Format: uint32 */
+            sequence: number;
+            outcome: components["schemas"]["ItemUseCompletionView"];
+            /** @constant */
+            kind: "item-use-finished";
+        } | {
+            /** Format: uint32 */
+            sequence: number;
+            outcome: components["schemas"]["SalvageSubmitOutcomeView"];
+            /** @constant */
+            kind: "salvage-submitted";
+        } | {
+            outcome: components["schemas"]["AutoMergeOutcome"];
+            /** @constant */
+            kind: "auto-merge-finished";
+        } | {
+            trade: components["schemas"]["TradeView"];
+            /** @constant */
+            kind: "trade-updated";
+        } | {
+            vendor?: components["schemas"]["VendorView"] | null;
+            /** @constant */
+            kind: "vendor-updated";
+        } | {
+            result: components["schemas"]["VendorTradeResultView"];
+            /** @constant */
+            kind: "vendor-trade-finished";
+        } | {
+            housing: components["schemas"]["HousingView"];
+            /** @constant */
+            kind: "housing-updated";
+        } | {
+            crystal: components["schemas"]["HousingCrystalView"];
+            /** @constant */
+            kind: "housing-crystal-opened";
+        } | {
+            result: components["schemas"]["HousingPaymentResultView"];
+            /** @constant */
+            kind: "housing-payment-finished";
+        } | {
+            result: components["schemas"]["HousingManagementResult"];
+            /** @constant */
+            kind: "housing-management-finished";
+        } | {
+            channel: string;
+            speaker?: components["schemas"]["EventSpeaker"] | null;
+            message: string;
+            /**
+             * Format: uint32
+             * @description Raw retail/custom `ChatMessageType` numeric ID when originating from a typed server
+             *      text message.
+             */
+            chatTypeId?: number | null;
+            /** @constant */
+            kind: "chat";
+        } | {
+            speaker: components["schemas"]["EventSpeaker"];
+            message: string;
+            /** @constant */
+            kind: "tell";
+        } | {
+            channel: components["schemas"]["ChatChannelKind"];
+            speaker: components["schemas"]["EventSpeaker"];
+            message: string;
+            /** @constant */
+            kind: "channel-message";
+        } | {
+            section: string;
+            /** @constant */
+            kind: "social-updated";
+        } | {
+            finished: components["schemas"]["LocalNavigationFinished"];
+            /** @constant */
+            kind: "navigation-finished";
+        } | {
+            finished: components["schemas"]["TargetedJumpFinished"];
+            /** @constant */
+            kind: "jump-finished";
+        } | {
+            /** Format: uint16 */
+            sequence: number;
+            /** @constant */
+            kind: "teleport-started";
+        } | {
+            guid: components["schemas"]["Guid"];
+            position: components["schemas"]["WorldPosition"];
+            /** @constant */
+            kind: "forced-reposition";
+        } | {
+            guid?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "selection-changed";
+        } | {
+            waypoint?: components["schemas"]["HudWaypointView"] | null;
+            /** @constant */
+            kind: "waypoint-changed";
+        } | {
+            status?: components["schemas"]["HudStatusPanel"] | null;
+            /** @constant */
+            kind: "status-changed";
+        } | {
+            paused: boolean;
+            /** @constant */
+            kind: "automation-paused-changed";
+        } | {
+            text: string;
+            /** @constant */
+            kind: "user-message";
+        } | {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            book: components["schemas"]["BookView"];
+            /** @constant */
+            kind: "book-opened";
+        } | {
+            guid: components["schemas"]["Guid"];
+            book: components["schemas"]["BookView"];
+            /** @constant */
+            kind: "book-page-updated";
+        } | {
+            guid: components["schemas"]["Guid"];
+            owner: components["schemas"]["Guid"];
+            cause: components["schemas"]["SummonEndCause"];
+            /** @constant */
+            kind: "summon-ended";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            soundId: number;
+            /** Format: float */
+            volume: number;
+            /** @constant */
+            kind: "sound-cue";
+        } | {
+            envelope: components["schemas"]["IncomingCustomOpcodeKind"];
+            /** Format: uint32 */
+            opcode: number;
+            dataBase64: string;
+            /** @constant */
+            kind: "custom-opcode";
+        };
+        BusyOperationKind: ("use" | "use-with-target" | "spell-cast" | "buy" | "sell") | "housing-purchase" | "housing-maintenance" | "housing-management" | "recall";
+        /** @description Active server confirmation dialog requiring explicit acceptance or denial. */
+        ConfirmationView: {
+            /** Format: uint64 */
+            requestId: number;
+            confirmationType: components["schemas"]["ConfirmationType"];
+            /** Format: uint32 */
+            context: number;
+            text: string;
+        };
+        /** @enum {string} */
+        ConfirmationType: "Undefined" | "SwearAllegiance" | "AlterSkill" | "AlterAttribute" | "Fellowship" | "CraftInteraction" | "Augmentation" | "YesNo";
+        /** @description Local progression dispatch/rejection feedback emitted on `character_sheet`. */
+        ProgressionFeedbackView: {
+            target: components["schemas"]["StatTargetView"];
+            /** @constant */
+            kind: "submitted";
+        } | {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        } | {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            message: string;
+            /** @constant */
+            kind: "dispatch-failed";
+        };
+        /** @description Stat target currently awaiting an authoritative progression change (`CharacterSheetView.guardedTargets`). */
+        StatTargetView: {
+            attribute: components["schemas"]["AttributeType"];
             /** @constant */
             kind: "attribute";
         } | {
-            /** Format: uint32 */
-            key: number;
+            vital: components["schemas"]["VitalType"];
             /** @constant */
             kind: "vital";
         } | {
-            /** Format: uint32 */
-            key: number;
+            skill: components["schemas"]["SkillType"];
             /** @constant */
             kind: "skill";
+        };
+        /** @enum {string} */
+        AttributeType: "StrengthAttr" | "EnduranceAttr" | "QuicknessAttr" | "CoordinationAttr" | "FocusAttr" | "SelfAttr";
+        /** @enum {string} */
+        VitalType: "Health" | "Stamina" | "Mana";
+        /** @enum {string} */
+        SkillType: "Axe" | "Bow" | "Crossbow" | "Dagger" | "Mace" | "MeleeDefense" | "MissileDefense" | "Sling" | "Spear" | "Staff" | "Sword" | "ThrownWeapon" | "UnarmedCombat" | "ArcaneLore" | "MagicDefense" | "ManaConversion" | "Spellcraft" | "ItemTinkering" | "AssessPerson" | "Deception" | "Healing" | "Jump" | "Lockpick" | "Run" | "Awareness" | "ArmsAndArmorRepair" | "AssessCreature" | "WeaponTinkering" | "ArmorTinkering" | "MagicItemTinkering" | "CreatureEnchantment" | "ItemEnchantment" | "LifeMagic" | "WarMagic" | "Leadership" | "Loyalty" | "Fletching" | "Alchemy" | "Cooking" | "Salvaging" | "TwoHandedCombat" | "Gearcraft" | "VoidMagic" | "HeavyWeapons" | "LightWeapons" | "FinesseWeapons" | "MissileWeapons" | "Shield" | "DualWield" | "Recklessness" | "SneakAttack" | "DirtyFighting" | "Challenge" | "Summoning";
+        /** @description Character advancement intent accepted by `POST /v1/command` (`progression`) and `POST /v1/preview` (`progression`). */
+        ProgressionCommandSpec: {
+            target: components["schemas"]["StatTargetView"];
+            /**
+             * Format: uint32
+             * @default 1
+             */
+            ranks: number;
+            /** @constant */
+            kind: "raise";
         } | {
-            key: components["schemas"]["ResistanceStat"];
+            target: components["schemas"]["StatTargetView"];
+            /** @constant */
+            kind: "raise-max";
+        } | {
+            skill: components["schemas"]["SkillType"];
+            /** @constant */
+            kind: "train";
+        };
+        /** @description Flattened outcome status of an appraisal (`request-appraisal` / `AppraisalCompleted`). */
+        AppraisalStatus: "facts-only" | "ready" | "rejected" | "missing" | "unavailable";
+        /**
+         * @description Flattened object appraisal payload returned on `request-appraisal` / `AppraisalCompleted`.
+         *
+         *      Unlike internal `ObjectInspection` (which double-nests `details.details`), this surface places
+         *      `kind` alongside a single `details` object and enriches `weapon.damageTypes` and
+         *      `artwork.itemTypes` with decoded kebab-case flag names.
+         */
+        ObjectInspectionView: {
+            description?: string | null;
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            level?: number | null;
+            kind: components["schemas"]["InspectionSubjectKind"];
+            details: unknown;
+        };
+        /**
+         * @description Subject classification of a flattened `ObjectInspectionView`.
+         * @enum {string}
+         */
+        InspectionSubjectKind: "item" | "creature";
+        /** @description Typed combat feedback payload emitted by `ApiEvent::CombatFeedback`. */
+        CombatFeedbackDetail: {
+            /** @description Semantic outcome normalized by core from ACE's wire `AttackDone` + preceding errors. */
+            outcome: components["schemas"]["AttackDoneOutcomeView"];
+            /** @description Resolved `WeenieError` name when `outcome` is `interrupted` or `failed`; `null` on clean completions. */
+            error?: string | null;
+            /** @description True for `repeat-ready` and `sequence-ended`; false only for genuine interruptions/failures. */
+            ok: boolean;
+            /** @constant */
+            kind: "attack-done";
+        } | {
+            /** @constant */
+            kind: "attack-commenced";
+        } | {
+            defenderName: string;
+            damageType: string;
+            /** Format: double */
+            healthPercent: number;
+            /** Format: uint32 */
+            damage: number;
+            criticalHit: boolean;
+            /** @constant */
+            kind: "attacker-notification";
+        } | {
+            attackerName: string;
+            damageType: string;
+            /** Format: double */
+            healthPercent: number;
+            /** Format: uint32 */
+            damage: number;
+            damageLocation: string;
+            criticalHit: boolean;
+            /** @constant */
+            kind: "defender-notification";
+        } | {
+            defenderName: string;
+            /** @constant */
+            kind: "evasion-attacker";
+        } | {
+            attackerName: string;
+            /** @constant */
+            kind: "evasion-defender";
+        } | {
+            deathMessage: string;
+            /** @constant */
+            kind: "victim-notification";
+        } | {
+            deathMessage: string;
+            /** @constant */
+            kind: "killer-notification";
+        } | {
+            deathMessage: string;
+            victimId: components["schemas"]["Guid"];
+            killerId: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "player-killed";
+        } | {
+            /** Format: uint32 */
+            amount: number;
+            criticalHit: boolean;
+            message: string;
+            /** @constant */
+            kind: "spell-damage";
+        } | {
+            selfResisted: boolean;
+            message: string;
+            /** @constant */
+            kind: "spell-resisted";
+        };
+        /** @description Resolved semantic classification of a server `AttackDone` event. */
+        AttackDoneOutcomeView: "repeat-ready" | "sequence-ended" | "interrupted" | "failed";
+        /**
+         * @description Coarse lifecycle exposed to presentation without leaking reducer bookkeeping.
+         * @enum {string}
+         */
+        ClientCombatControlState: "idle" | "charging" | "waiting-for-readiness" | "active" | "retiring";
+        /**
+         * @description Terminal `UseDone` status for a guarded `use-item` command.
+         *
+         *      Note: in Asheron's Call, crafting recipe mismatches and failed skill rolls complete with
+         *      `weenieError: null` and communicate their result via crafting chat messages and item spawns.
+         */
+        ItemUseCompletionView: {
+            /** @description Protocol refusal variant name when `UseDone` carried a non-`None` `WeenieError`; omitted when `None`. */
+            weenieError?: string | null;
+            /** @description Human-readable error message when `weenieError` is present; omitted otherwise. */
+            errorMessage?: string | null;
+            /** @constant */
+            kind: "completed";
+        } | {
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        } | {
+            /** @constant */
+            kind: "timed-out";
+        } | {
+            /** @constant */
+            kind: "aborted";
+        };
+        /** @description Typed dispatch outcome emitted by `ApiEvent::SalvageSubmitted`. */
+        SalvageSubmitOutcomeView: {
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        } | {
+            evaluation: components["schemas"]["SalvagePreview"];
+            /** @constant */
+            kind: "changed";
+        } | {
+            /** @constant */
+            kind: "dispatched";
+        };
+        /** @description Result of `ApiPreviewRequest::Salvage`. */
+        SalvagePreview: {
+            tool: components["schemas"]["Guid"];
+            bags: components["schemas"]["SalvagePreviewBagView"][];
+            /** @constant */
+            kind: "ready";
+        } | {
+            tool: components["schemas"]["Guid"];
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "pending-details";
+        } | {
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        };
+        /** @description One estimated salvage bag produced by `ApiPreviewRequest::Salvage`. */
+        SalvagePreviewBagView: {
+            materialType: string;
+            /** Format: uint32 */
+            units: number;
+            /** Format: double */
+            workmanship: number;
+        };
+        /** @description Settlement outcome of `auto-merge-container`. */
+        AutoMergeOutcome: {
+            status: components["schemas"]["AutoMergeStatus"];
+            /** Format: uint32 */
+            slotsFreed: number;
+            /** @description Present when `status == "completed"`; distinguishes a no-op from transfers freeing zero slots. */
+            changed?: boolean | null;
+            /** @description Present when `status` is `"rejected"` or `"stopped"`. */
+            reason?: string | null;
+            /**
+             * @description Surviving stacks whose quantity changed during this merge (`settled` command response).
+             * @default []
+             */
+            updatedItems: components["schemas"]["InventoryItemDeltaView"][];
+            /**
+             * @description Merged source stacks removed from inventory during this merge (`settled` command response).
+             * @default []
+             */
+            removedItems: components["schemas"]["RemovedInventoryItemView"][];
+        };
+        /**
+         * @description Terminal status of `auto-merge-container` / `ApiEvent::AutoMergeFinished`.
+         * @enum {string}
+         */
+        AutoMergeStatus: "completed" | "rejected" | "stopped";
+        /** @description Carried item whose stack count, name, or container changed during a `use-item` command. */
+        InventoryItemDeltaView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            wcid?: number | null;
+            container: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            previousStackCount?: number | null;
+            /** Format: uint32 */
+            stackCount?: number | null;
+        };
+        /** @description Carried item consumed or removed from inventory during a `use-item` command. */
+        RemovedInventoryItemView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            wcid?: number | null;
+            container: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            previousStackCount?: number | null;
+        };
+        /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
+        TradeView: {
+            /** @description Active trade session, or `null` when no trade window is open. */
+            trade?: components["schemas"]["TradeSessionView"] | null;
+            /** @description Offered item GUIDs still awaiting server acknowledgment. */
+            pendingItems: components["schemas"]["Guid"][];
+        };
+        /** @description Active player-to-player trade negotiation state. */
+        TradeSessionView: {
+            /**
+             * Format: uint32
+             * @description Monotonic client revision required by `trade` `add` and `accept` actions.
+             */
+            revision: number;
+            initiatorGuid: components["schemas"]["Guid"];
+            partnerGuid: components["schemas"]["Guid"];
+            selfSide: components["schemas"]["TradeSideView"];
+            partnerSide: components["schemas"]["TradeSideView"];
+        };
+        /** @description One participant's side of an active player-to-player trade window. */
+        TradeSideView: {
+            guid: components["schemas"]["Guid"];
+            accepted: boolean;
+            items: components["schemas"]["Guid"][];
+        };
+        /** @description Open vendor inventory and pricing parameters (`GET /v1/vendor` and `VendorUpdated` events). */
+        VendorView: {
+            vendorGuid: components["schemas"]["Guid"];
+            /** Format: float */
+            buyMultiplier: number;
+            /** Format: float */
+            sellMultiplier: number;
+            /** Format: uint32 */
+            merchandiseItemTypes: number;
+            valueLimits: components["schemas"]["VendorValueLimitsView"];
+            /** Format: uint32 */
+            alternateCurrencyWcid: number;
+            /** Format: uint32 */
+            alternateCurrencyAmount: number;
+            alternateCurrencyName: string;
+            items: components["schemas"]["VendorItemView"][];
+        };
+        /** @description Inclusive per-unit value bounds accepted by a vendor when buying from the player. */
+        VendorValueLimitsView: {
+            /** Format: uint32 */
+            minimum?: number | null;
+            /** Format: uint32 */
+            maximum?: number | null;
+        };
+        /** @description Agent-friendly summary of one item stocked by an open vendor. */
+        VendorItemView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            wcid: number;
+            category: string;
+            /**
+             * Format: uint32
+             * @description Intrinsic per-unit value (pyreals or alternate currency base).
+             */
+            value: number;
+            /**
+             * Format: uint32
+             * @description Quoted purchase price for 1 unit under the vendor's buy multiplier, when calculable.
+             */
+            unitBuyPrice?: number | null;
+            /** Format: uint32 */
+            stackCount: number;
+            /** Format: uint32 */
+            maxStackSize?: number | null;
+            /**
+             * Format: uint32
+             * @description Remaining vendor supply (`None` means unlimited stock).
+             */
+            vendorSupply?: number | null;
+        };
+        /** @description Typed settlement result of `vendor-trade` / `ApiEvent::VendorTradeFinished`. */
+        VendorTradeResultView: {
+            /** Format: uint32 */
+            sequence: number;
+            vendor: components["schemas"]["Guid"];
+            sold: components["schemas"]["Guid"][];
+            saleIssue?: string | null;
+            outcome: components["schemas"]["VendorTradeOutcomeView"];
+        };
+        /** @description Terminal phase verdict on `VendorTradeResultView`. */
+        VendorTradeOutcomeView: {
+            /** @constant */
+            kind: "completed";
+        } | {
+            phase: components["schemas"]["VendorTradePhaseView"];
+            message: string;
+            /** @constant */
+            kind: "failed";
+        };
+        /**
+         * @description Phase at which a vendor trade failed.
+         * @enum {string}
+         */
+        VendorTradePhaseView: "selling" | "buying";
+        /** @description Complete housing snapshot returned by `GET /v1/housing` and `ApiEvent::HousingUpdated`. */
+        HousingView: {
+            home: components["schemas"]["HomeKnowledge"];
+            refreshing: boolean;
+            crystal?: components["schemas"]["HousingCrystalView"] | null;
+            pendingPayment?: components["schemas"]["HousingPendingPayment"] | null;
+            pendingManagement?: components["schemas"]["HousingPendingManagementView"] | null;
+            access: components["schemas"]["HousingAccessSnapshot"];
+            search: components["schemas"]["HousingSearchSnapshot"];
+        };
+        /** @description Effective-home query knowledge. Unqueried is distinct from an authoritative absence. */
+        HomeKnowledge: {
+            /** @constant */
+            kind: "unqueried";
+        } | {
+            /** @constant */
+            kind: "none";
+        } | {
+            /** @description Current authoritative home data and derived maintenance facts. */
+            home: components["schemas"]["HousingHome"];
+            /** @constant */
+            kind: "owned";
+        };
+        /** @description Own-home information; the wire contract does not disclose its owner or dwelling ID. */
+        HousingHome: {
+            /**
+             * Format: uint32
+             * @description Raw house type, retaining unknown types without inventing maintenance rules.
+             */
+            houseType: number;
+            /**
+             * Format: uint32
+             * @description Known landscape purchase date; ACE does not set apartment purchase dates.
+             */
+            boughtAt?: number | null;
+            /** @description Maintenance exemption disclosed by the effective-home query. */
+            maintenanceFree: boolean;
+            /** @description Historical purchase requirements. */
+            buy: components["schemas"]["HousingRequirement"][];
+            /** @description Current-period maintenance requirements. */
+            rent: components["schemas"]["HousingRequirement"][];
+            /** @description True when every maintenance requirement has been satisfied. */
+            maintenancePaid: boolean;
+            /** @description Exact home position, also retained for apartments without map presentation. */
+            position: components["schemas"]["WorldPosition"];
+            /** @description Known maintenance timing, absent for unknown house types. */
+            period?: components["schemas"]["HousingMaintenancePeriod"] | null;
+        };
+        /** @description Validated requirement and its single authoritative remaining-payment calculation. */
+        HousingRequirement: {
+            /**
+             * Format: uint32
+             * @description Required item template; pyreal requirements can accept trade notes.
+             */
+            wcid: number;
+            /** @description Singular display name disclosed by the server. */
+            name: string;
+            /** @description Plural display name disclosed by the server. */
+            pluralName: string;
+            /**
+             * Format: uint32
+             * @description Total amount required for this period or purchase.
+             */
+            required: number;
+            /**
+             * Format: uint32
+             * @description Amount the server has credited, including contributions by other players.
+             */
+            paid: number;
+            /**
+             * Format: uint32
+             * @description Outstanding amount, capped at zero when the server credits excess payment.
+             */
+            remaining: number;
+        };
+        WorldPosition: {
+            landblockId: components["schemas"]["Guid"];
+            coords: components["schemas"]["Vector3"];
+            /**
+             * @default {
+             *       "w": 1,
+             *       "x": 0,
+             *       "y": 0,
+             *       "z": 0
+             *     }
+             */
+            rotation: components["schemas"]["Quaternion"];
+        };
+        Vector3: {
+            /** Format: float */
+            x: number;
+            /** Format: float */
+            y: number;
+            /** Format: float */
+            z: number;
+        };
+        Quaternion: {
+            /** Format: float */
+            w: number;
+            /** Format: float */
+            x: number;
+            /** Format: float */
+            y: number;
+            /** Format: float */
+            z: number;
+        };
+        /** @description Current maintenance interval and next deadline, calculated at the world boundary. */
+        HousingMaintenancePeriod: {
+            /**
+             * Format: uint32
+             * @description Beginning of the server's current period, in Unix seconds.
+             */
+            start: number;
+            /**
+             * Format: uint64
+             * @description End of the current period, in Unix seconds.
+             */
+            end: number;
+            /**
+             * Format: uint64
+             * @description Next due date; no date is due while maintenance is explicitly free.
+             */
+            nextDue?: number | null;
+        };
+        /** @description Crystal facts with the core-owned account relationship already resolved. */
+        HousingCrystalView: {
+            /** @description Accepted authoritative profile and payment requirements. */
+            crystal: components["schemas"]["HousingCrystal"];
+            /** @description Account relationship, independent of server-specific action eligibility. */
+            ownership: components["schemas"]["HousingOwnership"];
+        };
+        /** @description One crystal's authoritative profile; account relationship is classified in core. */
+        HousingCrystal: {
+            /** @description Crystal object used for wire payment actions. */
+            crystal: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @description Authored dwelling ID, distinct from the crystal object identity.
+             */
+            dwellingId: number;
+            /** @description Owning character, or Guid::NULL when available. */
+            owner: components["schemas"]["Guid"];
+            /** @description Display name of the owner, without inferring account identity. */
+            ownerName: string;
+            /** @description Whether the server allows transactions at this dwelling. */
+            active: boolean;
+            /** @description Whether purchase requires a monarch. */
+            requiresMonarch: boolean;
+            /**
+             * Format: uint32
+             * @description Raw house type, retaining unknown values.
+             */
+            houseType: number;
+            /** @description Maintenance exemption disclosed by the crystal profile. */
+            maintenanceFree: boolean;
+            /** @description All maintenance requirements have been credited in this accepted profile. */
+            maintenancePaid: boolean;
+            /**
+             * Format: int32
+             * @description Minimum purchase level; -1 is the wire's unbounded sentinel.
+             */
+            minLevel: number;
+            /**
+             * Format: int32
+             * @description Maximum purchase level; -1 is the wire's unbounded sentinel.
+             */
+            maxLevel: number;
+            /**
+             * Format: int32
+             * @description Minimum purchase allegiance rank; -1 is unbounded.
+             */
+            minAllegianceRank: number;
+            /**
+             * Format: int32
+             * @description Maximum purchase allegiance rank; -1 is unbounded.
+             */
+            maxAllegianceRank: number;
+            /** @description Validated purchase requirements with derived remaining amounts. */
+            buy: components["schemas"]["HousingRequirement"][];
+            /** @description Validated maintenance requirements with derived remaining amounts. */
+            rent: components["schemas"]["HousingRequirement"][];
+        };
+        /** @description Relationship to a crystal owner; this does not grant management permissions. */
+        HousingOwnership: "available" | "character" | "account" | "other";
+        /** @description Replacement-state admission survives HUD dismissal and subscriber recovery. */
+        HousingPendingPayment: {
+            /**
+             * Format: uint32
+             * @description Correlation retained when a frontend replaces its local draft state.
+             */
+            sequence: number;
+            /** @description Interaction owning the submitted payment. */
+            crystal: components["schemas"]["Guid"];
+            /** @description Submitted action shown while inventory mutation remains locked. */
+            purpose: components["schemas"]["HousingPaymentPurpose"];
+        };
+        /** @description Which accepted crystal requirements the draft contributes toward. */
+        HousingPaymentPurpose: "purchase" | "maintenance";
+        /** @description Active in-flight housing administrative request (`HousingView.pendingManagement`). */
+        HousingPendingManagementView: {
+            /** Format: uint32 */
+            sequence: number;
+            /** Format: uint64 */
+            generation: number;
+            operation: components["schemas"]["HousingManagementActionSpec"];
+        };
+        /** @description Administrative action targeting the active character's effective home (`housing` `manage`). */
+        HousingManagementActionSpec: {
+            name: string;
+            /** @constant */
+            kind: "add-guest";
+        } | {
+            name: string;
+            /** @constant */
+            kind: "remove-guest";
+        } | {
+            name: string;
+            allowed: boolean;
+            /** @constant */
+            kind: "storage";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "public-entry";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "allegiance-entry";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "allegiance-storage";
+        } | {
+            /** @constant */
+            kind: "remove-all-guests";
+        } | {
+            /** @constant */
+            kind: "add-all-storage";
+        } | {
+            /** @constant */
+            kind: "remove-all-storage";
+        } | {
+            name: string;
+            /** @constant */
+            kind: "boot-guest";
+        } | {
+            /** @constant */
+            kind: "boot-everyone";
+        } | {
+            enabled: boolean;
+            /** @constant */
+            kind: "hooks";
+        } | {
+            /** @constant */
+            kind: "abandon";
+        };
+        /** @description Access replacement state is independent of tab lifetime and query dispatch. */
+        HousingAccessSnapshot: {
+            /**
+             * Format: uint64
+             * @description Local effective-home epoch guards administrative requests against stale reviewed facts.
+             */
+            generation: number;
+            /** @description Last accepted records, absent until queried or after home invalidation. */
+            records?: components["schemas"]["HousingAccessRecords"] | null;
+            /** @description Covers initialization, scheduled delays, and outstanding permission replies. */
+            refreshing: boolean;
+        };
+        /** @description Retained permission facts do not establish which account character may administer them. */
+        HousingAccessRecords: {
+            /** @description Public entry, distinct from storage permission. */
+            publicEntry: boolean;
+            /** @description Named guest entries; hash bucket metadata has no game permission meaning. */
+            guests: components["schemas"]["HousingGuestAccess"][];
+            /** @description Absent when an older wire format did not disclose allegiance rules. */
+            allegiance?: components["schemas"]["HousingAllegianceAccess"] | null;
+            /** @description Account roommates, excluding the owner; absent when not disclosed by that wire version. */
+            roommates?: components["schemas"]["Guid"][] | null;
+        };
+        /** @description Named entry permission and optional storage grant, independent of nearby occupants. */
+        HousingGuestAccess: {
+            /** @description Permitted character, not the house owner. */
+            character: components["schemas"]["Guid"];
+            /** @description Server-provided name accepted by guest/storage/boot actions. */
+            name: string;
+            /** @description This named guest can also use storage. */
+            storageAllowed: boolean;
+        };
+        /** @description Versioned HAR provides these facts; legacy records leave the whole disclosure absent. */
+        HousingAllegianceAccess: {
+            /** @description Server-disclosed monarch; this is not the effective-home owner. */
+            monarch: components["schemas"]["Guid"];
+            /** @description Storage permission also implies entry, per server access flag construction. */
+            entryAllowed: boolean;
+            /** @description Allegiance storage permission is explicitly disclosed. */
+            storageAllowed: boolean;
+        };
+        /** @description Search results and pending type survive subscriber replacement without a window replay. */
+        HousingSearchSnapshot: {
+            /** @description Most recently accepted areas with their explicitly disclosed house type. */
+            results?: components["schemas"]["HousingSearchResults"] | null;
+            /**
+             * Format: uint32
+             * @description Current query type, distinct from the retained result's type.
+             */
+            pendingType?: number | null;
+        };
+        /** @description Available locations describe areas; the server's total counts individual houses. */
+        HousingSearchResults: {
+            /**
+             * Format: uint32
+             * @description Raw searched HouseType, including unsupported future types as retained knowledge.
+             */
+            houseType: number;
+            /** @description Distinct location cells in server order, never precise crystal identities. */
+            areas: components["schemas"]["Guid"][];
+            /**
+             * Format: uint32
+             * @description Number of available houses, independent of area count.
+             */
+            totalAvailable: number;
+        };
+        /**
+         * @description Correlated settlement receipt for `housing` `pay` (`ApiEvent::HousingPaymentFinished`),
+         *      redacting core's internal UI toast-ownership flag.
+         */
+        HousingPaymentResultView: {
+            /** Format: uint32 */
+            sequence: number;
+            crystal: components["schemas"]["Guid"];
+            outcome: components["schemas"]["HousingPaymentOutcome"];
+        };
+        /** @description Authoritative fulfillment differs from local dispatch and ordinary UseDone. */
+        HousingPaymentOutcome: {
+            /** @constant */
+            kind: "completed";
+        } | {
+            /** @description Feedback describing incomplete evidence. */
+            reason: string;
+            /** @constant */
+            kind: "partial";
+        } | {
+            /** @description Specific refusal shown through existing feedback. */
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        } | {
+            /** @description Explain uncertainty without claiming the server cancelled. */
+            reason: string;
+            /** @constant */
+            kind: "unresolved";
+        };
+        /** @description Terminal outcome stays correlated independently of panel lifetime. */
+        HousingManagementResult: {
+            /**
+             * Format: uint32
+             * @description Matches the submitted local sequence.
+             */
+            sequence: number;
+            /**
+             * Format: uint64
+             * @description Matches its reviewed home epoch.
+             */
+            generation: number;
+            /** @description Exact terminal evidence classification. */
+            outcome: components["schemas"]["HousingManagementOutcome"];
+        };
+        /** @description Distinguish confirmed abandonment from dispatched requests and local uncertainty. */
+        HousingManagementOutcome: {
+            /** @constant */
+            kind: "confirmed";
+        } | {
+            /** @constant */
+            kind: "requested";
+        } | {
+            /** @description One admission or server refusal reason. */
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        } | {
+            /** @description Missing/contradictory evidence that prevents confirmation. */
+            reason: string;
+            /** @constant */
+            kind: "unresolved";
+        };
+        /** @description Speaker identity attached to chat/tell/emote events. */
+        EventSpeaker: {
+            name: string;
+            kind: components["schemas"]["ChatSpeakerKind"];
+            replyTarget?: components["schemas"]["ChatTellTarget"] | null;
+        };
+        /**
+         * @description Authoritative speaker category derived from the protocol sender GUID when available.
+         * @enum {string}
+         */
+        ChatSpeakerKind: "player" | "non-player" | "unknown";
+        /** @description Address carried by a tell intent; NPC identity must survive selection changes and replies. */
+        ChatTellTarget: {
+            name: string;
+            /** @constant */
+            kind: "player";
+        } | {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** @constant */
+            kind: "npc";
+        };
+        ChatChannelKind: ("fellowship" | "allegiance" | "vassals" | "patron" | "monarch" | "co-vassals" | "general" | "trade" | "lfg" | "roleplay" | "society" | "society-eldrytch-web" | "society-radiant-blood" | "olthoi" | "unknown") | "fellowship-broadcast" | "allegiance-broadcast" | "society-celestial-hand";
+        /** @description Event payload published when local steering concludes. */
+        LocalNavigationFinished: {
+            /** Format: uint64 */
+            correlationId: number;
+            outcome: components["schemas"]["LocalNavigationOutcome"];
+            /**
+             * @description Cold-path obstruction diagnosis populated when `outcome` is `stuck` and a collision scene
+             *      is available; omitted for all other outcomes.
+             */
+            stuckDetail?: components["schemas"]["LocalNavigationStuckDetail"] | null;
+            /**
+             * @description Cold-path `Navigation` (`PositionOnly`) stall diagnosis populated when `outcome` is `stuck`
+             *      or `timed-out` under reduced point-containment movement; omitted otherwise.
+             */
+            navigationDetail?: components["schemas"]["NavigationStallDetail"] | null;
+        };
+        /**
+         * @description Terminal outcome emitted once when a local steering operation ends.
+         * @enum {string}
+         */
+        LocalNavigationOutcome: "arrived" | "stuck" | "target-lost" | "timed-out" | "cancelled" | "superseded" | "interrupted-by-user" | "interrupted-by-server" | "teleported";
+        /** @description Cold-path obstruction diagnosis attached to `LocalNavigationFinished` on `Stuck`. */
+        LocalNavigationStuckDetail: {
+            /** @description Primary obstruction category along the player's attempted heading. */
+            reason: components["schemas"]["ForwardObstructionKind"];
+            /** @description Outward surface normal of the obstructing geometry or slope, when available. */
+            normal?: components["schemas"]["Vector3"] | null;
+            /** @description Solid entity obstructing forward travel (e.g. closed door or blocking creature), when applicable. */
+            blockingEntity?: components["schemas"]["Guid"] | null;
+        };
+        /** @description Primary category of obstruction found ahead of a grounded actor along a heading. */
+        ForwardObstructionKind: "steep-slope" | "closed-door" | "entity" | "water" | "static-obstacle" | "edge-drop" | "unknown";
+        /**
+         * @description Cold-path stall diagnosis attached to `LocalNavigationFinished` when `Navigation`
+         *      (`PositionOnly`) steering ends in `Stuck` or `TimedOut`.
+         */
+        NavigationStallDetail: {
+            /** @description True while uncommitted interpolation remained outside any valid cell volume (`Outside`). */
+            inVoid: boolean;
+            /** @description Missing landblock owner when `PointPlacement::Unavailable { owner }` blocked progress. */
+            unavailableOwner?: components["schemas"]["Guid"] | null;
+            /** @description Last uncommitted interpolation sample when different from the last committed pose. */
+            candidatePosition?: components["schemas"]["WorldPosition"] | null;
+        };
+        /**
+         * @description Terminal outcome emitted on `jump-finished` (for admitted jumps) or returned inline on
+         *      pre-flight rejections (`correlation_id: None`, no event emitted).
+         */
+        TargetedJumpFinished: {
+            /**
+             * Format: uint64
+             * @description Core-minted correlation ID for admitted jumps (`None` for pre-flight rejections).
+             */
+            correlationId?: number | null;
+            origin: components["schemas"]["ControlSource"];
+            outcome: components["schemas"]["TargetedJumpOutcome"];
+            /**
+             * Format: float
+             * @description Power actually committed (`None` if rejected before takeoff).
+             */
+            power?: number | null;
+            /** @description Actual player position when the jump settled or was rejected. */
+            position?: components["schemas"]["WorldPosition"] | null;
+            /** @description Diagnostic predicted first-impact landing point when `outcome == RejectedUnreachable`. */
+            predictedLanding?: components["schemas"]["WorldPosition"] | null;
+            /** @description Whether touchdown was within support-sphere tolerance of the requested target. */
+            matchedTarget: boolean;
+            /** @description Structured reachability reason when `outcome == RejectedUnreachable`. */
+            unreachableReason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
+        };
+        /**
+         * @description Identifies whether a command originated from direct human interaction or automation.
+         * @enum {string}
+         */
+        ControlSource: "user" | "automation";
+        /**
+         * @description Terminal outcome of an admitted or pre-flight-rejected targeted jump command.
+         * @enum {string}
+         */
+        TargetedJumpOutcome: "landed" | "rejected-unreachable" | "rejected-airborne" | "rejected-unsupported" | "rejected-overburdened" | "rejected-launch" | "interrupted-by-user" | "cancelled" | "superseded" | "teleported" | "timed-out";
+        /**
+         * @description Structured reason why a targeted jump preview or auto-solve could not reach its target.
+         * @enum {string}
+         */
+        TargetedJumpUnreachableReason: "airborne" | "out-of-range" | "insufficient-power" | "blocked" | "non-walkable-target" | "collision-unavailable" | "flight-horizon-exhausted" | "body-unavailable" | "invalid-target";
+        /** @description Active outdoor navigation waypoint mirrored from h3d's navigation waypoint owner. */
+        HudWaypointView: {
+            /**
+             * Format: float
+             * @description Signed unbiased AC latitude in degrees (matches `OutdoorCoordsView.lat`).
+             */
+            lat: number;
+            /**
+             * Format: float
+             * @description Signed unbiased AC longitude in degrees (matches `OutdoorCoordsView.lon`).
+             */
+            lon: number;
+            /** @description Standard AC map notation (e.g. `"42.3N, 15.8E"`). */
+            coords: string;
+            /** @description Display label shown in HUD and tooltips (custom label when set, otherwise `coords`). */
+            label: string;
+            /** @description Normalized outdoor `WorldPosition` (`coords.z` is `0.0` when created from map coordinates). */
+            position: components["schemas"]["WorldPosition"];
+        };
+        /** @description Persistent text-only status panel displayed in h3d's HUD (`hud-set-status`, `GET /v1/hud/status`). */
+        HudStatusPanel: {
+            /** @description Optional single-line heading shown in the status panel header. */
+            title?: string | null;
+            /**
+             * @description Basic markdown body supporting bold (`**text**`), italic (`*text*`), underline (`__text__`),
+             *      strikethrough (`~~text~~`), bullet lists (`- ` / `* `), task checkboxes (`- [ ] ` / `- [x] `),
+             *      and numbered lists (`1. `).
+             */
+            content: string;
+        };
+        /** @description Authoritative book, note, or scroll contents populated after opening (`use-entity` / `use-item`). */
+        BookView: {
+            authorName?: string | null;
+            inscription?: string | null;
+            /** Format: uint */
+            pageCount: number;
+            pages: components["schemas"]["BookPageView"][];
+        };
+        /** @description One page entry inside a book, note, or scroll (`EntityDetail.book.pages`). */
+        BookPageView: {
+            /**
+             * Format: uint32
+             * @description Zero-based page index accepted by `read-book-page`.
+             */
+            index: number;
+            authorName: string;
+            /** @description Page body text once fetched (`null` when only page metadata has arrived so far). */
+            text?: string | null;
+        };
+        /** @description Observed reasons a summon stopped participating; removal does not prove death. */
+        SummonEndCause: "death" | "server-removal";
+        /** @description Wire envelope carrying an incoming unknown / custom-server opcode. */
+        IncomingCustomOpcodeKind: "message" | "game-event";
+        /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
+        SelfView: {
+            guid: components["schemas"]["Guid"];
+            name?: string | null;
+            /** @description Local simulated runtime pose (falls back to server-authoritative pose when absent). */
+            position?: components["schemas"]["WorldPosition"] | null;
+            /** @description Last server-authoritative player position (`Entity::position`). */
+            authoritativePosition?: components["schemas"]["WorldPosition"] | null;
+            /** @description Outdoor AC map coordinates when outdoors; `null` indoors or when position is unavailable. */
+            outdoorCoords?: components["schemas"]["OutdoorCoordsView"] | null;
+            /**
+             * Format: float
+             * @description Current facing heading in AC radians (`0 = West`, `PI/2 = North`, `PI = East`,
+             *      `3*PI/2 = South`, increasing clockwise).
+             */
+            heading?: number | null;
+            /** Format: uint32 */
+            health: number;
+            /** Format: uint32 */
+            healthMax: number;
+            /** Format: uint32 */
+            stamina: number;
+            /** Format: uint32 */
+            staminaMax: number;
+            /** Format: uint32 */
+            mana: number;
+            /** Format: uint32 */
+            manaMax: number;
+            /** Format: uint32 */
+            pyreals?: number | null;
+            /** Format: float */
+            burden?: number | null;
+            combatMode: string;
+            busy?: components["schemas"]["BusyOperationKind"] | null;
+            confirmation?: components["schemas"]["ConfirmationView"] | null;
+            spellCastTarget?: components["schemas"]["Guid"] | null;
+            /**
+             * @description Whether the server requires carried spell components for casting (`false` when
+             *      `PropertyBool::SpellComponentsRequired = false` is replicated for componentless casting).
+             */
+            spellComponentsRequired: boolean;
+            navigation?: components["schemas"]["LocalSteeringStatus"] | null;
+            /** @description Active queued or in-flight targeted jump, if any. */
+            jump?: components["schemas"]["TargetedJumpStatus"] | null;
+            /** @description Whether the local player's physical body is currently airborne. */
+            airborne: boolean;
+            /**
+             * @description Current surface-contact state (`"grounded"`, `"sliding"`, `"airborne"`, or `"unknown"`).
+             *      Useful for distinguishing steep-slope sliding from flat-ground obstacles after `steer` stalls.
+             */
+            contact: components["schemas"]["ContactStateView"];
+            /** Format: double */
+            serverTime?: number | null;
+        };
+        /** @description Outdoor AC map coordinates corresponding to an outdoor `WorldPosition`. */
+        OutdoorCoordsView: {
+            /**
+             * Format: float
+             * @description Signed unbiased latitude in degrees (North positive, South negative).
+             */
+            lat: number;
+            /**
+             * Format: float
+             * @description Signed unbiased longitude in degrees (East positive, West negative).
+             */
+            lon: number;
+            /**
+             * Format: float
+             * @description Elevation in world meters (`coords.z`).
+             */
+            alt: number;
+            /** @description Standard AC map notation (e.g. `"42.3N, 15.8E"`). */
+            label: string;
+        };
+        /** @description Read-only snapshot of the currently active local steering operation. */
+        LocalSteeringStatus: {
+            /** Format: uint64 */
+            correlationId: number;
+            origin: components["schemas"]["ControlSource"];
+            goal: components["schemas"]["LocalSteeringGoal"];
+            /** @description True when `Follow` is currently settled within range and awaiting target movement. */
+            settled: boolean;
+            /**
+             * Format: float
+             * @description Current distance to the active waypoint/goal when measurable.
+             */
+            remainingDistance?: number | null;
+            /**
+             * Format: uint
+             * @description Zero-based active waypoint index when `goal` is `follow-path`; omitted otherwise.
+             */
+            waypointIndex?: number | null;
+            /**
+             * Format: uint
+             * @description Total waypoint count when `goal` is `follow-path`; omitted otherwise.
+             */
+            waypointCount?: number | null;
+        };
+        /** @description High-level local steering goal executed through `MovementSystem`. */
+        LocalSteeringGoal: {
+            /**
+             * @description Target world position. Indoors, set `landblockId` to the target room's `cellId` from
+             *      `GET /v1/world/cells`. Outdoors, steering follows streaming terrain even if `coords.z`
+             *      is `0.0` (e.g. from `outdoor-coords` when `terrainResident` is `false`), and range,
+             *      stuck-progress, and arrival distance are measured horizontally in XY.
+             */
+            destination: components["schemas"]["WorldPosition"];
+            /**
+             * Format: float
+             * @default 1
+             */
+            arrivalDistance: number;
+            /** @default run */
+            gait: components["schemas"]["Gait"];
+            /**
+             * Format: float
+             * @default null
+             */
+            finalHeading: number | null;
+            /** @constant */
+            kind: "move-to";
+        } | {
+            waypoints: components["schemas"]["WorldPosition"][];
+            /**
+             * Format: float
+             * @default 1.2000000476837158
+             */
+            waypointRadius: number;
+            /**
+             * Format: float
+             * @default 1
+             */
+            arrivalDistance: number;
+            /** @default run */
+            gait: components["schemas"]["Gait"];
+            /**
+             * Format: float
+             * @default null
+             */
+            finalHeading: number | null;
+            /** @constant */
+            kind: "follow-path";
+        } | {
+            target: components["schemas"]["Guid"];
+            /**
+             * Format: float
+             * @default null
+             */
+            arrivalDistance: number | null;
+            /** @default run */
+            gait: components["schemas"]["Gait"];
+            /** @constant */
+            kind: "approach";
+        } | {
+            target: components["schemas"]["Guid"];
+            /**
+             * Format: float
+             * @default 2
+             */
+            followDistance: number;
+            /** @default run */
+            gait: components["schemas"]["Gait"];
+            /** @constant */
+            kind: "follow";
+        } | {
+            /** Format: float */
+            heading: number;
+            /** @constant */
+            kind: "face-heading";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "face-entity";
+        };
+        /** @enum {string} */
+        Gait: "walk" | "run";
+        /** @description Active targeted jump snapshot exposed on `SelfView` while a jump is queued or in-flight. */
+        TargetedJumpStatus: {
+            /** Format: uint64 */
+            correlationId: number;
+            target: components["schemas"]["WorldPosition"];
+            /** Format: float */
+            power: number;
+        };
+        /** @description Physical surface-contact classification for the local player's runtime body (`GET /v1/self`). */
+        ContactStateView: "unknown" | "airborne" | "sliding" | "grounded";
+        /** @description Complete character sheet snapshot (`GET /v1/self/sheet`). */
+        CharacterSheetView: {
+            title?: string | null;
+            character: components["schemas"]["Guid"];
+            name?: string | null;
+            titleSelection?: components["schemas"]["ClientCharacterTitleSelection"] | null;
+            /** @description Maximum luminance capacity as a decimal string when known. */
+            maximumLuminance?: string | null;
+            level: components["schemas"]["CharacterLevelInfo"];
+            attributes: components["schemas"]["CharacterAttributeView"][];
+            vitals: components["schemas"]["CharacterVitalView"][];
+            skills: components["schemas"]["CharacterSkillView"][];
+            /** Format: int32 */
+            armor: number;
+            resistances: components["schemas"]["Resistances"];
+            /** Format: float */
+            vitae: number;
+            info: components["schemas"]["CharacterInfo"];
+            guardedTargets: components["schemas"]["StatTargetView"][];
+        };
+        /** @description Complete title-selection facts, absent until the initial registry is received. */
+        ClientCharacterTitleSelection: {
+            /**
+             * Format: uint32
+             * @description Current server selection or optimistic selection; zero denotes none.
+             */
+            selectedId: number;
+            /** @description Earned title entries, with presentation ordering left to the frontend. */
+            entries: components["schemas"]["ClientCharacterTitle"][];
+        };
+        /** @description One earned title with optional localized content; unknown IDs remain selectable. */
+        ClientCharacterTitle: {
+            /**
+             * Format: uint32
+             * @description Server-reported title identity.
+             */
+            id: number;
+            /** @description Localized name, absent when content does not resolve this ID. */
+            name?: string | null;
+        };
+        CharacterLevelInfo: {
+            /** Format: uint32 */
+            level: number;
+            currentXp: string;
+            unspentXp: string;
+            /** Format: uint32 */
+            unspentSkillPoints: number;
+            availableLuminance: string;
+            nextLevelXp: string;
+            xpIntoLevel: string;
+            xpForNextLevel: string;
+        };
+        /** @description One primary character attribute (`CharacterSheetView.attributes`). */
+        CharacterAttributeView: {
+            attrType: components["schemas"]["AttributeType"];
+            /** Format: uint32 */
+            ranks: number;
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed by the portal XP table (190 in vanilla EoR).
+             */
+            maxRanks: number;
+            /** Format: uint32 */
+            start: number;
+            /** Format: uint32 */
+            spentXp: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
+             */
+            nextRankXp?: number | null;
+            /** Format: uint32 */
+            base: number;
+            /** Format: uint32 */
+            current: number;
+            breakdown: components["schemas"]["AttributeBreakdownView"];
+        };
+        /** @description Detailed modifier breakdown for an attribute. */
+        AttributeBreakdownView: {
+            modifiers: components["schemas"]["ModifierBreakdownView"];
+            finalization: components["schemas"]["StatFinalizationView"];
+        };
+        /** @description Aggregate enchantment multipliers and additive modifiers applied to a stat. */
+        ModifierBreakdownView: {
+            contributions: components["schemas"]["ModifierContributionView"][];
+            /** Format: float */
+            multiplier: number;
+            /** Format: float */
+            additive: number;
+        };
+        /** @description One spell category's winning enchantment contribution on a stat. */
+        ModifierContributionView: {
+            operation: components["schemas"]["EnchantmentOperation"];
+            channel: components["schemas"]["EnchantmentChannel"];
+            effective: components["schemas"]["EnchantmentKey"];
+            overridden: components["schemas"]["EnchantmentKey"][];
+            /** Format: float */
+            value: number;
+        };
+        /**
+         * @description Server resolves additive and multiplicative modifiers in separate query contexts.
+         * @enum {string}
+         */
+        EnchantmentOperation: "additive" | "multiplicative" | "other";
+        /**
+         * @description Independent server query that contributes beneath an affected-stat heading.
+         *      Attack/defense-wide skill effects are added after the ordinary skill query.
+         * @enum {string}
+         */
+        EnchantmentChannel: "ordinary" | "attackSkills" | "defenseSkills";
+        /** @description Identity used by update and removal packets; layer is not stacking priority. */
+        EnchantmentKey: {
+            /** Format: uint16 */
+            spellId: number;
+            /** Format: uint16 */
+            layer: number;
+        };
+        /** @description Rounding and floor step applied when computing an effective stat value. */
+        StatFinalizationView: {
+            /** Format: float */
+            beforeRounding: number;
+            /** Format: float */
+            rounded: number;
+            /** Format: float */
+            minimum: number;
+            /** Format: uint32 */
+            result: number;
+        };
+        /** @description One character vital pool (`CharacterSheetView.vitals`). */
+        CharacterVitalView: {
+            vitalType: components["schemas"]["VitalType"];
+            /** Format: uint32 */
+            ranks: number;
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed by the portal XP table (196 in vanilla EoR).
+             */
+            maxRanks: number;
+            /** Format: uint32 */
+            start: number;
+            /** Format: uint32 */
+            spentXp: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
+             */
+            nextRankXp?: number | null;
+            /** Format: uint32 */
+            base: number;
+            /** Format: uint32 */
+            buffedMax: number;
+            /** Format: uint32 */
+            current: number;
+            breakdown: components["schemas"]["VitalBreakdownView"];
+        };
+        /** @description Detailed formula, vitae, and modifier breakdown for a vital. */
+        VitalBreakdownView: {
+            formula?: components["schemas"]["AttributeFormulaBreakdownView"] | null;
+            /** Format: float */
+            vitae: number;
+            modifiers: components["schemas"]["ModifierBreakdownView"];
+            finalization: components["schemas"]["StatFinalizationView"];
+        };
+        /** @description Evaluated sum-of-attributes formula contributing to a vital or skill. */
+        AttributeFormulaBreakdownView: {
+            first: components["schemas"]["FormulaAttributeInputView"];
+            second?: components["schemas"]["FormulaAttributeInputView"] | null;
+            /** Format: uint32 */
+            divisor: number;
+            /** Format: float */
+            baseBeforeRounding: number;
+            /** Format: float */
+            effectiveBeforeRounding: number;
+            /** Format: uint32 */
+            baseResult: number;
+            /** Format: uint32 */
+            effectiveResult: number;
+        };
+        /** @description Primary attribute input to a vital or skill formula. */
+        FormulaAttributeInputView: {
+            attribute: components["schemas"]["AttributeType"];
+            /** Format: uint32 */
+            base: number;
+            /** Format: uint32 */
+            effective: number;
+            modifiers: components["schemas"]["ModifierContributionView"][];
+        };
+        /** @description One character skill row (`CharacterSheetView.skills`). */
+        CharacterSkillView: {
+            description?: string | null;
+            stat: components["schemas"]["SkillStatView"];
+            availableInEor: boolean;
+        };
+        /** @description Numeric skill stat record (`CharacterSkillView.stat`). */
+        SkillStatView: {
+            skillType: components["schemas"]["SkillType"];
+            /** Format: uint32 */
+            ranks: number;
+            /**
+             * Format: uint32
+             * @description Maximum XP ranks allowed for the current training level (0 untrained/unusable, 208 trained, 226 specialized).
+             */
+            maxRanks: number;
+            /** Format: uint32 */
+            init: number;
+            /** Format: uint32 */
+            spentXp: number;
+            /**
+             * Format: uint32
+             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` when untrained/unusable or at cap.
+             */
+            nextRankXp?: number | null;
+            /** Format: uint32 */
+            base: number;
+            /** Format: uint32 */
+            current: number;
+            training: components["schemas"]["TrainingLevel"];
+            /**
+             * Format: uint32
+             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
+             */
+            trainedCost: number;
+            /**
+             * Format: uint32
+             * @description Skill credit cost to upgrade from Trained to Specialized.
+             */
+            specializedCost: number;
+            breakdown: components["schemas"]["SkillBreakdownView"];
+        };
+        /** @enum {string} */
+        TrainingLevel: "Unusable" | "Untrained" | "Trained" | "Specialized";
+        /** @description Detailed formula, augmentation, vitae, and modifier breakdown for a skill. */
+        SkillBreakdownView: {
+            formula: components["schemas"]["SkillFormulaBreakdownView"];
+            baseBonuses: components["schemas"]["SkillBonusContributionView"][];
+            currentBonuses: components["schemas"]["SkillBonusContributionView"][];
+            /** Format: float */
+            vitae: number;
+            modifiers: components["schemas"]["ModifierBreakdownView"];
+            wideModifiers: components["schemas"]["ModifierContributionView"][];
+            /** Format: float */
+            wideAdditiveRounded: number;
+            finalization: components["schemas"]["StatFinalizationView"];
+        };
+        /** @description Outcome of an authored skill formula evaluation. */
+        SkillFormulaBreakdownView: {
+            formula: components["schemas"]["AttributeFormulaBreakdownView"];
+            /** @constant */
+            kind: "applied";
+        } | {
+            /** @constant */
+            kind: "no-formula";
+        } | {
+            /** @constant */
+            kind: "unusable";
+        };
+        /** @description Nonzero augmentation or enlightenment bonus applied to a skill. */
+        SkillBonusContributionView: {
+            source: components["schemas"]["SkillBonusSourceView"];
+            /** Format: uint32 */
+            value: number;
+        };
+        /**
+         * @description Source of a server-owned flat bonus on a skill.
+         * @enum {string}
+         */
+        SkillBonusSourceView: "allSkills" | "skilledMelee" | "skilledMissile" | "skilledMagic" | "enlightenment" | "jackOfAllTrades" | "specializedLuminance";
+        Resistances: {
+            /** Format: float */
+            slash: number;
+            /** Format: float */
+            pierce: number;
+            /** Format: float */
+            bludgeon: number;
+            /** Format: float */
+            fire: number;
+            /** Format: float */
+            cold: number;
+            /** Format: float */
+            acid: number;
+            /** Format: float */
+            electric: number;
+            /** Format: float */
+            nether: number;
+        };
+        /** @description Complete character-information facts for the active player. */
+        CharacterInfo: {
+            masteries: components["schemas"]["CharacterMasteries"];
+            luminanceAugmentations: components["schemas"]["LuminanceAugmentationEntry"][];
+            augmentations: components["schemas"]["StandardAugmentationEntry"][];
+            /**
+             * Format: uint32
+             * @description Unix timestamp (seconds) when the character was created, when reported by the server.
+             */
+            creationTimestamp?: number | null;
+            /**
+             * Format: uint32
+             * @description Total played age in seconds, when reported by the server.
+             */
+            ageSeconds?: number | null;
+            /**
+             * Format: uint32
+             * @description Total recorded character deaths.
+             */
+            deaths: number;
+            /**
+             * Format: uint32
+             * @description Enlightenment rank count.
+             */
+            enlightenment: number;
+            /** @description Qualitative resistance and regeneration ratings derived from Strength and Endurance. */
+            endurance: components["schemas"]["EnduranceRating"];
+            /**
+             * Format: int32
+             * @description Chess rating (`PropertyInt::ChessRank`, defaulting to `DEFAULT_CHESS_RANK`).
+             */
+            chessRank: number;
+            /**
+             * Format: int32
+             * @description Legacy fishing skill (`PropertyInt::FakeFishingSkill`).
+             */
+            fishingSkill: number;
+        };
+        /** @description Character mastery slots. */
+        CharacterMasteries: {
+            melee?: components["schemas"]["MeleeMastery"] | null;
+            ranged?: components["schemas"]["RangedMastery"] | null;
+            summoning?: components["schemas"]["SummoningMastery"] | null;
+        };
+        /** @description Melee weapon mastery reported via `PropertyInt::MeleeMastery`. */
+        MeleeMastery: {
+            /** @constant */
+            kind: "unarmedWeapons";
+        } | {
+            /** @constant */
+            kind: "swords";
+        } | {
+            /** @constant */
+            kind: "axes";
+        } | {
+            /** @constant */
+            kind: "maces";
+        } | {
+            /** @constant */
+            kind: "spears";
+        } | {
+            /** @constant */
+            kind: "daggers";
+        } | {
+            /** @constant */
+            kind: "staves";
+        } | {
+            /** @constant */
+            kind: "twoHandedWeapons";
+        } | {
+            /** Format: int32 */
+            id: number;
+            /** @constant */
+            kind: "unknown";
+        };
+        /** @description Ranged/magic mastery reported via `PropertyInt::RangedMastery`. */
+        RangedMastery: {
+            /** @constant */
+            kind: "bows";
+        } | {
+            /** @constant */
+            kind: "crossbows";
+        } | {
+            /** @constant */
+            kind: "thrownWeapons";
+        } | {
+            /** @constant */
+            kind: "magicalSpells";
+        } | {
+            /** Format: int32 */
+            id: number;
+            /** @constant */
+            kind: "unknown";
+        };
+        /** @description Summoning specialty reported via `PropertyInt::SummoningMastery`. */
+        SummoningMastery: {
+            /** @constant */
+            kind: "primalist";
+        } | {
+            /** @constant */
+            kind: "necromancer";
+        } | {
+            /** @constant */
+            kind: "naturalist";
+        } | {
+            /** Format: int32 */
+            id: number;
+            /** @constant */
+            kind: "unknown";
+        };
+        /** @description One active luminance augmentation track and its rank count. */
+        LuminanceAugmentationEntry: {
+            kind: components["schemas"]["LuminanceAugmentationKind"];
+            /** Format: uint32 */
+            count: number;
+        };
+        /**
+         * @description Luminance augmentation tracks surfaced on the retail character info sheet.
+         * @enum {string}
+         */
+        LuminanceAugmentationKind: "baseDamage" | "specDamage" | "baseDamageReduction" | "specDamageReduction" | "baseCritDamage" | "specCritDamage" | "baseCritReduction" | "specCritReduction" | "surgeChance" | "itemManaUsage" | "itemManaGain" | "healing" | "skilledCraft" | "skilledSpec" | "allSkills";
+        /** @description One active standard augmentation track and its rank count. */
+        StandardAugmentationEntry: {
+            kind: components["schemas"]["StandardAugmentationKind"];
+            /** Format: uint32 */
+            count: number;
+        };
+        /**
+         * @description Standard augmentation tracks surfaced on the retail character info sheet.
+         * @enum {string}
+         */
+        StandardAugmentationKind: "innateStrength" | "innateEndurance" | "innateCoordination" | "innateQuickness" | "innateFocus" | "innateSelf" | "resistanceSlash" | "resistancePierce" | "resistanceBlunt" | "resistanceAcid" | "resistanceNether" | "resistanceFire" | "resistanceFrost" | "resistanceLightning" | "specializeSalvaging" | "specializeItemTinkering" | "specializeArmorTinkering" | "specializeMagicItemTinkering" | "specializeWeaponTinkering" | "specializeGearcraft" | "extraPackSlot" | "increasedCarryingCapacity" | "lessDeathItemLoss" | "spellsRemainPastDeath" | "criticalDefense" | "bonusXp" | "bonusSalvage" | "bonusImbueChance" | "fasterRegen" | "increasedSpellDuration" | "infusedCreatureMagic" | "infusedItemMagic" | "infusedLifeMagic" | "infusedWarMagic" | "infusedVoidMagic" | "skilledMelee" | "skilledMissile" | "skilledMagic" | "damageBonus" | "damageReduction" | "criticalExpertise" | "criticalPower" | "jackOfAllTrades";
+        /** @description Qualitative resistance and regeneration tiers derived from current Strength and Endurance. */
+        EnduranceRating: {
+            resistance: components["schemas"]["EnduranceTier"];
+            regeneration: components["schemas"]["EnduranceTier"];
+        };
+        /**
+         * @description Qualitative endurance tier shown on the retail character info sheet.
+         * @enum {string}
+         */
+        EnduranceTier: "none" | "poor" | "mediocre" | "hardy" | "resilient" | "indomitable";
+        /** @description Reusable semantic snapshot; frontends choose filters and display order. */
+        ResolvedEnchantments: {
+            instances: components["schemas"]["ResolvedEnchantment"][];
+            groups: components["schemas"]["EnchantmentLayerGroup"][];
+            /** @description Unique item reuse groups, separate from ordinary spell presentation and stacking. */
+            cooldowns: components["schemas"]["GroupCooldown"][];
+        };
+        /** @description One record retained exactly once even if several affected-stat groups refer to it. */
+        ResolvedEnchantment: {
+            key: components["schemas"]["EnchantmentKey"];
+            /** Format: uint16 */
+            spellCategory: number;
+            /** Format: uint32 */
+            powerLevel: number;
+            kind: components["schemas"]["EnchantmentKind"];
+            /** Format: double */
+            remainingSeconds?: number | null;
+            /** Format: uint32 */
+            statModType: number;
+            /** Format: uint32 */
+            statModKey: number;
+            /** Format: float */
+            statModValue: number;
+        };
+        /**
+         * @description Classification of an ordinary effect; item group cooldowns have their own contract.
+         * @enum {string}
+         */
+        EnchantmentKind: "beneficial" | "harmful" | "vitae";
+        /** @description One independently effective category in one affected-stat/operation context. */
+        EnchantmentLayerGroup: {
+            affectedStat: components["schemas"]["AffectedStat"];
+            /** @description Authoritative display label formatted by world for all client views. */
+            statLabel: string;
+            operation: components["schemas"]["EnchantmentOperation"];
+            /** @description Distinguishes independent queries beneath the same stat and category. */
+            channel: components["schemas"]["EnchantmentChannel"];
+            /** Format: uint16 */
+            spellCategory: number;
+            effective: components["schemas"]["EnchantmentKey"];
+            overridden: components["schemas"]["EnchantmentKey"][];
+        };
+        /** @description The direct stat/property heading affected by a modifier. */
+        AffectedStat: {
+            /** @constant */
+            kind: "attribute";
+            /** Format: uint32 */
+            key: number;
+        } | {
+            /** @constant */
+            kind: "vital";
+            /** Format: uint32 */
+            key: number;
+        } | {
+            /** @constant */
+            kind: "skill";
+            /** Format: uint32 */
+            key: number;
+        } | {
             /** @constant */
             kind: "resistance";
+            key: components["schemas"]["ResistanceStat"];
         } | {
-            /** Format: uint32 */
-            key: number;
             /** @constant */
             kind: "intProperty";
-        } | {
             /** Format: uint32 */
             key: number;
+        } | {
             /** @constant */
             kind: "floatProperty";
+            /** Format: uint32 */
+            key: number;
         } | {
             /** @constant */
             kind: "armor";
@@ -1553,58 +3523,2349 @@ export interface components {
             /** @constant */
             kind: "damageVariance";
         } | {
+            /** @constant */
+            kind: "other";
             key: [
                 number,
                 number
             ];
-            /** @constant */
-            kind: "other";
         };
-        AllegianceCommandSpec: {
-            /** @constant */
-            kind: "query";
-        } | {
-            /** @constant */
-            kind: "swear";
-            target: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "unswear";
-            target: components["schemas"]["Guid"];
+        /**
+         * @description Elemental or physical damage resistance stat affected by enchantments.
+         * @enum {string}
+         */
+        ResistanceStat: "slash" | "pierce" | "bludgeon" | "fire" | "cold" | "acid" | "electric" | "nether";
+        /** @description One selected server timer per group, sampled at the enclosing snapshot's receipt clock. */
+        GroupCooldown: {
+            /**
+             * Format: uint32
+             * @description ACE encodes the shared group in the low fifteen bits of the cooldown spell ID.
+             */
+            groupId: number;
+            /**
+             * Format: double
+             * @description Seconds left at snapshot time; zero remains harmless until server removal arrives.
+             */
+            remainingSeconds: number;
         };
-        /** @description One member entry in an allegiance hierarchy. */
-        AllegianceMemberView: {
+        /** @description Known spells and active cast target (`GET /v1/self/spells`). */
+        SpellbookView: {
+            /** @description Spell IDs known by the local character, or `null` before character login completes. */
+            knownSpells?: number[] | null;
+            /** @description Current target GUID of an in-progress spell cast, if any. */
+            castTarget?: components["schemas"]["Guid"] | null;
+        };
+        /** @description Built-in travel actions; spell casting and privileged map teleport are separate behaviors. */
+        RecallDestination: "lifestone" | "marketplace" | "house" | "allegiance-housing" | "allegiance-hometown" | "pk-arena" | "pk-lite-arena";
+        /** @description Server-stored character preference flags (`GET /v1/self/options`). */
+        CharacterOptionsView: {
+            /**
+             * Format: uint32
+             * @description Raw `CharacterOptions1` bitmask from `PlayerDescription`.
+             */
+            options1Mask: number;
+            /**
+             * Format: uint32
+             * @description Raw `CharacterOptions2` bitmask from `PlayerDescription`.
+             */
+            options2Mask: number;
+            /** @description Boolean value of every server-stored `CharacterOption` (keys match `set-character-option`). */
+            options: {
+                [key: string]: boolean;
+            };
+        };
+        /** @description Saved targets for the active character, independent of vendor and catalog availability. */
+        ComponentTargets: {
+            character: components["schemas"]["Guid"];
+            /** @description Item template and restock quantity pairs. */
+            targets: [
+                number,
+                number
+            ][];
             /** Format: uint32 */
-            contributedXp: number;
+            maxTarget: number;
+        };
+        /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
+        DeathLocationsView: {
+            /** @description Most recent outdoor death location, if recorded. */
+            lastOutdoor?: unknown;
+            /** @description Recent death locations in reverse chronological order. */
+            recent?: unknown;
+        };
+        /** @description Filter parameters for `GET /v1/entities` and `ApiQuery::Entities`. */
+        EntityFilter: {
+            /**
+             * Format: float
+             * @description Maximum distance in meters from the local player.
+             * @default null
+             */
+            maxDistance: number | null;
+            /**
+             * @description Comma-separated entity categories to include: `player`, `npc`, `vendor`, `monster`,
+             *      `weapon`, `apparel`, `container`, `item`, `consumable`, `money`, `key`, `writable`,
+             *      `healing_kit`, `mana_stone`, `door`, `portal`, `life_stone`, `chest`, `corpse`, `wand`,
+             *      `tool`, `static_object`, `unknown`. Note: puzzle levers, switches, and triggers do not have
+             *      a dedicated category and often appear under `door`, `item`, `static_object`, or `unknown`.
+             * @default null
+             */
+            category: string | null;
+            /**
+             * @description Case-insensitive substring match against the entity name.
+             * @default null
+             */
+            name: string | null;
+            /**
+             * Format: uint32
+             * @description Exact Weenie Class ID (WCID) filter.
+             * @default null
+             */
+            wcid: number | null;
+            /**
+             * @description Restrict results to entities directly contained inside this container GUID (e.g. a backpack
+             *      or `InventoryView.openWorldContainer`).
+             * @default null
+             */
+            container: components["schemas"]["Guid"] | null;
+            /**
+             * Format: uint
+             * @description Maximum number of nearest entities to return (results are sorted by ascending `distanceToSelf`).
+             * @default null
+             */
+            limit: number | null;
+            /**
+             * @description When `true`, attaches derived gameplay `facts` (including `blocksMovement`, `isOpen`, `isLocked`,
+             *      `useCapability`) to each returned `EntitySummary`, avoiding N+1 `entity-detail` round-trips.
+             * @default false
+             */
+            includeFacts: boolean;
+            /**
+             * @description When `true`, restricts results to independent world-placed non-projectile entities
+             *      (`container == null && wielder == null`, excluding carried/wielded gear, parent-attached
+             *      child objects such as monster-held weapons, and in-flight spell/missile projectiles)
+             *      before applying `limit`.
+             * @default false
+             */
+            worldOnly: boolean;
+        };
+        /** @description Compact summary row returned by `GET /v1/entities`. */
+        EntitySummary: {
             guid: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            level?: number | null;
             name: string;
-            online: boolean;
-            /** Format: uint16 */
-            rank: number;
-            title?: string | null;
+            /** Format: uint32 */
+            wcid?: number | null;
+            category: string;
+            isHostile: boolean;
+            /**
+             * @description True when this living entity's active motion (`stickyTarget` or `MoveToObject` /
+             *      `TurnToObject` directive) is currently targeting the local player.
+             */
+            isTargetingSelf: boolean;
+            isDead: boolean;
+            isVendor: boolean;
+            /**
+             * @description True when server-authored item properties mark this entity as a rare drop (purple rare
+             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
+             */
+            isRare: boolean;
+            /** @description Last server-authoritative entity position (`Entity::position`). */
+            position: components["schemas"]["WorldPosition"];
+            /**
+             * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
+             *      or without a registered spatial body.
+             */
+            bodyPosition?: components["schemas"]["WorldPosition"] | null;
+            /** Format: float */
+            distanceToSelf?: number | null;
+            /**
+             * Format: float
+             * @description Target health fraction in `[0.0, 1.0]`; `null` on remote creatures until selected/targeted
+             *      (retail AC only reports creature health on demand).
+             */
+            healthFraction?: number | null;
+            /** Format: uint32 */
+            stackCount?: number | null;
+            container?: components["schemas"]["Guid"] | null;
+            wielder?: components["schemas"]["Guid"] | null;
+            /**
+             * Format: float
+             * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
+             */
+            scale?: number | null;
+            /**
+             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
+             *      and always populated on `GET /v1/entities/{guid}`).
+             */
+            facts?: components["schemas"]["EntityFactsView"] | null;
         };
-        /** @description Resolved allegiance hierarchy profile (`AllegianceView.profile`). */
-        AllegianceProfileView: {
-            directVassals: components["schemas"]["AllegianceMemberView"][];
-            monarch?: components["schemas"]["AllegianceMemberView"] | null;
+        /** @description Derived client gameplay facts on an entity (`EntityDetail.facts`). */
+        EntityFactsView: {
+            useCapability: components["schemas"]["ItemUseCapability"];
+            /**
+             * @description Lock state when known from appraisal (`PropertyBool::Locked`) or a failed-open lock sound;
+             *      `null` before appraisal or an open attempt.
+             */
+            isLocked?: boolean | null;
+            /**
+             * Format: int32
+             * @description Lockpicking resistance (`PropertyInt::ResistLockpick`) when the entity is known to be
+             *      locked (`isLocked == true`) and appraised; omitted otherwise.
+             */
+            lockDifficulty?: number | null;
+            /**
+             * @description Open state on doors and containers. On world-placed doors this is derived from live
+             *      `!blocksMovement` (since remote lever/timer toggles update `PhysicsState::ETHEREAL` without
+             *      re-broadcasting appraised `PropertyBool::Open`); on non-door containers it uses
+             *      `PropertyBool::Open` when present.
+             */
+            isOpen?: boolean | null;
+            /**
+             * @description `true` when the entity is physically solid to dynamic collision; flips to `false` when a
+             *      door opens or an object becomes ethereal/hidden.
+             */
+            blocksMovement: boolean;
+            /**
+             * @description `true` when this world-placed entity has `PhysicsState::REPORT_COLLISIONS` active (not
+             *      hidden). Combined with `!blocksMovement` on a non-portal/non-door `static_object`, this
+             *      identifies visible server collision-trigger volumes such as lava hotspots (`"Mag-Ma!"`)
+             *      and visible pressure plates, distinguishing them from passive decorative props.
+             */
+            reportsCollisions: boolean;
+            lockTool?: components["schemas"]["LockToolFacts"] | null;
+            ownedByPlayer: boolean;
+            canPickUp: boolean;
+            worldContainerContent: boolean;
+            canReceiveGive: boolean;
+            canTrade: boolean;
+            canOfferTrade: boolean;
+            isHostile: boolean;
+            isCorpse: boolean;
+            corpseOpen: boolean;
+            /** Format: uint32 */
+            itemCapacity?: number | null;
+            /** Format: uint32 */
+            packCapacity?: number | null;
+            summonOwner?: components["schemas"]["Guid"] | null;
+        };
+        /** @description Authored use shape, independent of the current target and character busy state. */
+        ItemUseCapability: "unavailable" | "unsupported" | "direct" | "salvage-tool" | "targeted";
+        /** @description Public tool classification and authored template knowledge for targeted lock interactions. */
+        LockToolFacts: {
+            /** @constant */
+            kind: "key";
+        } | {
+            /** Format: int32 */
+            bonus?: number | null;
+            /** @constant */
+            kind: "lockpick";
+        };
+        EntityGuidPath: {
+            /**
+             * Format: uint32
+             * @description Decimal entity GUID.
+             */
+            guid: number;
+        };
+        EntityDetailQuery: {
+            /**
+             * @description When `true`, includes full named `WorldObject` property maps.
+             * @default false
+             */
+            properties: boolean;
+        };
+        /**
+         * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
+         *
+         *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
+         *      at the top level alongside appraisal profiles, cached `inspection`, opened `book` contents,
+         *      and optional raw `properties`.
+         */
+        EntityDetail: {
+            properties?: components["schemas"]["EntityPropertiesView"] | null;
+            guid: components["schemas"]["Guid"];
             name: string;
-            patron?: components["schemas"]["AllegianceMemberView"] | null;
             /** Format: uint32 */
-            rank: number;
-            self?: components["schemas"]["AllegianceMemberView"] | null;
+            wcid?: number | null;
+            category: string;
+            isHostile: boolean;
+            /**
+             * @description True when this living entity's active motion (`stickyTarget` or `MoveToObject` /
+             *      `TurnToObject` directive) is currently targeting the local player.
+             */
+            isTargetingSelf: boolean;
+            isDead: boolean;
+            isVendor: boolean;
+            /**
+             * @description True when server-authored item properties mark this entity as a rare drop (purple rare
+             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
+             */
+            isRare: boolean;
+            /** @description Last server-authoritative entity position (`Entity::position`). */
+            position: components["schemas"]["WorldPosition"];
+            /**
+             * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
+             *      or without a registered spatial body.
+             */
+            bodyPosition?: components["schemas"]["WorldPosition"] | null;
+            /** Format: float */
+            distanceToSelf?: number | null;
+            /**
+             * Format: float
+             * @description Target health fraction in `[0.0, 1.0]`; `null` on remote creatures until selected/targeted
+             *      (retail AC only reports creature health on demand).
+             */
+            healthFraction?: number | null;
             /** Format: uint32 */
-            totalDescendants: number;
+            stackCount?: number | null;
+            container?: components["schemas"]["Guid"] | null;
+            wielder?: components["schemas"]["Guid"] | null;
+            /**
+             * Format: float
+             * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
+             */
+            scale?: number | null;
+            /**
+             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
+             *      and always populated on `GET /v1/entities/{guid}`).
+             */
+            facts?: components["schemas"]["EntityFactsView"] | null;
+            /**
+             * @description Full server appraisal inspection view, populated once this entity has received a
+             *      successful server appraisal (`request-appraisal`); `null` before appraisal.
+             */
+            inspection?: components["schemas"]["ObjectInspectionView"] | null;
+            armorProfile?: unknown;
+            creatureProfile?: unknown;
+            weaponProfile?: components["schemas"]["WeaponProfileView"] | null;
+            spellBook: number[];
+            /** @description Opened book/note/scroll metadata and fetched pages, populated after opening the object. */
+            book?: components["schemas"]["BookView"] | null;
+        };
+        /** @description Decoded weapon combat stats (`EntityDetail.weaponProfile`). */
+        WeaponProfileView: {
+            /**
+             * Format: uint32
+             * @description Raw `DamageType` bitmask from the server weapon profile.
+             */
+            damageType: number;
+            /** @description Decoded kebab-case `DamageType` flag names (e.g. `["fire"]`, `["slash", "pierce"]`, `["base"]`). */
+            damageTypes: string[];
             /** Format: uint32 */
-            totalMembers: number;
+            weaponTime: number;
+            /**
+             * Format: uint32
+             * @description Numeric `SkillType` ID from the server weapon profile.
+             */
+            weaponSkill: number;
+            /** @description Decoded `SkillType` variant name matching `/v1/self/sheet` and appraisal (e.g. `"LightWeapons"`, `"MissileWeapons"`). */
+            weaponSkillName?: string | null;
+            /** Format: uint32 */
+            damage: number;
+            /** Format: double */
+            damageVariance: number;
+            /** Format: double */
+            damageMod: number;
+            /** Format: double */
+            weaponLength: number;
+            /** Format: double */
+            maxVelocity: number;
+            /** Format: double */
+            weaponOffense: number;
+            /** Format: uint32 */
+            maxVelocityEstimated: number;
+        };
+        /** @description Full raw `WorldObject` property maps keyed by canonical property name. */
+        EntityPropertiesView: {
+            ints: {
+                [key: string]: number;
+            };
+            int64s: {
+                [key: string]: number;
+            };
+            floats: {
+                [key: string]: number;
+            };
+            bools: {
+                [key: string]: boolean;
+            };
+            strings: {
+                [key: string]: string;
+            };
+            dids: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            iids: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            /** @description Custom-server / non-retail properties keyed by decimal numeric property ID; omitted when empty. */
+            unknown?: components["schemas"]["UnknownEntityPropertiesView"] | null;
+        };
+        /** @description Non-retail / custom-server raw property maps keyed by decimal numeric property ID. */
+        UnknownEntityPropertiesView: {
+            ints?: {
+                [key: string]: number;
+            };
+            int64s?: {
+                [key: string]: number;
+            };
+            floats?: {
+                [key: string]: number;
+            };
+            bools?: {
+                [key: string]: boolean;
+            };
+            strings?: {
+                [key: string]: string;
+            };
+            dids?: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            iids?: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+        };
+        InventoryView: {
+            /** Format: uint32 */
+            pyreals?: number | null;
+            /** Format: float */
+            burden?: number | null;
+            /** @description Carried containers plus the currently open world container (`openWorldContainer`), if any. */
+            containers: components["schemas"]["ContainerView"][];
+            openWorldContainer?: components["schemas"]["Guid"] | null;
+            projectileSupply: components["schemas"]["ProjectileSupply"];
+        };
+        /** @description Carried container and its direct contents. */
+        ContainerView: {
+            guid: components["schemas"]["Guid"];
+            name?: string | null;
+            /** Format: uint32 */
+            itemCapacity?: number | null;
+            /** Format: uint32 */
+            packCapacity?: number | null;
+            /**
+             * Format: uint
+             * @description Occupied ordinary-item slots (`StorageSlot::Item`), matching `itemCapacity` (e.g. `102`
+             *      in `Pack0`), including any announced items whose `CreateObject` has not arrived yet.
+             */
+            usedItemSlots: number;
+            /**
+             * Format: uint
+             * @description Occupied pack slots (`StorageSlot::Pack`, i.e. side packs and Spell Foci), matching
+             *      `packCapacity` (e.g. `7` in `Pack0`).
+             */
+            usedPackSlots: number;
+            items: components["schemas"]["InventoryItemView"][];
+            /**
+             * Format: uint
+             * @description Number of server-announced items inside this container whose `CreateObject` descriptions
+             *      have not materialized yet (`0` once all container contents are populated).
+             */
+            pendingItemCount: number;
+        };
+        /**
+         * @description Agent-friendly summary of one carried item inside a container (`ContainerView.items`),
+         *      spawned by crafting (`ItemUseOutcome.spawnedItems`), or created by splitting (`InventoryOutcome.createdItem`).
+         */
+        InventoryItemView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            wcid?: number | null;
+            /** @description Direct containing inventory/pack GUID. */
+            container: components["schemas"]["Guid"];
+            /** @description Server-classified slot domain (`item`, `container`, `foci`, or `pending`). */
+            slotKind: components["schemas"]["InventorySlotKind"];
+            category: string;
+            /** Format: uint32 */
+            stackCount?: number | null;
+            /** Format: uint32 */
+            maxStackSize?: number | null;
+            /**
+             * @description True when server-authored item properties mark this item as a rare drop (purple rare
+             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
+             */
+            isRare: boolean;
+            useCapability: components["schemas"]["ItemUseCapability"];
+        };
+        /**
+         * @description Server-classified inventory slot domain occupied by a contained item.
+         *      Distinguishes ordinary items (`item`) from pack-slot occupants (`container` and `foci`)
+         *      so clients compute `Pack0` item vs pack capacity without guessing from item names.
+         */
+        InventorySlotKind: "item" | "container" | "foci" | "pending";
+        /** @description Reusable missile supply, independent of combat controls and HUD formatting. */
+        ProjectileSupply: {
+            /** @description Core may appraise this source to establish its consumption policy. */
+            appraisal?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "pending";
+        } | {
+            /** @constant */
+            kind: "not-applicable";
+        } | {
+            /**
+             * Format: uint32
+             * @description Quantity of the equipped ammunition or thrown weapon, excluding reserves.
+             */
+            count: number;
+            /** @constant */
+            kind: "finite";
+        } | {
+            /** @constant */
+            kind: "unlimited";
+        };
+        EquipmentView: {
+            items: components["schemas"]["EquippedItemView"][];
+        };
+        EquippedItemView: {
+            guid: components["schemas"]["Guid"];
+            name?: string | null;
+            /** Format: uint32 */
+            equipMask: number;
+            /** @description Decoded kebab-case `EquipMask` slot names (e.g. `["melee-weapon"]`, `["caster"]`, `["chest-armor"]`). */
+            slots: string[];
+        };
+        CombatView: {
+            combatMode: string;
+            state: components["schemas"]["ClientCombatControlState"];
+            target?: components["schemas"]["Guid"] | null;
+            profile?: components["schemas"]["AttackProfileSpec"] | null;
+            /**
+             * @description Living, world-placed hostile entities currently targeting the local player or observed
+             *      attacking/damaging the player within the last 15 seconds, sorted closest first.
+             * @default []
+             */
+            recentAttackers: components["schemas"]["Guid"][];
+        };
+        AttackProfileSpec: {
+            height: components["schemas"]["AttackHeightSpec"];
+            /**
+             * Format: float
+             * @description Swing power fraction in `[0.0, 1.0]`.
+             */
+            power: number;
+            /** @constant */
+            kind: "melee";
+        } | {
+            height: components["schemas"]["AttackHeightSpec"];
+            /**
+             * Format: float
+             * @description Aim accuracy fraction in `[0.0, 1.0]`.
+             */
+            accuracy: number;
+            /** @constant */
+            kind: "missile";
+        };
+        /** @enum {string} */
+        AttackHeightSpec: "low" | "medium" | "high";
+        /** @description Combined social state (`GET /v1/social`). */
+        SocialView: {
+            fellowship?: components["schemas"]["FellowshipView"] | null;
+            allegiance: components["schemas"]["AllegianceView"];
+            friends?: components["schemas"]["FriendView"][] | null;
+            squelch?: components["schemas"]["SquelchView"] | null;
+            contracts?: components["schemas"]["ContractsSnapshot"] | null;
+        };
+        /** @description Active fellowship state (`SocialView.fellowship`). */
+        FellowshipView: {
+            name: string;
+            leaderGuid?: components["schemas"]["Guid"] | null;
+            shareXp: boolean;
+            evenShare: boolean;
+            open: boolean;
+            isLocked: boolean;
+            members: components["schemas"]["FellowshipMemberView"][];
+        };
+        /** @description One active member in the local player's fellowship. */
+        FellowshipMemberView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint32 */
+            level: number;
+            /** Format: uint32 */
+            maxHealth: number;
+            /** Format: uint32 */
+            maxStamina: number;
+            /** Format: uint32 */
+            maxMana: number;
+            /** Format: uint32 */
+            currentHealth: number;
+            /** Format: uint32 */
+            currentStamina: number;
+            /** Format: uint32 */
+            currentMana: number;
+            shareLoot: boolean;
         };
         /** @description Current allegiance snapshot (`SocialView.allegiance`). */
         AllegianceView: {
-            canSwear: boolean;
             playerGuid?: components["schemas"]["Guid"] | null;
-            profile?: components["schemas"]["AllegianceProfileView"] | null;
             refreshing: boolean;
+            canSwear: boolean;
+            profile?: components["schemas"]["AllegianceProfileView"] | null;
+        };
+        /** @description Resolved allegiance hierarchy profile (`AllegianceView.profile`). */
+        AllegianceProfileView: {
+            name: string;
+            /** Format: uint32 */
+            rank: number;
+            /** Format: uint32 */
+            totalMembers: number;
+            /** Format: uint32 */
+            totalDescendants: number;
+            monarch?: components["schemas"]["AllegianceMemberView"] | null;
+            patron?: components["schemas"]["AllegianceMemberView"] | null;
+            self?: components["schemas"]["AllegianceMemberView"] | null;
+            directVassals: components["schemas"]["AllegianceMemberView"][];
+        };
+        /** @description One member entry in an allegiance hierarchy. */
+        AllegianceMemberView: {
+            title?: string | null;
+            guid: components["schemas"]["Guid"];
+            name: string;
+            /** Format: uint16 */
+            rank: number;
+            /** Format: uint32 */
+            level?: number | null;
+            online: boolean;
+            /** Format: uint32 */
+            contributedXp: number;
+        };
+        /** @description One character entry on the friends list (`SocialView.friends`). */
+        FriendView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            online: boolean;
+        };
+        /** @description Squelch/ignore database summary (`SocialView.squelch`). */
+        SquelchView: {
+            accounts: {
+                [key: string]: components["schemas"]["Guid"];
+            };
+            characters: components["schemas"]["SquelchCharacterView"][];
+            globals: components["schemas"]["SquelchGlobalView"];
+        };
+        /** @description One squelched character or account record (`SquelchView.characters`). */
+        SquelchCharacterView: {
+            guid: components["schemas"]["Guid"];
+            name: string;
+            account: boolean;
+            coverage: string;
+            removalScope?: string | null;
+        };
+        /** @description Global squelch filter summary (`SquelchView.globals`). */
+        SquelchGlobalView: {
+            name: string;
+            coverage: string;
+        };
+        /** @description One coherent shared read model, sampled without periodic core publication. */
+        ContractsSnapshot: {
+            /** @description Every retained identity, including unresolved content. */
+            rows: components["schemas"]["ContractRow"][];
+        };
+        /** @description Resolved journal facts or an explicit content lookup failure for one identity. */
+        ContractRow: {
+            /** @description Authored quest notes. */
+            description: string;
+            /**
+             * Format: uint32
+             * @description Stable identity, never the name.
+             */
+            id: number;
+            /** @description Authored display name. */
+            name: string;
+            /** @description Server stage interpreted with static repeat/progress facts. */
+            status: components["schemas"]["ContractStatus"];
+            /** @description Selected authored contact, absent only when both names are empty. */
+            contact?: components["schemas"]["ContractContact"] | null;
+            /** @description Authored quest-area destination. */
+            area: components["schemas"]["ContractLocation"];
+            /** @description Absent when no deadline flag exists. */
+            deadline?: components["schemas"]["ContractDeadline"] | null;
+            /** @constant */
+            kind: "resolved";
+        } | {
+            /**
+             * Format: uint32
+             * @description Identity whose definition was not supplied by client content.
+             */
+            id: number;
+            /** @constant */
+            kind: "unresolved";
+        };
+        /** @description Shared quest state, with counter text and repeat semantics already interpreted. */
+        ContractStatus: {
+            /** @constant */
+            kind: "available";
+        } | {
+            /** @description Authored counter text, absent when no counter format applies. */
+            progress?: string | null;
+            /** @constant */
+            kind: "inProgress";
+        } | {
+            /** @constant */
+            kind: "completed";
+        } | {
+            /**
+             * Format: double
+             * @description Remaining seconds at snapshot production.
+             */
+            remainingSeconds: number;
+            /** @constant */
+            kind: "waitingToRepeat";
+        };
+        /** @description Selected contact and destination kept together. */
+        ContractContact: {
+            /** @description Starting/ending authored role. */
+            role: components["schemas"]["ContractContactRole"];
+            /** @description Authored NPC name. */
+            name: string;
+            /** @description Selected contact's location. */
+            location: components["schemas"]["ContractLocation"];
+        };
+        /** @description Authored role of the selected contact, rather than an inferred quest objective. */
+        ContractContactRole: "start" | "end";
+        /** @description Destination classification with retail journal labels and lossless outdoor placement. */
+        ContractLocation: {
+            /** @constant */
+            kind: "missing";
+        } | {
+            /**
+             * Format: uint32
+             * @description Preserve the identity without guessing an entrance.
+             */
+            cellId: number;
+            /** @constant */
+            kind: "indoor";
+        } | {
+            /**
+             * Format: double
+             * @description Degrees north; negative values are south.
+             */
+            latitude: number;
+            /**
+             * Format: double
+             * @description Degrees east; negative values are west.
+             */
+            longitude: number;
+            /**
+             * @description Original cell, local origin, and orientation for consumers such as the map.
+             *      Indirection keeps the resolved/unresolved row union compact without changing serialization.
+             */
+            position: components["schemas"]["WorldPosition"];
+            /** @constant */
+            kind: "outdoor";
+        };
+        /** @description Deadline semantics independent of completion/status. */
+        ContractDeadline: {
+            /** @constant */
+            kind: "finished";
+        } | {
+            /**
+             * Format: double
+             * @description Positive seconds remaining.
+             */
+            remainingSeconds: number;
+            /** @constant */
+            kind: "running";
+        };
+        /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
+        SelectionView: {
+            /** @description Selected entity GUID in decimal, or `null` when nothing is selected. */
+            guid?: components["schemas"]["Guid"] | null;
+        };
+        /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
+        WaypointView: {
+            /** @description Active outdoor waypoint, or `null` when no waypoint is set. */
+            waypoint?: components["schemas"]["HudWaypointView"] | null;
+        };
+        /** @description Read-only snapshot of active 3D HUD markers (`GET /v1/hud/markers`, h3d only). */
+        HudMarkersView: {
+            /**
+             * Format: uint
+             * @description Maximum concurrently retained markers before oldest entries are evicted.
+             */
+            capacity: number;
+            /** @description Active non-expired markers in ascending revision order (oldest first). */
+            markers: components["schemas"]["HudMarkerView"][];
+        };
+        /** @description One active 3D HUD marker returned by `GET /v1/hud/markers` and `ApiQuery::HudMarkers`. */
+        HudMarkerView: {
+            id: string;
+            namespace?: string | null;
+            color: number[];
+            /**
+             * Format: uint32
+             * @description Configured TTL in milliseconds, or `null` when persistent.
+             */
+            ttlMs?: number | null;
+            /**
+             * Format: uint32
+             * @description Remaining duration before expiration in milliseconds, or `null` when persistent.
+             */
+            remainingTtlMs?: number | null;
+            /**
+             * @description Unique renderer portal scope key(s) projected for spatial markers in first-seen order
+             *      (`"outdoor"` or `"0xXXXXXXXX"`), empty for entity-anchored markers.
+             */
+            renderScopes: string[];
+            /**
+             * @description Whether the referenced entity GUID (for `entity`) or indoor EnvCell(s) (for indoor
+             *      `ring`/`polyline`) are currently tracked/resident in authoritative world state (`true` for
+             *      outdoor spatial markers).
+             */
+            resident: boolean;
+            geometry: components["schemas"]["HudMarkerGeometry"];
+        };
+        /** @description World-space 3D overlay primitive rendered via existing h3d WebGL2 overlay passes. */
+        HudMarkerGeometry: {
+            position: components["schemas"]["WorldPoint"];
+            /**
+             * Format: float
+             * @description Outer radius in meters (`(0.0, 25.0]`, default `1.25`).
+             * @default 1.25
+             */
+            radius: number;
+            /** @default false */
+            spin: boolean;
+            /**
+             * Format: float
+             * @description Optional radial band width in meters (`(0.0, radius]`; defaults to `28%` of `radius`).
+             */
+            lineWidth?: number | null;
+            /**
+             * @description Whether scene geometry occludes this ring (`true` by default; `false` draws over walls/floors within the active portal domain).
+             * @default true
+             */
+            depthTest: boolean;
+            /** @constant */
+            shape: "ring";
+        } | {
+            points: components["schemas"]["WorldPoint"][];
+            /**
+             * Format: float
+             * @description Ribbon stroke width in drawing pixels (`1.0..=24.0`, default `3.0`).
+             * @default 3
+             */
+            lineWidth: number;
+            /**
+             * @description Whether scene geometry occludes this polyline (`true` by default; `false` draws over walls/floors within the active portal domain).
+             * @default true
+             */
+            depthTest: boolean;
+            /** @constant */
+            shape: "polyline";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /**
+             * @description Optional short static badge tag rendered on the nameplate (max 48 chars, single line).
+             * @default null
+             */
+            label: string | null;
+            /**
+             * @description Draw a colored 3D hollow cylinder beacon around the entity (default `true`).
+             * @default true
+             */
+            beacon: boolean;
+            /**
+             * @description Render the nameplate through walls/indoor portals via overlay occlusion (default `true`).
+             * @default true
+             */
+            throughWall: boolean;
+            /** @constant */
+            shape: "entity";
+        };
+        /**
+         * @description Rotation-free Asheron's Call world point (`landblockId` + local `coords`).
+         *
+         *      Used by API surfaces where orientation has no meaning (e.g. ground ring centers and polyline
+         *      vertices). Indoors, `landblockId` is an EnvCell GUID (`0xXXXX0100..=0xXXXXFFFE`); outdoors, it
+         *      is an outdoor landblock/cell GUID.
+         */
+        WorldPoint: {
+            landblockId: components["schemas"]["Guid"];
+            coords: components["schemas"]["Vector3"];
+        };
+        /** @description Active persistent API status HUD panel (`GET /v1/hud/status`, h3d only). */
+        HudStatusView: {
+            /** @description Active status panel payload, or `null` when cleared/inactive. */
+            status?: components["schemas"]["HudStatusPanel"] | null;
+        };
+        /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
+        HudBarsView: {
+            actionBars: components["schemas"]["HudActionBar"][];
+            spellBar: components["schemas"]["HudSpellBar"];
+        };
+        /** @description One configured h3d action bar containing its occupied cells in slot order. */
+        HudActionBar: {
+            /**
+             * Format: uint32
+             * @description Stable 1-based bar identity from h3d.
+             */
+            id: number;
+            /**
+             * Format: uint8
+             * @description Zero-based display order index (`0` = primary bar 1).
+             */
+            index: number;
+            cells: components["schemas"]["HudActionBarCell"][];
+        };
+        /** @description One occupied cell inside an h3d action bar. */
+        HudActionBarCell: {
+            /**
+             * Format: uint8
+             * @description Zero-based slot index within the bar (`0..=9`; `0` is key `1`, `9` is key `0`).
+             */
+            slot: number;
+            content: components["schemas"]["HudActionBarCellContent"];
+        };
+        /** @description Discriminated content of one occupied h3d action-bar cell. */
+        HudActionBarCellContent: {
+            mode: components["schemas"]["HudItemActionMode"];
+            itemGuid: components["schemas"]["Guid"];
+            /** @description Resolved live entity name when currently present in `WorldState`. */
+            name?: string | null;
+            /** @constant */
+            kind: "item";
+        } | {
+            name: string;
+            bindings: components["schemas"]["HudLoadoutBinding"][];
+            /** @constant */
+            kind: "loadout";
+        } | {
+            name: string;
+            lines: string[];
+            /** @constant */
+            kind: "chat-macro";
+        };
+        /** @description Activation mode of an inventory-backed action-bar item shortcut. */
+        HudItemActionMode: "equipment" | "direct" | "targeted";
+        /**
+         * @description One slot row inside a saved action-bar equipment loadout.
+         *
+         *      Uses the same `item` and `equipMask` field names as `EquipmentBindingSpec` so callers can pass
+         *      `bindings` directly to `apply-equipment-set`.
+         */
+        HudLoadoutBinding: {
+            /** @description Exact item GUID to equip in this slot, or `null` to explicitly clear/unequip the slot. */
+            item?: components["schemas"]["Guid"] | null;
+            /**
+             * Format: uint32
+             * @description Raw AC `EquipMask` bitflags for this equipment row.
+             */
+            equipMask: number;
+            /**
+             * @description Decoded kebab-case `EquipMask` slot names (e.g. `["melee-weapon"]`, `["chest-armor"]`).
+             * @default []
+             */
+            slots: string[];
+            /**
+             * @description Captured item label when `item` is present, or `null` for an unequip row.
+             * @default null
+             */
+            name: string | null;
+        };
+        /** @description Read-only snapshot of h3d's configured spell bar. */
+        HudSpellBar: {
+            /**
+             * Format: uint8
+             * @description Active zero-based spell-bar tab index (`0..=9`).
+             */
+            selectedTab: number;
+            /** @description Tabs containing at least one bound spell, in ascending tab order. */
+            tabs: components["schemas"]["HudSpellBarTab"][];
+        };
+        /** @description One spell-bar tab containing its occupied spell slots in slot order. */
+        HudSpellBarTab: {
+            /**
+             * Format: uint8
+             * @description Zero-based tab index (`0..=9`).
+             */
+            tab: number;
+            slots: components["schemas"]["HudSpellBarSlot"][];
+        };
+        /** @description One occupied spell slot inside an h3d spell-bar tab. */
+        HudSpellBarSlot: {
+            /**
+             * Format: uint16
+             * @description Zero-based slot index within the tab (`0..=9` are keyboard-bound; `>= 10` overflow).
+             */
+            slot: number;
+            /** Format: uint32 */
+            spellId: number;
+            /** @description Resolved spell name from the spell catalog when loaded. */
+            name?: string | null;
+        };
+        /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
+        HudChatRulesView: {
+            /**
+             * Format: uint
+             * @description Maximum concurrently retained chat-filter rules before oldest entries are evicted.
+             */
+            capacity: number;
+            /** @description Active non-expired rules in ascending revision order (oldest first). */
+            rules: components["schemas"]["HudChatRuleView"][];
+        };
+        /** @description One active declarative chat-filter rule returned by `GET /v1/hud/chat-rules`. */
+        HudChatRuleView: {
+            id: string;
+            namespace?: string | null;
+            channels?: string[];
+            match: components["schemas"]["HudChatRuleMatch"];
+            action: components["schemas"]["HudChatRuleAction"];
+            /** Format: uint32 */
+            ttlMs?: number | null;
+            /** Format: uint32 */
+            remainingTtlMs?: number | null;
+        };
+        /**
+         * @description Matching mode of a declarative chat-filter rule evaluated locally in h3d.
+         *
+         *      Patterns are validated with linear-time regular expression syntax (no lookaround or
+         *      backreferences).
+         */
+        HudChatRuleMatch: {
+            pattern: string;
+            /** @constant */
+            kind: "line";
+        } | {
+            startPattern: string;
+            endPattern?: string | null;
+            /**
+             * Format: uint32
+             * @description Silence window in milliseconds (`100..=30_000`) after which the active block closes.
+             */
+            idleTimeoutMs: number;
+            /**
+             * Format: uint32
+             * @description Optional maximum lines captured per block (`1..=2_000`).
+             */
+            maxLines?: number | null;
+            /** @constant */
+            kind: "block";
+        };
+        /**
+         * @description UI presentation action applied by a declarative chat-filter rule (never hides the underlying
+         *      chat event from `LiveApiEngine` or other subscribers).
+         */
+        HudChatRuleAction: {
+            /** @constant */
+            kind: "eat";
+        } | {
+            prefix: string;
+            /** @constant */
+            kind: "style";
+        };
+        WorldCellsQuery: {
+            /**
+             * Format: uint32
+             * @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock.
+             * @default null
+             */
+            landblock: number | null;
+        };
+        /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
+        WorldCellsView: {
+            /** @description Normalized landblock owner GUID (`(id & 0xFFFF_0000) | 0xFFFF`). */
+            landblockId: components["schemas"]["Guid"];
+            /** @description Local player's current indoor EnvCell GUID, or `null` when outdoors or in another landblock. */
+            currentCellId?: components["schemas"]["Guid"] | null;
+            /** @description True when the local player is currently outdoors. */
+            isOutdoor: boolean;
+            /** @description All resident indoor cells in `landblockId` with their doorway portal connections. */
+            cells: components["schemas"]["CellTopologyView"][];
+        };
+        /** @description One indoor EnvCell's origin, visibility links, and doorway portals (`GET /v1/world/cells`). */
+        CellTopologyView: {
+            cellId: components["schemas"]["Guid"];
+            origin: components["schemas"]["Vector3"];
+            /**
+             * @description Verified walkable interior floor point inside this cell (`null` for floorless air/shaft
+             *      cells). Prefer this over `origin` when targeting `path`, since `origin` can sit
+             *      inside solid rock on curved cave elbows, mid-air over pits, or outside thin archways.
+             */
+            floorPoint?: components["schemas"]["Vector3"] | null;
+            seenOutside: boolean;
+            visibleCells: components["schemas"]["Guid"][];
+            portals: components["schemas"]["CellPortalView"][];
+        };
+        /** @description One portal connecting an indoor EnvCell to an adjacent cell or the outdoor surface. */
+        CellPortalView: {
+            /** @description Target indoor EnvCell GUID in the same landblock, or `null` when `isOutdoor` is `true`. */
+            otherCellId?: components["schemas"]["Guid"] | null;
+            /** @description True when this doorway exits to the outdoor landblock surface (`otherCellId` is `null`). */
+            isOutdoor: boolean;
+            /** @description Geometric centroid of the portal aperture polygon in landblock-local coordinates. */
+            center: components["schemas"]["Vector3"];
+            /** @description Walkable threshold point projected onto the doorway sill (`center.x`, `center.y`, `minZ + 0.15`). */
+            floorCenter: components["schemas"]["Vector3"];
+            /**
+             * Format: float
+             * @description Minimum Z elevation among the portal aperture vertices (sill elevation).
+             */
+            minZ: number;
+            /**
+             * Format: float
+             * @description Vertical height span (`maxZ - minZ`) of the portal aperture in meters.
+             */
+            height: number;
+            /**
+             * Format: float
+             * @description Maximum horizontal width span of the portal aperture in meters.
+             */
+            width: number;
+            /**
+             * @description True strictly when `traversal == "walk"` (continuous floor within step-up/step-down
+             *      tolerance so `steer` can cross without hitting ledge edge protection). Drop-offs (`"drop"`),
+             *      windows, transom slivers, and ceiling shafts report `false`.
+             */
+            walkable: boolean;
+            /**
+             * @description Derived traversal classification (`"walk"`, `"drop"`, `"ledge"`, or `"none"`) combining
+             *      aperture dimensions with floor-continuity probing in the resident collision scene.
+             */
+            traversal: components["schemas"]["PortalTraversalKind"];
+            /**
+             * Format: float
+             * @description Downward vertical drop distance in meters when `traversal == "drop"`, allowing callers to
+             *      distinguish safe short hops from tall pit drops. Omitted for `"walk"` and `"none"`.
+             */
+            dropHeight?: number | null;
+            /**
+             * @description Unit horizontal XY vector `(nx, ny, 0.0)` pointing from the outdoor threshold *into* this
+             *      indoor EnvCell when `isOutdoor == true` (allowing callers to step `1.5-3.0m` inside along
+             *      `floorCenter + inwardNormal * d` even for thin entrance frames). Omitted for indoor-to-indoor
+             *      portals and purely vertical roof shafts.
+             */
+            inwardNormal?: components["schemas"]["Vector3"] | null;
+            /** @description Ordered doorway polygon corners in landblock-local coordinates. */
+            vertices: components["schemas"]["Vector3"][];
+        };
+        /** @description How a grounded actor can traverse an indoor cell portal. */
+        PortalTraversalKind: "walk" | "drop" | "ledge" | "none";
+        ScreenshotQuery: {
+            /**
+             * Format: uint32
+             * @description Maximum image width in pixels (`64..=2560`, default `960`; aspect ratio preserved).
+             * @default 960
+             */
+            maxWidth: number;
+            /**
+             * Format: float
+             * @description JPEG quality in `[0.1, 1.0]` (default `0.8`).
+             * @default 0.800000011920929
+             */
+            quality: number;
+        };
+        /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
+        ScreenshotView: {
+            /** @description MIME type of the encoded image (e.g. `"image/jpeg"`). */
+            contentType: string;
+            /** @description Standard base64-encoded image bytes. */
+            dataBase64: string;
+            /**
+             * @description Frame-atomic AC-space camera projection for the rendered world frame, or `null` when
+             *      captured on a non-world screen (such as character selection).
+             */
+            camera?: components["schemas"]["ScreenshotCameraView"] | null;
+        };
+        /**
+         * @description AC-space pinhole camera projection matching the exact frame captured by `GET /v1/screenshot`.
+         *
+         *      To unproject a 0-indexed pixel `(u, v)` (top-left origin, pixel center `(u + 0.5, v + 0.5)`)
+         *      into a unit ray direction in AC world axes (`+X` east, `+Y` north, `+Z` up):
+         *      - `ndcX = ((u + 0.5) / width) * 2.0 - 1.0`
+         *      - `ndcY = 1.0 - ((v + 0.5) / height) * 2.0`
+         *      - `tanHalfFov = tan(fovYDeg * PI / 360.0)`
+         *      - `dir = normalize(forward + right * (ndcX * tanHalfFov * aspect) + up * (ndcY * tanHalfFov))`
+         *
+         *      Pass `position` directly as `from` and `{ landblockId: position.landblockId, coords: position.coords + dir * maxDistance }`
+         *      as `to` in `POST /v1/preview` (`kind: "raycast"`).
+         */
+        ScreenshotCameraView: {
+            /**
+             * Format: uint32
+             * @description Encoded image width in pixels (after `maxWidth` scaling).
+             */
+            width: number;
+            /**
+             * Format: uint32
+             * @description Encoded image height in pixels (after `maxWidth` scaling).
+             */
+            height: number;
+            /**
+             * @description Camera eye position in AC world space (`landblockId` is the eye's indoor EnvCell when
+             *      indoors, or the outdoor landblock owner `0xXXXXFFFF` when outdoors).
+             */
+            position: components["schemas"]["WorldPoint"];
+            /** @description Unit camera forward axis in AC world space (`+X` east, `+Y` north, `+Z` up). */
+            forward: components["schemas"]["Vector3"];
+            /** @description Unit camera right axis in AC world space. */
+            right: components["schemas"]["Vector3"];
+            /** @description Unit camera up axis in AC world space. */
+            up: components["schemas"]["Vector3"];
+            /**
+             * Format: float
+             * @description Vertical field of view in degrees.
+             */
+            fovYDeg: number;
+            /**
+             * Format: float
+             * @description Exact renderer projection aspect ratio (`renderWidth / renderHeight`), preserved even if
+             *      `maxWidth` rounding introduces sub-pixel aspect drift between `width` and `height`.
+             */
+            aspect: number;
+            /**
+             * Format: float
+             * @description Near clip plane distance in meters.
+             */
+            near: number;
+            /**
+             * Format: float
+             * @description Far clip plane distance in meters.
+             */
+            far: number;
+        };
+        SpellsQuery: {
+            /**
+             * @description Case-insensitive substring match on spell name.
+             * @default null
+             */
+            search: string | null;
+            /**
+             * @description Case-insensitive substring match on magic school name.
+             * @default null
+             */
+            school: string | null;
+            /**
+             * @description When `true`, returns only spells known by the local character.
+             * @default false
+             */
+            known: boolean;
+            /**
+             * @description Restrict results to spells for which the character currently carries all effective components.
+             * @default false
+             */
+            hasComponents: boolean;
+            /** @description Comma-separated decimal spell IDs. */
+            ids?: string | null;
+            /** @description Include the active character's effective ingredients. */
+            include?: components["schemas"]["SpellInclude"] | null;
+        };
+        /**
+         * @description Optional character-dependent projection of a catalog spell.
+         * @enum {string}
+         */
+        SpellInclude: "effectiveComponents";
+        /** @description Static spell metadata from `SpellCatalog`. */
+        SpellDefinitionView: {
+            description: string;
+            /** Format: uint32 */
+            id: number;
+            name: string;
+            school: string;
+            /** Format: uint32 */
+            iconId: number;
+            /** Format: uint32 */
+            category: number;
+            /** Format: uint32 */
+            bitfield: number;
+            /** @description True when the spell is beneficial (buff/heal/etc.) rather than harmful. */
+            isBeneficial: boolean;
+            /** @description Decoded targeting route (`self-target`, `untargeted`, or `selected-target`). */
+            castingRoute: components["schemas"]["SpellCastingRoute"];
+            /** Format: uint32 */
+            baseMana: number;
+            /** Format: float */
+            baseRangeConstant: number;
+            /** Format: float */
+            baseRangeMod: number;
+            /** Format: uint32 */
+            power: number;
+            /** @description Authored formula component IDs, independent of the current character. */
+            components: number[];
+            /** @description Character-specific formula, present when requested. */
+            effectiveComponents?: components["schemas"]["CharacterSpellFormulaView"] | null;
+            /** Format: double */
+            duration?: number | null;
+        };
+        /** @description Recipient source for an ordinary spellbook cast, independent of UI selection. */
+        SpellCastingRoute: "self-target" | "untargeted" | "selected-target";
+        /** @description Effective spell formula bound to the character used to evaluate it. */
+        CharacterSpellFormulaView: {
+            /** @description Character GUID to carry into component target edits, when a character is available. */
+            character?: components["schemas"]["Guid"] | null;
+        } & ({
+            /** @constant */
+            kind: "pending";
+        } | {
+            /** @description Ordered effective formula slots as component IDs, including trailing zeros. */
+            components: number[];
+            /** @description Resolved ingredients when a component catalog is available. */
+            ingredients?: components["schemas"]["SpellIngredientView"][] | null;
+            /** @constant */
+            kind: "ready";
+        } | {
+            detail: string;
+            /** @constant */
+            kind: "failed";
+        });
+        /** @description One effective formula ingredient, grouped by formula component ID. */
+        SpellIngredientView: {
+            /**
+             * Format: uint32
+             * @description ID shared with the raw slots and component catalog.
+             */
+            componentId: number;
+            /** @description Absent when the component definition is unavailable. */
+            name?: string | null;
+            /**
+             * Format: uint32
+             * @description Item template ID for `set-component-targets`, when the catalog maps one.
+             */
+            wcid?: number | null;
+            /**
+             * Format: uint8
+             * @description Number of occurrences in one cast of the spell.
+             */
+            unitsPerCast: number;
+        };
+        SpellIdPath: {
+            /**
+             * Format: uint32
+             * @description Decimal spell ID.
+             */
+            id: number;
+        };
+        SpellQuery: {
+            /** @description Include the active character's effective ingredients. */
+            include?: components["schemas"]["SpellInclude"] | null;
+        };
+        SpellComponentsQuery: {
+            /** @description Case-insensitive substring match on component name. */
+            search?: string | null;
+        };
+        /** @description Static mapping from a formula component ID to the item template used for restocking. */
+        SpellComponentView: {
+            /**
+             * Format: uint32
+             * @description ID found in spell formula slots.
+             */
+            componentId: number;
+            /**
+             * Format: uint32
+             * @description Absent for formula elements without an item template.
+             */
+            wcid?: number | null;
+            /** @description Name from the component table. */
+            name: string;
+            /** @description Restocking category when the component has one. */
+            category?: components["schemas"]["SpellComponentCategory"] | null;
+        };
+        /**
+         * @description Retail spell component categories used for the component buyer's category filter.
+         * @enum {string}
+         */
+        SpellComponentCategory: "scarab" | "herb" | "powder" | "potion" | "talisman" | "taper" | "pea";
+        /** @description Static skill metadata from `SkillTable` with retail EoR credit costs. */
+        SkillDefinitionView: {
+            description: string;
+            /** Format: uint32 */
+            id: number;
+            name: string;
+            /**
+             * Format: int32
+             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
+             */
+            trainedCost: number;
+            /**
+             * Format: int32
+             * @description Skill credit cost to upgrade from Trained to Specialized.
+             */
+            specializedCost: number;
+        };
+        /** @description Synchronous read-only world preview requests served by `POST /v1/preview`. */
+        ApiPreviewRequest: {
+            source: components["schemas"]["Guid"];
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "item-use-target";
+        } | {
+            /** @default null */
+            tool: components["schemas"]["Guid"] | null;
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "salvage";
+        } | {
+            vendor: components["schemas"]["Guid"];
+            /** @default [] */
+            buys: components["schemas"]["VendorLineSpec"][];
+            /**
+             * @description Owned item GUIDs to sell (whole stacks).
+             * @default []
+             */
+            sells: components["schemas"]["Guid"][];
+            /** @description Top up the draft from the active character's saved component targets. */
+            fill?: components["schemas"]["VendorFillOptions"] | null;
+            /** @constant */
+            kind: "vendor";
+        } | {
+            /** Format: uint32 */
+            spellId: number;
+            /** @constant */
+            kind: "spell-inspection";
+        } | {
+            intents: components["schemas"]["ProgressionCommandSpec"][];
+            /** @constant */
+            kind: "progression";
+        } | {
+            /** @description Source identity; container transfers also accept accessible external contents. */
+            item: components["schemas"]["Guid"];
+            /** @description User-selected target identity or equipment location. */
+            target: components["schemas"]["InventoryTarget"];
+            /** @constant */
+            kind: "inventory";
+        } | {
+            crystal: components["schemas"]["Guid"];
+            purpose: components["schemas"]["HousingPaymentPurpose"];
+            /** @default [] */
+            items: components["schemas"]["Guid"][];
+            /**
+             * @default {
+             *       "kind": "quote"
+             *     }
+             */
+            operation: components["schemas"]["HousingPreviewOperation"];
+            /** @constant */
+            kind: "housing-payment";
+        } | {
+            rays: components["schemas"]["RaycastSpec"][];
+            /**
+             * @description When `true`, also tests ray occlusion against solid closed dynamic doors.
+             * @default false
+             */
+            includeDynamicDoors: boolean;
+            /** @constant */
+            kind: "raycast";
+        } | {
+            /**
+             * @description Sweep start position (defaults to the local player's position).
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /** @description Sweep target position. */
+            to: components["schemas"]["WorldPosition"];
+            /**
+             * Format: float
+             * @description Sphere radius in meters (default `0.35`; must be finite and in `(0.01, 5.0]`).
+             * @default null
+             */
+            radius: number | null;
+            /**
+             * Format: float
+             * @description Optional vertical offset in meters added to both `from.coords.z` and `to.coords.z`
+             *      (must be finite and in `[-5.0, 10.0]`). Overrides the default `+0.5m` lift on an
+             *      omitted `from` so both endpoints share the exact same lift above feet elevation.
+             * @default null
+             */
+            heightOffset: number | null;
+            /** @constant */
+            kind: "sphere-sweep";
+        } | {
+            /**
+             * @description Start position (defaults to the local player's position). May be indoor or outdoor.
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /** @description Target position anywhere in the resident scene or outdoors within `8192m`. */
+            to: components["schemas"]["WorldPosition"];
+            /**
+             * @description Optional indoor EnvCell GUID corridor (`1..=256`) constraining indoor search.
+             * @default null
+             */
+            corridorCellIds: components["schemas"]["Guid"][] | null;
+            /**
+             * @description Optional indoor EnvCell GUIDs (`0..=256`) to exclude from indoor routing.
+             * @default null
+             */
+            avoidCellIds: components["schemas"]["Guid"][] | null;
+            /**
+             * @description Optional circular hazard/mob avoidance zones (`0..=64`) applied at query time.
+             * @default null
+             */
+            avoidPositions: components["schemas"]["PathAvoidZoneSpec"][] | null;
+            /**
+             * Format: float
+             * @description Maximum vertical drop (meters) allowed across authored indoor drop portals (default
+             *      `0.0`, walkable-only; finite in `[0.0, 12.0]`).
+             * @default null
+             */
+            maxDropHeight: number | null;
+            /**
+             * Format: float
+             * @description Optional horizontal arrival tolerance in meters around `to` (default `1.0`; finite in
+             *      `[0.0, 8.0]`) — useful for behind-counter vendors or solid props/chests.
+             * @default null
+             */
+            arrivalRadius: number | null;
+            /**
+             * @description When `true` (default `false`), an outdoor caller targeting an indoor entity may stop at
+             *      an exterior walkable point within `arrivalRadius` when the target cell (or a 1–2 hop
+             *      portal neighbor) exposes an exterior service window with clear chest-height static LOS.
+             * @default false
+             */
+            allowWindowReach: boolean;
+            /**
+             * Format: float
+             * @description Minimum upward walkable surface normal Z (default retail `0.66417414`; finite in
+             *      `(0.0, 1.0]`).
+             * @default null
+             */
+            minSlopeNormalZ: number | null;
+            /**
+             * @description When `true` (default), treats currently visible/retained solid closed dynamic doors as
+             *      obstacles (routing around open detours first, or reporting `blockedByDoor` when all
+             *      routes pass through a closed door).
+             * @default true
+             */
+            includeDynamicDoors: boolean;
+            /**
+             * @description When `true` (default), avoids currently visible/retained non-target world portal
+             *      trigger zones (portals covering `to` are automatically exempted).
+             * @default true
+             */
+            avoidPortals: boolean;
+            /** @constant */
+            kind: "path";
+        } | {
+            /**
+             * @description Printed AC outdoor map coordinates (e.g. `"42.3N, 15.8E"` or `"12.5S 8.2W"`).
+             * @default null
+             */
+            coords: string | null;
+            /**
+             * @description Outdoor `WorldPosition` to convert to AC map coordinates.
+             * @default null
+             */
+            position: components["schemas"]["WorldPosition"] | null;
+            /** @constant */
+            kind: "outdoor-coords";
+        } | {
+            /**
+             * @description Optional hypothetical grounded takeoff position (defaults to the local player's live
+             *      pose). Enables verifying multi-hop ledge-to-ledge jump chains before taking the first jump.
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /** @description Target surface position (outdoor or indoor cell `WorldPosition`). */
+            target: components["schemas"]["WorldPosition"];
+            /**
+             * @description Optional walkable surface normal (e.g. from `raycast`); defaults to `(0, 0, 1)`.
+             * @default null
+             */
+            normal: components["schemas"]["Vector3"] | null;
+            /**
+             * Format: float
+             * @description Optional explicit jump power in `[0.001, 1.0]`; when omitted, auto-solves the lowest verified arc.
+             * @default null
+             */
+            power: number | null;
+            /**
+             * @description When `true`, returns sampled `WorldPosition` points along the collision-simulated trajectory.
+             * @default false
+             */
+            includeTrajectory: boolean;
+            /** @constant */
+            kind: "jump-to";
+        } | {
+            /**
+             * @description Reference origin for radial/vertical windowing and distance sorting (defaults to the
+             *      local player's current position).
+             * @default null
+             */
+            center: components["schemas"]["WorldPosition"] | null;
+            /**
+             * @description Optional indoor EnvCell GUIDs (`1..=64`, same landblock as `center`) to scan directly
+             *      (for example, all cells in a vertical shaft). When omitted, scans resident geometry
+             *      within `radius` around `center`.
+             * @default null
+             */
+            cellIds: components["schemas"]["Guid"][] | null;
+            /**
+             * Format: float
+             * @description Planar search radius in meters when `cellIds` is omitted (default `15.0`; finite in
+             *      `[1.0, 48.0]`).
+             * @default null
+             */
+            radius: number | null;
+            /**
+             * Format: float
+             * @description Optional minimum Z offset relative to `center.coords.z` (meters).
+             * @default null
+             */
+            minZOffset: number | null;
+            /**
+             * Format: float
+             * @description Optional maximum Z offset relative to `center.coords.z` (meters).
+             * @default null
+             */
+            maxZOffset: number | null;
+            /**
+             * Format: float
+             * @description Horizontal standing clearance radius in meters verified above each pad (default `0.35`;
+             *      finite in `[0.15, 1.0]`).
+             * @default null
+             */
+            clearanceRadius: number | null;
+            /**
+             * Format: uint
+             * @description Maximum clustered pads returned, sorted by ascending 3D distance from `center`
+             *      (default `64`; `1..=256`).
+             * @default null
+             */
+            limit: number | null;
+            /**
+             * @description When `true`, pre-filters pads by ballistic jump range and runs the collision-backed
+             *      `jump-to` solver from `from` (defaults to the player's current pose) to populate `jump`.
+             * @default false
+             */
+            checkJumpReachable: boolean;
+            /**
+             * @description Optional hypothetical grounded takeoff position used when `checkJumpReachable: true`
+             *      (defaults to the local player's live pose).
+             * @default null
+             */
+            from: components["schemas"]["WorldPosition"] | null;
+            /** @constant */
+            kind: "walkable-surfaces";
+        };
+        VendorLineSpec: {
+            item: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            amount: number;
+        };
+        /** @description User-selected restrictions for a component fill. */
+        VendorFillOptions: {
+            /** @description If set, fill only this retail category. */
+            category?: components["schemas"]["SpellComponentCategory"] | null;
+            /**
+             * Format: uint32
+             * @description Ceiling on the additional cost of this fill, in pyreals.
+             */
+            budget?: number | null;
+        };
+        /** @description Identity-based destination; no frontend array positions cross this boundary. */
+        InventoryTarget: {
+            /** @constant */
+            kind: "unequip";
+        } | {
+            /**
+             * @description Optional carried-container preference from scripting; allocation may use other packs.
+             * @default null
+             */
+            container: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "pickup";
+        } | {
+            /** @constant */
+            kind: "ground";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "give";
+        } | {
+            /** Format: uint32 */
+            amount: number;
+            /** @default null */
+            container: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "split";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "item";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @default null
+             */
+            amount: number | null;
+            /** @constant */
+            kind: "stack";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "container";
+        } | {
+            /** Format: uint32 */
+            mask: number;
+            /** @constant */
+            kind: "equipment";
+        } | {
+            /** @default false */
+            alternate: boolean;
+            /** @constant */
+            kind: "equip-preferred";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "pack";
+        };
+        /** @description Draft editing is evaluated against current inventory and requirement facts. */
+        HousingPreviewOperation: {
+            /** @constant */
+            kind: "quote";
+        } | {
+            /**
+             * Format: uint32
+             * @description Requirement template in the draft's accepted purchase/maintenance purpose.
+             */
+            wcid: number;
+            /** @description Actual carried inventory source, never a template identifier. */
+            item: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "add";
+        } | {
+            /**
+             * Format: uint32
+             * @description Requirement template to fill without changing other rows.
+             */
+            wcid: number;
+            /** @constant */
+            kind: "fill";
+        };
+        /**
+         * @description One ray segment for batch static collision raycasting (`POST /v1/preview` `raycast`).
+         *
+         *      Rays automatically cross indoor EnvCell portals and indoor/outdoor building doorways along
+         *      `from -> to`. Indoors, set `from.landblockId` to the EnvCell containing `from.coords` (when
+         *      `from.coords` lies outside `from.landblockId`, placement recovers only if a single resident
+         *      cell volume contains it).
+         */
+        RaycastSpec: {
+            /**
+             * @description Start position; defaults to the local player's position + 1.5m eye height when omitted.
+             * @default null
+             */
+            from: components["schemas"]["RaycastPoint"] | null;
+            /** @description End target position in world coordinates. */
+            to: components["schemas"]["RaycastPoint"];
+        };
+        /**
+         * @description World point accepted by `POST /v1/preview` (`kind: "raycast"`).
+         *
+         *      Accepts either a rotation-free `WorldPoint` (`{ landblockId, coords }`, such as
+         *      `ScreenshotCameraView.position`) or a full `WorldPosition` (the optional `rotation` field is
+         *      accepted and ignored so callers can also pass `self.position` or `entity.position` directly).
+         */
+        RaycastPoint: {
+            landblockId: components["schemas"]["Guid"];
+            coords: components["schemas"]["Vector3"];
+            rotation?: components["schemas"]["Quaternion"] | null;
+        };
+        /** @description One circular hazard/avoidance zone accepted by `POST /v1/preview` (`kind: "path"`). */
+        PathAvoidZoneSpec: {
+            /** @description Center of the avoid zone (indoor or outdoor `WorldPosition`). */
+            position: components["schemas"]["WorldPosition"];
+            /**
+             * Format: float
+             * @description Horizontal exclusion radius in meters (default `3.0`; finite in `[0.5, 25.0]`).
+             * @default null
+             */
+            radius: number | null;
+        };
+        /** @description Discriminated union of responses returned by `POST /v1/preview` and WS `preview` requests. */
+        ApiPreviewResponse: ({
+            /** @constant */
+            kind: "item-use-target";
+        } & components["schemas"]["ItemUseTargetPreview"]) | {
+            outcome: components["schemas"]["SalvagePreview"];
+            /** @constant */
+            kind: "salvage";
+        } | ({
+            /** @constant */
+            kind: "vendor";
+        } & components["schemas"]["VendorPreviewView"]) | {
+            outcome: components["schemas"]["SpellInspectionPreview"];
+            /** @constant */
+            kind: "spell-inspection";
+        } | ({
+            /** @constant */
+            kind: "progression";
+        } & components["schemas"]["ProgressionPreview"]) | {
+            outcome: components["schemas"]["InventoryPreviewView"];
+            /** @constant */
+            kind: "inventory";
+        } | {
+            outcome: components["schemas"]["HousingPreviewOutcome"];
+            /** @constant */
+            kind: "housing-payment";
+        } | ({
+            /** @constant */
+            kind: "raycast";
+        } & components["schemas"]["RaycastPreview"]) | ({
+            /** @constant */
+            kind: "sphere-sweep";
+        } & components["schemas"]["SphereSweepPreview"]) | ({
+            /** @constant */
+            kind: "path";
+        } & components["schemas"]["PathPreview"]) | ({
+            /** @constant */
+            kind: "outdoor-coords";
+        } & components["schemas"]["OutdoorCoordsPreview"]) | ({
+            /** @constant */
+            kind: "jump-to";
+        } & components["schemas"]["JumpToPreview"]) | ({
+            /** @constant */
+            kind: "walkable-surfaces";
+        } & components["schemas"]["WalkableSurfacesPreview"]);
+        /**
+         * @description Result of `ApiPreviewRequest::ItemUseTarget`.
+         *
+         *      Reflects client-side targeting bitmask, ownership, and location checks (plus lockpick chance).
+         *      Because Asheron's Call crafting recipes are server-authoritative, `eligible: true` means the
+         *      client permits sending `use-item` — not that a crafting recipe exists for the pair.
+         */
+        ItemUseTargetPreview: {
+            eligible: boolean;
+            /** @description Client-side reason why targeting is rejected when `eligible == false`; omitted when eligible. */
+            reason?: string | null;
+            /** Format: double */
+            lockpickSuccessPercent?: number | null;
+        };
+        /** @description Evaluation verdict for `VendorPreviewView`. */
+        VendorPreviewOutcomeView: {
+            quote: components["schemas"]["VendorDraftQuoteView"];
+            fill?: components["schemas"]["VendorFillView"] | null;
+            /** @constant */
+            kind: "ready";
+        } | {
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        };
+        /** @description Complete price and affordability breakdown for a valid vendor trade draft. */
+        VendorDraftQuoteView: {
+            buys: components["schemas"]["VendorLineQuoteView"][];
+            sells: components["schemas"]["VendorLineQuoteView"][];
+            currencies: components["schemas"]["VendorCurrencyQuoteView"][];
+            affordable: boolean;
+        };
+        /** @description Quoted single buy or sell line inside `VendorDraftQuoteView`. */
+        VendorLineQuoteView: {
+            item: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            amount: number;
+            /** Format: uint32 */
+            total: number;
+            /** Format: uint32 */
+            mergeKey?: number | null;
+        };
+        /** @description Projected balance of one currency affected by a vendor trade draft. */
+        VendorCurrencyQuoteView: {
+            /** Format: uint32 */
+            wcid: number;
+            name: string;
+            /** Format: uint32 */
+            current: number;
+            /** Format: int64 */
+            projected: number;
+        };
+        /** @description Proposed additions and any remaining limits on the fill. */
+        VendorFillView: {
+            /** @description Exact vendor-trade payload after adding available components. */
+            draft: components["schemas"]["VendorTradeSpec"];
+            /** @description Unavailable quantities for evaluated targets. */
+            shortfalls: components["schemas"]["ComponentShortfall"][];
+            /** @description The next component's purchase would have exceeded the additional budget. */
+            budgetReached: boolean;
+        };
+        VendorTradeSpec: {
+            vendor: components["schemas"]["Guid"];
+            /** @default [] */
+            buys: components["schemas"]["VendorLineSpec"][];
+            /**
+             * @description Owned item GUIDs to sell (whole stacks).
+             * @default []
+             */
+            sells: components["schemas"]["Guid"][];
+        };
+        /** @description Components that still need stock after the fill. */
+        ComponentShortfall: {
+            /** @description Display name, or the item template ID if the definition is unresolved. */
+            name: string;
+            /**
+             * Format: uint32
+             * @description Additional units needed to reach the target.
+             */
+            quantity: number;
+        };
+        /** @description Result of `ApiPreviewRequest::Vendor`. */
+        VendorPreviewView: {
+            /** Format: uint32 */
+            sequence: number;
+            vendor: components["schemas"]["Guid"];
+            outcome: components["schemas"]["VendorPreviewOutcomeView"];
+        };
+        /** @description Result of `ApiPreviewRequest::SpellInspection`. */
+        SpellInspectionPreview: {
+            /** @constant */
+            kind: "pending";
+        } | {
+            /** @constant */
+            kind: "missing";
+        } | {
+            /** Format: float */
+            rangeMetres: number;
+            formula: components["schemas"]["SpellFormulaPreview"];
+            readiness: components["schemas"]["SpellCastReadinessView"];
+            /** @constant */
+            kind: "ready";
+        };
+        /** @description Formula availability inside `SpellInspectionPreview::Ready`. */
+        SpellFormulaPreview: {
+            /** @constant */
+            kind: "pending";
+        } | {
+            /** @description Ordered effective formula slots as component IDs, including trailing zeros. */
+            components: number[];
+            /** @description Resolved ingredients when a component catalog is available. */
+            ingredients?: components["schemas"]["SpellIngredientView"][] | null;
+            /** @constant */
+            kind: "ready";
+        } | {
+            detail: string;
+            /** @constant */
+            kind: "failed";
+        };
+        /** @description Live character prerequisites for casting an inspected spell right now. */
+        SpellCastReadinessView: {
+            /** @description Whether the character knows this spell (`null` before spellbook login state arrives). */
+            known?: boolean | null;
+            /** @description Whether a casting implement (`EquipMask::CASTER`) is currently equipped. */
+            hasCasterEquipped: boolean;
+            /** @description Whether the character is currently in `"magic"` combat mode. */
+            inMagicMode: boolean;
+            /** @description Whether current mana is at least the spell's `baseMana` (`null` if spell metadata is absent). */
+            sufficientMana?: boolean | null;
+            /**
+             * @description Whether carried/equipped inventory satisfies every component in the effective formula
+             *      (accounting for foci, infused-school augmentations, and prismatic tapers; `null` while
+             *      formula, component catalog, or inventory rosters are pending).
+             */
+            hasComponents?: boolean | null;
+            /**
+             * @description Missing component deficits when `hasComponents` is `false`; omitted when all required
+             *      components are present or readiness is pending.
+             */
+            missingComponents?: components["schemas"]["MissingSpellComponentView"][] | null;
+        };
+        /** @description One missing spell component deficit reported inside `SpellCastReadinessView`. */
+        MissingSpellComponentView: {
+            /**
+             * Format: uint32
+             * @description Formula component ID from the effective spell formula.
+             */
+            componentId: number;
+            /** @description Component name from the static catalog, when available. */
+            name?: string | null;
+            /**
+             * Format: uint32
+             * @description Item template WCID required in carried or equipped inventory.
+             */
+            wcid: number;
+            /**
+             * Format: uint8
+             * @description Units required for a single cast.
+             */
+            required: number;
+            /**
+             * Format: uint32
+             * @description Units currently carried or equipped.
+             */
+            available: number;
+        };
+        /** @description One quoted intent row returned by `ApiPreviewRequest::Progression`. */
+        ProgressionEvaluationView: {
+            intent: components["schemas"]["ProgressionCommandSpec"];
+            outcome: components["schemas"]["ProgressionQuoteOutcomeView"];
+        };
+        /** @description Evaluation outcome for one intent in `ProgressionPreview`. */
+        ProgressionQuoteOutcomeView: {
+            /** Format: uint32 */
+            resultingRanks: number;
+            /** Format: uint32 */
+            xpSpent: number;
+            /** Format: uint32 */
+            creditsSpent: number;
+            /** @description Current available experience as a decimal string. */
+            availableXp: string;
+            /** Format: uint32 */
+            availableCredits: number;
+            /** @constant */
+            kind: "available";
+        } | {
+            reason: components["schemas"]["ProgressionUnavailableView"];
+            /** @constant */
+            kind: "unavailable";
+        };
+        /** @description Typed reason a progression intent cannot currently be executed. */
+        ProgressionUnavailableView: {
+            /** @constant */
+            kind: "character-not-ready";
+        } | {
+            /** @constant */
+            kind: "awaiting-target-update";
+        } | {
+            /** @constant */
+            kind: "character-unavailable";
+        } | {
+            /** @constant */
+            kind: "target-unavailable";
+        } | {
+            /** @constant */
+            kind: "not-trainable";
+        } | {
+            /** @constant */
+            kind: "already-trained";
+        } | {
+            /** @constant */
+            kind: "skill-not-trained";
+        } | {
+            /** @constant */
+            kind: "invalid-rank-count";
+        } | {
+            /** @constant */
+            kind: "rank-cap";
+        } | {
+            /** Format: uint32 */
+            required: number;
+            /** @description Available experience as a decimal string. */
+            available: string;
+            /** @constant */
+            kind: "insufficient-xp";
+        } | {
+            /** Format: uint32 */
+            required: number;
+            /** Format: uint32 */
+            available: number;
+            /** @constant */
+            kind: "insufficient-credits";
+        } | {
+            /** @constant */
+            kind: "inconsistent-experience";
+        };
+        /** @description Batched dry-run progression quote response (`POST /v1/preview` `progression`). */
+        ProgressionPreview: {
+            evaluations: components["schemas"]["ProgressionEvaluationView"][];
+        };
+        /** @description Result of `ApiPreviewRequest::Inventory` (normalized from core's `InventoryPreview`). */
+        InventoryPreviewView: {
+            /** Format: uint32 */
+            maxAmount: number;
+            /** @constant */
+            kind: "split";
+        } | {
+            /** @constant */
+            kind: "noop";
+        } | {
+            /** Format: uint32 */
+            amount: number;
+            /** @constant */
+            kind: "merge";
+        } | {
+            /** @constant */
+            kind: "move";
+        } | {
+            /** @constant */
+            kind: "drop";
+        } | {
+            /** @constant */
+            kind: "give";
+        } | {
+            displaced: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "equip";
+        } | {
+            /** @constant */
+            kind: "swap";
+        } | {
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        };
+        /** @description Selected objects and accounting, or a specific evaluation refusal. */
+        HousingPreviewOutcome: {
+            /** @description Existing IDs plus auto-filled IDs; no inventory transfer occurs. */
+            items: components["schemas"]["Guid"][];
+            /** @description World-owned consumption, contribution, excess, and shortfall. */
+            quote: components["schemas"]["HousingPaymentQuote"];
+            /** @description Auto-fill exclusions, such as missing descriptions, shown in draft feedback. */
+            unavailable: string[];
+            /** @constant */
+            kind: "ready";
+        } | {
+            /** @description User-facing refusal, never parsed back into execution state. */
+            reason: string;
+            /** @constant */
+            kind: "rejected";
+        };
+        /** @description Shared quote read by draft presentation and submission admission. */
+        HousingPaymentQuote: {
+            /** @description One result per requirement, including already-paid requirements. */
+            lines: components["schemas"]["HousingPaymentLine"][];
+            /** @description True when this draft covers every outstanding requirement. */
+            complete: boolean;
+            /** @description True when this draft would contribute at least one required item/value. */
+            contributes: boolean;
+        };
+        /** @description Requirement-specific consumption and shortfall, in server requirement order. */
+        HousingPaymentLine: {
+            /**
+             * Format: uint32
+             * @description Requirement template; names and totals come from accepted housing facts.
+             */
+            wcid: number;
+            /**
+             * @description All selected matching GUIDs in draft order, including sources not consumed.
+             *      Requirement-row editing uses these identities rather than consumption amounts.
+             */
+            sources: components["schemas"]["Guid"][];
+            /** @description Physical sources in ACE's consumption order. */
+            consumption: components["schemas"]["HousingPaymentConsumption"][];
+            /**
+             * Format: uint32
+             * @description Contribution credited toward the outstanding requirement.
+             */
+            credited: number;
+            /**
+             * Format: uint64
+             * @description Already-paid progress plus this draft's effective contribution, for compact progress UI.
+             */
+            effectivePaid: number;
+            /**
+             * Format: uint32
+             * @description Remaining amount after this draft's contribution.
+             */
+            shortfall: number;
+            /**
+             * Format: uint64
+             * @description Consumed value exceeding credited value, including rounded-up trade notes.
+             */
+            excess: number;
+        };
+        /** @description One physical source consumed for a quoted requirement. */
+        HousingPaymentConsumption: {
+            /** @description Inventory object whose stack will be consumed or split. */
+            item: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @description Expected number of physical items consumed from that object.
+             */
+            quantity: number;
+            /**
+             * Format: uint64
+             * @description Value consumed; denomination rounding may exceed the credited contribution.
+             */
+            value: number;
+        };
+        /** @description One ray result within `RaycastPreview`. */
+        RaycastHitView: {
+            /** @description `true` when the ray intersected static geometry or a blocking dynamic door before reaching `to`. */
+            hit: boolean;
+            /**
+             * Format: float
+             * @description Hit distance from `from` in meters, or `null` on miss.
+             */
+            distance?: number | null;
+            /**
+             * @description Normalized world position of the first hit (`landblockId` set to the hit indoor EnvCell or
+             *      outdoor cell, ready to pass into markers/pathing), or `null` on miss.
+             */
+            position?: components["schemas"]["WorldPosition"] | null;
+            /** @description Unit surface normal at the hit point in AC coordinates (`+Z` up), or `null` on miss. */
+            normal?: components["schemas"]["Vector3"] | null;
+            /** @description Populated with the occluding door's GUID when `includeDynamicDoors: true` hit a closed door. */
+            entityGuid?: components["schemas"]["Guid"] | null;
+            /** @description `true` when part of the ray crossed an unloaded/uncovered landblock. */
+            uncovered: boolean;
+            /**
+             * @description Actual starting pose when it differed from the caller's request — either because `from: null`
+             *      was clamped below a low ceiling/lintel/sloped wall, or because an explicit indoor `from`
+             *      fell outside `from.landblockId` into outdoors or another cell. Omitted on normal rays.
+             */
+            resolvedOrigin?: components["schemas"]["WorldPosition"] | null;
+        };
+        /** @description Result of `ApiPreviewRequest::Raycast`. */
+        RaycastPreview: {
+            results: components["schemas"]["RaycastHitView"][];
+        };
+        /** @description Result of `ApiPreviewRequest::SphereSweep`. */
+        SphereSweepPreview: {
+            blocked: boolean;
+            anchor: components["schemas"]["Guid"];
+            /** Format: float */
+            fraction: number;
+            point: components["schemas"]["Vector3"];
+            normal?: components["schemas"]["Vector3"] | null;
+            uncovered: boolean;
+        };
+        /** @description Structured diagnostic reason returned when [`PathResult::reachable`] is `false`. */
+        PathFailureReason: "start-off-mesh" | "goal-off-mesh" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
+        /** @description Result of unified `ApiPreviewRequest::Path`. */
+        PathPreview: {
+            /**
+             * @description `true` when a traversable route (full to `to`, or receding-horizon leg toward a far-field
+             *      outdoor target) exists without hitting a currently visible/retained solid closed door.
+             */
+            reachable: boolean;
+            /**
+             * @description `true` when `waypoints` reach `to` (or within `arrivalRadius`); `false` when returning a
+             *      receding-horizon resident frontier prefix toward a non-resident outdoor target, or when
+             *      `reachable` is `false`.
+             */
+            reachedGoal: boolean;
+            /**
+             * @description Ordered, funnel-smoothed 3D `WorldPosition` waypoints ready for `steer`
+             *      (`kind: "follow-path"`), capped at `128`. Each waypoint carries its exact owning
+             *      `landblockId` (indoor `EnvCell` ID indoors, normalized outdoor cell ID outdoors).
+             */
+            waypoints: components["schemas"]["WorldPosition"][];
+            /** @description Indices into `waypoints` where the path steps across a directed vertical drop portal. */
+            dropWaypointIndices?: number[];
+            /**
+             * Format: float
+             * @description Total 3D polyline length of `waypoints` from `from` in meters.
+             */
+            totalDistance: number;
+            /**
+             * Format: float
+             * @description Remaining estimated macro distance (meters) from the final waypoint to `to` when
+             *      `reachedGoal` is `false` and macro terrain routing ran.
+             */
+            macroRemainingDistance?: number | null;
+            /**
+             * @description Present when `includeDynamicDoors: true` and all routes are blocked by a currently visible/
+             *      retained solid closed dynamic door.
+             */
+            blockedByDoor?: components["schemas"]["Guid"] | null;
+            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
+            failureReason?: components["schemas"]["PathFailureReason"] | null;
+        };
+        /** @description Result of `ApiPreviewRequest::OutdoorCoords`. */
+        OutdoorCoordsPreview: {
+            /**
+             * @description Canonical outdoor `WorldPosition` (on `coords -> position` conversion, `coords.z` is sampled
+             *      from resident terrain when `terrainResident` is `true`, or from the static terrain catalog
+             *      when non-resident, falling back to `0.0` only if no terrain source is available; on
+             *      `position -> coords`, preserves the caller's `coords.z`).
+             */
+            position: components["schemas"]["WorldPosition"];
+            /** @description Equivalent AC outdoor map coordinates (`lat`, `lon`, `alt`, and printed `label`). */
+            outdoorCoords: components["schemas"]["OutdoorCoordsView"];
+            /**
+             * @description `true` when `coords` was resolved against resident terrain (`false` when sampled from the
+             *      static terrain catalog or unavailable).
+             */
+            terrainResident: boolean;
+        };
+        /** @description Result of `ApiPreviewRequest::JumpTo`. */
+        JumpToPreview: {
+            /** @description `true` iff a collision-verified arc lands on the requested target surface. */
+            reachable: boolean;
+            /**
+             * Format: float
+             * @description Selected or auto-solved jump power (`null` if pre-flight validation failed).
+             */
+            power?: number | null;
+            /**
+             * Format: float
+             * @description Optional decoupled horizontal launch speed in m/s selected by auto-solve on deep downward
+             *      drops (e.g. under low doorway lintels). Pass back alongside `power` on `jump-to` to replay
+             *      the exact previewed trajectory.
+             */
+            horizontalSpeedOverride?: number | null;
+            /**
+             * @description Predicted first-impact touchdown surface position (not the final post-slide resting
+             *      position; the character may coast slightly forward on touchdown under ground friction),
+             *      or the closest diagnostic landing when `reachable == false`.
+             */
+            landedPosition?: components["schemas"]["WorldPosition"] | null;
+            /**
+             * Format: float
+             * @description Maximum body Z altitude reached along the predicted trajectory (useful under low ceilings).
+             */
+            apexZ?: number | null;
+            /**
+             * Format: uint32
+             * @description Predicted flight duration in milliseconds for the selected or best attempt.
+             */
+            flightDurationMs?: number | null;
+            /** @description Structured reason when `reachable == false`. */
+            reason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
+            /**
+             * Format: uint8
+             * @description Number of collision rollouts performed (`0` on pre-flight rejection, `1` for explicit power, `1..=17` for auto-solve).
+             */
+            attempts: number;
+            /**
+             * @description Sampled `WorldPosition` points along the collision-simulated physics trajectory, present
+             *      when `includeTrajectory: true` was requested.
+             */
+            trajectory?: components["schemas"]["WorldPosition"][] | null;
+        };
+        /** @description One clearance-verified walkable landing pad returned by `ApiPreviewRequest::WalkableSurfaces`. */
+        WalkableSurfaceView: {
+            /** @description Representative clearance-verified standing point on the pad (ready for `jump-to`). */
+            position: components["schemas"]["WorldPosition"];
+            /** @description Average unit upward surface normal (`normal.z >= 0.664`, ready for `jump-to`). */
+            normal: components["schemas"]["Vector3"];
+            /**
+             * Format: float
+             * @description Approximate planar (XY) area of the clustered pad in square meters.
+             */
+            area: number;
+            /** @description Minimum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
+            boundsMin: components["schemas"]["Vector3"];
+            /** @description Maximum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
+            boundsMax: components["schemas"]["Vector3"];
+            /** @description Jump reachability from `from` (or current pose), populated when `checkJumpReachable: true`. */
+            jump?: components["schemas"]["WalkableSurfaceJumpView"] | null;
+        };
+        /** @description Jump-reachability summary attached to a `WalkableSurfaceView` when `checkJumpReachable: true`. */
+        WalkableSurfaceJumpView: {
+            /** @description `true` iff a collision-verified jump arc lands on this pad. */
+            reachable: boolean;
+            /**
+             * Format: float
+             * @description Lowest verified jump power in `[0.001, 1.0]` when reachable.
+             */
+            power?: number | null;
+            /** @description Predicted touchdown surface position (when verified or a close miss was simulated). */
+            landedPosition?: components["schemas"]["WorldPosition"] | null;
+            /**
+             * Format: float
+             * @description Maximum body Z altitude reached along the simulated arc.
+             */
+            apexZ?: number | null;
+            /** @description Structured reason when `reachable == false`. */
+            reason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
+        };
+        /** @description Result of `ApiPreviewRequest::WalkableSurfaces`. */
+        WalkableSurfacesPreview: {
+            /** @description Clustered landing pads sorted by ascending 3D distance from `center`. */
+            surfaces: components["schemas"]["WalkableSurfaceView"][];
+            /** @description `true` when more valid pads were discovered than `limit`. */
+            truncated: boolean;
+        };
+        /** @description Request envelope for `POST /v1/command`. */
+        CommandRequest: {
+            command: components["schemas"]["ApiCommand"];
+            /**
+             * @default {
+             *       "until": "accepted"
+             *     }
+             */
+            wait: components["schemas"]["WaitPolicy"];
         };
         /**
          * @description Unified mutation command accepted by `POST /v1/command`, `WS /v1/ws`, TUI V8 scripting, and
@@ -1622,11 +5883,11 @@ export interface components {
             /** @constant */
             kind: "logout";
         } | {
+            /** Format: uint64 */
+            requestId: number;
             accepted: boolean;
             /** @constant */
             kind: "respond-confirmation";
-            /** Format: uint64 */
-            requestId: number;
         } | {
             action: components["schemas"]["ChatCommandSpec"];
             /** @constant */
@@ -1656,10 +5917,10 @@ export interface components {
             /** @constant */
             kind: "progression";
         } | {
-            /** @constant */
-            kind: "set-character-title";
             /** Format: uint32 */
             titleId: number;
+            /** @constant */
+            kind: "set-character-title";
         } | {
             /** @constant */
             kind: "suicide";
@@ -1672,41 +5933,41 @@ export interface components {
             /** @constant */
             kind: "abandon-contract";
         } | {
-            changes: components["schemas"]["ComponentTargetChanges"];
             character: components["schemas"]["Guid"];
+            changes: components["schemas"]["ComponentTargetChanges"];
             /** @constant */
             kind: "set-component-targets";
         } | {
-            /** @constant */
-            kind: "set-character-option";
             option: components["schemas"]["CharacterOption"];
             value: boolean;
+            /** @constant */
+            kind: "set-character-option";
         } | {
+            mode: components["schemas"]["CombatModeSpec"];
             /** @constant */
             kind: "set-combat-mode";
-            mode: components["schemas"]["CombatModeSpec"];
         } | {
+            target: components["schemas"]["Guid"];
+            profile: components["schemas"]["AttackProfileSpec"];
             /** @constant */
             kind: "begin-combat";
-            profile: components["schemas"]["AttackProfileSpec"];
-            target: components["schemas"]["Guid"];
         } | {
+            profile: components["schemas"]["AttackProfileSpec"];
             /** @constant */
             kind: "update-combat-profile";
-            profile: components["schemas"]["AttackProfileSpec"];
         } | {
             /** @constant */
             kind: "stop-combat";
         } | {
+            /** Format: uint32 */
+            spellId: number;
             aim: components["schemas"]["SpellCastAim"];
             /** @constant */
             kind: "cast-spell";
-            /** Format: uint32 */
-            spellId: number;
         } | {
+            posture: components["schemas"]["RestPosture"];
             /** @constant */
             kind: "set-rest-posture";
-            posture: components["schemas"]["RestPosture"];
         } | {
             /** @constant */
             kind: "cancel-rest-posture";
@@ -1716,21 +5977,21 @@ export interface components {
             kind: "recall";
         } | {
             guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "use-entity";
             /**
              * @description When `true`, bypasses local client-side `useCapability` pre-checks and sends the use
              *      packet anyway (the game server still enforces actual rules).
              * @default false
              */
             unrestricted: boolean;
+            /** @constant */
+            kind: "use-entity";
         } | {
+            guid: components["schemas"]["Guid"];
             /**
              * @description When true, fetches background facts only without inspector output.
              * @default false
              */
             factsOnly: boolean;
-            guid: components["schemas"]["Guid"];
             /** @constant */
             kind: "request-appraisal";
         } | {
@@ -1739,32 +6000,32 @@ export interface components {
             kind: "query-health";
         } | {
             book: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "read-book-page";
             /** Format: uint32 */
             pageIndex: number;
-        } | {
             /** @constant */
-            kind: "use-item";
+            kind: "read-book-page";
+        } | {
             source: components["schemas"]["Guid"];
             /** @default null */
             target: components["schemas"]["Guid"] | null;
-        } | {
-            items: components["schemas"]["Guid"][];
             /** @constant */
-            kind: "salvage";
+            kind: "use-item";
+        } | {
             /**
              * @description Optional explicit Ust GUID; discovers the first carried Ust when omitted.
              * @default null
              */
             tool: components["schemas"]["Guid"] | null;
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "salvage";
         } | {
             /** @description Source identity; container transfers also accept accessible external contents. */
             item: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "inventory";
             /** @description User-selected target identity or equipment location. */
             target: components["schemas"]["InventoryTarget"];
+            /** @constant */
+            kind: "inventory";
         } | {
             bindings: components["schemas"]["EquipmentBindingSpec"][];
             /** @constant */
@@ -1782,55 +6043,55 @@ export interface components {
             /** @constant */
             kind: "trade";
         } | {
+            vendor: components["schemas"]["Guid"];
             /** @default [] */
             buys: components["schemas"]["VendorLineSpec"][];
-            /** @constant */
-            kind: "vendor-trade";
             /**
              * @description Owned item GUIDs to sell (whole stacks).
              * @default []
              */
             sells: components["schemas"]["Guid"][];
-            vendor: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "vendor-trade";
         } | {
             action: components["schemas"]["HousingCommandSpec"];
             /** @constant */
             kind: "housing";
         } | {
             goal: components["schemas"]["LocalSteeringGoal"];
-            /** @constant */
-            kind: "steer";
-            /**
-             * Format: uint32
-             * @description Optional overall safety timeout in milliseconds.
-             * @default null
-             */
-            maxDurationMs: number | null;
             /**
              * Format: uint32
              * @description Fail with `Stuck` if distance fails to decrease by >= 0.15m within this window.
              * @default 2000
              */
             stuckTimeoutMs: number;
+            /**
+             * Format: uint32
+             * @description Optional overall safety timeout in milliseconds.
+             * @default null
+             */
+            maxDurationMs: number | null;
+            /** @constant */
+            kind: "steer";
         } | {
             /** @constant */
             kind: "stop-movement";
         } | {
+            /** @default walk */
+            gait: components["schemas"]["Gait"];
+            /** @default null */
+            longitudinal: components["schemas"]["LongitudinalMotion"] | null;
+            /** @default null */
+            lateral: components["schemas"]["LateralMotion"] | null;
+            /** @default null */
+            turning: components["schemas"]["Turn"] | null;
             /**
              * Format: uint32
              * @description Pulse duration in milliseconds (clamped to `[50, 5_000]`).
              */
             durationMs: number;
-            /** @default walk */
-            gait: components["schemas"]["Gait"];
             /** @constant */
             kind: "drive-pulse";
-            /** @default null */
-            lateral: components["schemas"]["LateralMotion"] | null;
-            /** @default null */
-            longitudinal: components["schemas"]["LongitudinalMotion"] | null;
-            /** @default null */
-            turning: components["schemas"]["Turn"] | null;
         } | {
             /**
              * Format: float
@@ -1838,8 +6099,6 @@ export interface components {
              * @default null
              */
             heading: number | null;
-            /** @constant */
-            kind: "snap-facing";
             /**
              * @description Visible entity GUID to turn toward.
              * @default null
@@ -1850,16 +6109,11 @@ export interface components {
              * @default null
              */
             targetPosition: components["schemas"]["WorldPosition"] | null;
-        } | {
-            /**
-             * Format: float
-             * @description Optional decoupled horizontal launch speed in m/s (from `JumpToPreview.horizontalSpeedOverride`).
-             *      Requires explicit `power` to be set.
-             * @default null
-             */
-            horizontalSpeedOverride: number | null;
             /** @constant */
-            kind: "jump-to";
+            kind: "snap-facing";
+        } | {
+            /** @description Target surface position (outdoor or indoor cell `WorldPosition`). */
+            target: components["schemas"]["WorldPosition"];
             /**
              * @description Optional walkable surface normal (e.g. from `raycast`); defaults to `(0, 0, 1)`.
              * @default null
@@ -1871,15 +6125,20 @@ export interface components {
              * @default null
              */
             power: number | null;
-            /** @description Target surface position (outdoor or indoor cell `WorldPosition`). */
-            target: components["schemas"]["WorldPosition"];
+            /**
+             * Format: float
+             * @description Optional decoupled horizontal launch speed in m/s (from `JumpToPreview.horizontalSpeedOverride`).
+             *      Requires explicit `power` to be set.
+             * @default null
+             */
+            horizontalSpeedOverride: number | null;
+            /** @constant */
+            kind: "jump-to";
         } | {
             guid?: components["schemas"]["Guid"] | null;
             /** @constant */
             kind: "set-selection";
         } | {
-            /** @constant */
-            kind: "ui-print";
             /**
              * @description Message text to display. In h3d, outdoor coordinates (e.g. `42.3N, 15.8E`) become clickable
              *      waypoint links and `[Label](0xHEX)` spans (1..=8 case-insensitive hex digits for a non-zero
@@ -1888,29 +6147,33 @@ export interface components {
             message: string;
             /** @default info */
             style: components["schemas"]["UiPrintStyle"];
+            /** @constant */
+            kind: "ui-print";
         } | {
+            message: string;
+            /** @default info */
+            level: components["schemas"]["HudToastLevel"];
             /** @description Optional synthesized UI attention chime to play alongside this toast. */
             cue?: components["schemas"]["HudAudioCue"] | null;
             /** @constant */
             kind: "hud-toast";
-            /** @default info */
-            level: components["schemas"]["HudToastLevel"];
-            message: string;
         } | {
+            markers: components["schemas"]["HudMarkerSpec"][];
             /** @constant */
             kind: "hud-upsert-markers";
-            markers: components["schemas"]["HudMarkerSpec"][];
         } | {
-            /** @constant */
-            kind: "hud-clear-markers";
             /** @default null */
             namespace: string | null;
-        } | {
             /** @constant */
-            kind: "hud-set-waypoint";
+            kind: "hud-clear-markers";
+        } | {
             /** @default null */
             waypoint: components["schemas"]["HudWaypointInput"] | null;
+            /** @constant */
+            kind: "hud-set-waypoint";
         } | {
+            /** @description Optional single-line heading shown in the status panel header. */
+            title?: string | null;
             /**
              * @description Basic markdown body (`**bold**`, `*italic*`, `__underline__`, `~~strikethrough~~`,
              *      `- ` bullets, `- [ ] ` / `- [x] ` checkboxes, `1. ` lists). Omit or pass `null` to clear
@@ -1919,1141 +6182,27 @@ export interface components {
             content?: string | null;
             /** @constant */
             kind: "hud-set-status";
-            /** @description Optional single-line heading shown in the status panel header. */
-            title?: string | null;
         } | {
             cue: components["schemas"]["HudAudioCue"];
             /** @constant */
             kind: "hud-play-cue";
         } | {
+            rules: components["schemas"]["HudChatRuleSpec"][];
             /** @constant */
             kind: "hud-upsert-chat-rules";
-            rules: components["schemas"]["HudChatRuleSpec"][];
         } | {
-            /** @constant */
-            kind: "hud-clear-chat-rules";
             /** @default null */
             namespace: string | null;
+            /** @constant */
+            kind: "hud-clear-chat-rules";
         } | {
-            dataBase64: string;
             envelope: components["schemas"]["OutgoingCustomOpcodeKind"];
+            /** Format: uint32 */
+            opcode: number;
+            dataBase64: string;
             /** @constant */
             kind: "send-custom-opcode";
-            /** Format: uint32 */
-            opcode: number;
         };
-        /** @description Structured API error returned by `LiveApiEngine`, REST routes, WebSocket responses, and V8 ops. */
-        ApiError: {
-            code: components["schemas"]["ApiErrorCode"];
-            message: string;
-        };
-        /** @enum {string} */
-        ApiErrorCode: "forbidden_origin" | "forbidden_host" | "automation_paused" | "unsupported_capability" | "not_in_world" | "invalid_lifecycle_state" | "not_found" | "busy" | "invalid_request" | "timeout" | "runtime_unavailable" | "internal";
-        /** @description Semantic event payload stored in the `seq`-indexed ring buffer and pushed to subscribers. */
-        ApiEvent: {
-            /** @constant */
-            kind: "lifecycle-changed";
-            lifecycle: components["schemas"]["LifecyclePhaseView"];
-        } | {
-            busy?: components["schemas"]["BusyOperationKind"] | null;
-            /** @constant */
-            kind: "busy-state-changed";
-        } | {
-            error?: string | null;
-            /** @constant */
-            kind: "busy-operation-finished";
-            operation: components["schemas"]["BusyOperationKind"];
-            succeeded: boolean;
-            timedOut: boolean;
-            weenieError?: string | null;
-        } | {
-            confirmation?: components["schemas"]["ConfirmationView"] | null;
-            /** @constant */
-            kind: "confirmation-changed";
-        } | {
-            /** @description Associated item GUID when the error originated from `InventoryServerSaveFailed`. */
-            itemGuid?: components["schemas"]["Guid"] | null;
-            /** @constant */
-            kind: "error-notice";
-            message: string;
-            /** @description Origin of the error notice: `"wire"`, `"weenie"`, `"client"`, `"container"`, or `"chat"`. */
-            source: string;
-            weenieError?: string | null;
-        } | {
-            item: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "inventory-item-examined";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "world-container-closed";
-        } | {
-            /** @constant */
-            kind: "vitals-updated";
-        } | {
-            /** @constant */
-            kind: "enchantments-updated";
-        } | {
-            /** @constant */
-            kind: "spellbook-updated";
-            spellIds: number[];
-        } | {
-            /** @constant */
-            kind: "character-sheet-updated";
-        } | {
-            feedback: components["schemas"]["ProgressionFeedbackView"];
-            /** @constant */
-            kind: "progression-feedback";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "entity-spawned";
-            name: string;
-            /** Format: uint32 */
-            wcid?: number | null;
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "entity-despawned";
-        } | {
-            /** @constant */
-            kind: "entity-facts-changed";
-            removed: components["schemas"]["Guid"][];
-            upserted: components["schemas"]["Guid"][];
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** Format: float */
-            healthFraction: number;
-            /** @constant */
-            kind: "entity-health-updated";
-        } | {
-            factsOnly: boolean;
-            guid: components["schemas"]["Guid"];
-            inspection?: components["schemas"]["ObjectInspectionView"] | null;
-            /** @constant */
-            kind: "appraisal-completed";
-            reason?: string | null;
-            status: components["schemas"]["AppraisalStatus"];
-        } | {
-            /** @constant */
-            kind: "combat-mode-updated";
-            mode: string;
-        } | {
-            detail: components["schemas"]["CombatFeedbackDetail"];
-            /** @constant */
-            kind: "combat-feedback";
-        } | {
-            /** @constant */
-            kind: "combat-status-updated";
-            state: components["schemas"]["ClientCombatControlState"];
-            target?: components["schemas"]["Guid"] | null;
-        } | {
-            /** @constant */
-            kind: "spell-cast-target-updated";
-            target?: components["schemas"]["Guid"] | null;
-        } | {
-            /** @constant */
-            kind: "item-use-finished";
-            outcome: components["schemas"]["ItemUseCompletionView"];
-            /** Format: uint32 */
-            sequence: number;
-        } | {
-            /** @constant */
-            kind: "salvage-submitted";
-            outcome: components["schemas"]["SalvageSubmitOutcomeView"];
-            /** Format: uint32 */
-            sequence: number;
-        } | {
-            /** @constant */
-            kind: "auto-merge-finished";
-            outcome: components["schemas"]["AutoMergeOutcome"];
-        } | {
-            /** @constant */
-            kind: "trade-updated";
-            trade: components["schemas"]["TradeView"];
-        } | {
-            /** @constant */
-            kind: "vendor-updated";
-            vendor?: components["schemas"]["VendorView"] | null;
-        } | {
-            /** @constant */
-            kind: "vendor-trade-finished";
-            result: components["schemas"]["VendorTradeResultView"];
-        } | {
-            housing: components["schemas"]["HousingView"];
-            /** @constant */
-            kind: "housing-updated";
-        } | {
-            crystal: components["schemas"]["HousingCrystalView"];
-            /** @constant */
-            kind: "housing-crystal-opened";
-        } | {
-            /** @constant */
-            kind: "housing-payment-finished";
-            result: components["schemas"]["HousingPaymentResultView"];
-        } | {
-            /** @constant */
-            kind: "housing-management-finished";
-            result: components["schemas"]["HousingManagementResult"];
-        } | {
-            channel: string;
-            /**
-             * Format: uint32
-             * @description Raw retail/custom `ChatMessageType` numeric ID when originating from a typed server
-             *      text message.
-             */
-            chatTypeId?: number | null;
-            /** @constant */
-            kind: "chat";
-            message: string;
-            speaker?: components["schemas"]["EventSpeaker"] | null;
-        } | {
-            /** @constant */
-            kind: "tell";
-            message: string;
-            speaker: components["schemas"]["EventSpeaker"];
-        } | {
-            channel: components["schemas"]["ChatChannelKind"];
-            /** @constant */
-            kind: "channel-message";
-            message: string;
-            speaker: components["schemas"]["EventSpeaker"];
-        } | {
-            /** @constant */
-            kind: "social-updated";
-            section: string;
-        } | {
-            finished: components["schemas"]["LocalNavigationFinished"];
-            /** @constant */
-            kind: "navigation-finished";
-        } | {
-            finished: components["schemas"]["TargetedJumpFinished"];
-            /** @constant */
-            kind: "jump-finished";
-        } | {
-            /** @constant */
-            kind: "teleport-started";
-            /** Format: uint16 */
-            sequence: number;
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "forced-reposition";
-            position: components["schemas"]["WorldPosition"];
-        } | {
-            guid?: components["schemas"]["Guid"] | null;
-            /** @constant */
-            kind: "selection-changed";
-        } | {
-            /** @constant */
-            kind: "waypoint-changed";
-            waypoint?: components["schemas"]["HudWaypointView"] | null;
-        } | {
-            /** @constant */
-            kind: "status-changed";
-            status?: components["schemas"]["HudStatusPanel"] | null;
-        } | {
-            /** @constant */
-            kind: "automation-paused-changed";
-            paused: boolean;
-        } | {
-            /** @constant */
-            kind: "user-message";
-            text: string;
-        } | {
-            book: components["schemas"]["BookView"];
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "book-opened";
-            name: string;
-        } | {
-            book: components["schemas"]["BookView"];
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "book-page-updated";
-        } | {
-            cause: components["schemas"]["SummonEndCause"];
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "summon-ended";
-            owner: components["schemas"]["Guid"];
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "sound-cue";
-            /** Format: uint32 */
-            soundId: number;
-            /** Format: float */
-            volume: number;
-        } | {
-            dataBase64: string;
-            envelope: components["schemas"]["IncomingCustomOpcodeKind"];
-            /** @constant */
-            kind: "custom-opcode";
-            /** Format: uint32 */
-            opcode: number;
-        };
-        /** @description Ordered event envelope returned by `GET /v1/events` and pushed on `WS /v1/ws`. */
-        ApiEventEnvelope: {
-            event: components["schemas"]["ApiEvent"];
-            /** Format: uint64 */
-            seq: number;
-            /** Format: uint64 */
-            timestampMs: number;
-            topic: components["schemas"]["ApiEventTopic"];
-        };
-        /**
-         * @description Subscription topics for `GET /v1/events` and `WS /v1/ws`.
-         * @enum {string}
-         */
-        ApiEventTopic: "lifecycle" | "busy" | "confirmations" | "errors" | "vitals" | "enchantments" | "spellbook" | "character_sheet" | "entities_lifecycle" | "entities_facts" | "entities_health" | "appraisal" | "books" | "combat" | "magic" | "crafting" | "inventory" | "trade" | "vendor" | "housing" | "chat" | "social" | "movement" | "selection" | "hud" | "audio" | "automation" | "custom_opcodes";
-        /** @description Top-level metadata returned by `GET /v1/info`. */
-        ApiInfo: {
-            accountName: string;
-            apiVersion: string;
-            automationPaused: boolean;
-            capabilities: string[];
-            characterGuid?: components["schemas"]["Guid"] | null;
-            characterName?: string | null;
-            client: string;
-            /** @description Whether physical dynamic-entity obstruction (doors/creatures) is active for local movement. */
-            entityCollisionEnabled: boolean;
-            /** Format: uint64 */
-            latestEventSeq: number;
-            /** @description Coarse lifecycle phase string (`"in-world"`, `"portal-space"`, etc.), unified with discovery records. */
-            lifecycle: components["schemas"]["LifecyclePhase"];
-            /** @description Full tagged lifecycle payload carrying phase-specific metadata (e.g. character slots or portal cause). */
-            lifecycleDetail: components["schemas"]["LifecyclePhaseView"];
-            /** @description Core movement composition policy (`"physical"` for 3D swept collision/jumps, `"navigation"` for reduced point-containment noclip). */
-            movementPolicy: components["schemas"]["MovementPolicyView"];
-            /**
-             * @description Deterministic 16-hex-char fingerprint of the canonicalized OpenAPI 3.1 contract
-             *      (matches `GET /v1/openapi.json`'s `ETag`). Changes automatically whenever any route,
-             *      command, preview, event, or schema field changes.
-             */
-            schemaHash?: string | null;
-            /** Format: uint64 */
-            worldGeneration: number;
-            worldName?: string | null;
-        };
-        /** @description Synchronous read-only world preview requests served by `POST /v1/preview`. */
-        ApiPreviewRequest: {
-            /** @constant */
-            kind: "item-use-target";
-            source: components["schemas"]["Guid"];
-            target: components["schemas"]["Guid"];
-        } | {
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "salvage";
-            /** @default null */
-            tool: components["schemas"]["Guid"] | null;
-        } | {
-            /** @default [] */
-            buys: components["schemas"]["VendorLineSpec"][];
-            /** @description Top up the draft from the active character's saved component targets. */
-            fill?: components["schemas"]["VendorFillOptions"] | null;
-            /** @constant */
-            kind: "vendor";
-            /**
-             * @description Owned item GUIDs to sell (whole stacks).
-             * @default []
-             */
-            sells: components["schemas"]["Guid"][];
-            vendor: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "spell-inspection";
-            /** Format: uint32 */
-            spellId: number;
-        } | {
-            intents: components["schemas"]["ProgressionCommandSpec"][];
-            /** @constant */
-            kind: "progression";
-        } | {
-            /** @description Source identity; container transfers also accept accessible external contents. */
-            item: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "inventory";
-            /** @description User-selected target identity or equipment location. */
-            target: components["schemas"]["InventoryTarget"];
-        } | {
-            crystal: components["schemas"]["Guid"];
-            /** @default [] */
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "housing-payment";
-            /**
-             * @default {
-             *       "kind": "quote"
-             *     }
-             */
-            operation: components["schemas"]["HousingPreviewOperation"];
-            purpose: components["schemas"]["HousingPaymentPurpose"];
-        } | {
-            /**
-             * @description When `true`, also tests ray occlusion against solid closed dynamic doors.
-             * @default false
-             */
-            includeDynamicDoors: boolean;
-            /** @constant */
-            kind: "raycast";
-            rays: components["schemas"]["RaycastSpec"][];
-        } | {
-            /**
-             * @description Sweep start position (defaults to the local player's position).
-             * @default null
-             */
-            from: components["schemas"]["WorldPosition"] | null;
-            /**
-             * Format: float
-             * @description Optional vertical offset in meters added to both `from.coords.z` and `to.coords.z`
-             *      (must be finite and in `[-5.0, 10.0]`). Overrides the default `+0.5m` lift on an
-             *      omitted `from` so both endpoints share the exact same lift above feet elevation.
-             * @default null
-             */
-            heightOffset: number | null;
-            /** @constant */
-            kind: "sphere-sweep";
-            /**
-             * Format: float
-             * @description Sphere radius in meters (default `0.35`; must be finite and in `(0.01, 5.0]`).
-             * @default null
-             */
-            radius: number | null;
-            /** @description Sweep target position. */
-            to: components["schemas"]["WorldPosition"];
-        } | {
-            /**
-             * @description When `true` (default `false`), an outdoor caller targeting an indoor entity may stop at
-             *      an exterior walkable point within `arrivalRadius` when the target cell (or a 1–2 hop
-             *      portal neighbor) exposes an exterior service window with clear chest-height static LOS.
-             * @default false
-             */
-            allowWindowReach: boolean;
-            /**
-             * Format: float
-             * @description Optional horizontal arrival tolerance in meters around `to` (default `1.0`; finite in
-             *      `[0.0, 8.0]`) — useful for behind-counter vendors or solid props/chests.
-             * @default null
-             */
-            arrivalRadius: number | null;
-            /**
-             * @description Optional indoor EnvCell GUIDs (`0..=256`) to exclude from indoor routing.
-             * @default null
-             */
-            avoidCellIds: components["schemas"]["Guid"][] | null;
-            /**
-             * @description When `true` (default), avoids currently visible/retained non-target world portal
-             *      trigger zones (portals covering `to` are automatically exempted).
-             * @default true
-             */
-            avoidPortals: boolean;
-            /**
-             * @description Optional circular hazard/mob avoidance zones (`0..=64`) applied at query time.
-             * @default null
-             */
-            avoidPositions: components["schemas"]["PathAvoidZoneSpec"][] | null;
-            /**
-             * @description Optional indoor EnvCell GUID corridor (`1..=256`) constraining indoor search.
-             * @default null
-             */
-            corridorCellIds: components["schemas"]["Guid"][] | null;
-            /**
-             * @description Start position (defaults to the local player's position). May be indoor or outdoor.
-             * @default null
-             */
-            from: components["schemas"]["WorldPosition"] | null;
-            /**
-             * @description When `true` (default), treats currently visible/retained solid closed dynamic doors as
-             *      obstacles (routing around open detours first, or reporting `blockedByDoor` when all
-             *      routes pass through a closed door).
-             * @default true
-             */
-            includeDynamicDoors: boolean;
-            /** @constant */
-            kind: "path";
-            /**
-             * Format: float
-             * @description Maximum vertical drop (meters) allowed across authored indoor drop portals (default
-             *      `0.0`, walkable-only; finite in `[0.0, 12.0]`).
-             * @default null
-             */
-            maxDropHeight: number | null;
-            /**
-             * Format: float
-             * @description Minimum upward walkable surface normal Z (default retail `0.66417414`; finite in
-             *      `(0.0, 1.0]`).
-             * @default null
-             */
-            minSlopeNormalZ: number | null;
-            /** @description Target position anywhere in the resident scene or outdoors within `8192m`. */
-            to: components["schemas"]["WorldPosition"];
-        } | {
-            /**
-             * @description Printed AC outdoor map coordinates (e.g. `"42.3N, 15.8E"` or `"12.5S 8.2W"`).
-             * @default null
-             */
-            coords: string | null;
-            /** @constant */
-            kind: "outdoor-coords";
-            /**
-             * @description Outdoor `WorldPosition` to convert to AC map coordinates.
-             * @default null
-             */
-            position: components["schemas"]["WorldPosition"] | null;
-        } | {
-            /**
-             * @description Optional hypothetical grounded takeoff position (defaults to the local player's live
-             *      pose). Enables verifying multi-hop ledge-to-ledge jump chains before taking the first jump.
-             * @default null
-             */
-            from: components["schemas"]["WorldPosition"] | null;
-            /**
-             * @description When `true`, returns sampled `WorldPosition` points along the collision-simulated trajectory.
-             * @default false
-             */
-            includeTrajectory: boolean;
-            /** @constant */
-            kind: "jump-to";
-            /**
-             * @description Optional walkable surface normal (e.g. from `raycast`); defaults to `(0, 0, 1)`.
-             * @default null
-             */
-            normal: components["schemas"]["Vector3"] | null;
-            /**
-             * Format: float
-             * @description Optional explicit jump power in `[0.001, 1.0]`; when omitted, auto-solves the lowest verified arc.
-             * @default null
-             */
-            power: number | null;
-            /** @description Target surface position (outdoor or indoor cell `WorldPosition`). */
-            target: components["schemas"]["WorldPosition"];
-        } | {
-            /**
-             * @description Optional indoor EnvCell GUIDs (`1..=64`, same landblock as `center`) to scan directly
-             *      (for example, all cells in a vertical shaft). When omitted, scans resident geometry
-             *      within `radius` around `center`.
-             * @default null
-             */
-            cellIds: components["schemas"]["Guid"][] | null;
-            /**
-             * @description Reference origin for radial/vertical windowing and distance sorting (defaults to the
-             *      local player's current position).
-             * @default null
-             */
-            center: components["schemas"]["WorldPosition"] | null;
-            /**
-             * @description When `true`, pre-filters pads by ballistic jump range and runs the collision-backed
-             *      `jump-to` solver from `from` (defaults to the player's current pose) to populate `jump`.
-             * @default false
-             */
-            checkJumpReachable: boolean;
-            /**
-             * Format: float
-             * @description Horizontal standing clearance radius in meters verified above each pad (default `0.35`;
-             *      finite in `[0.15, 1.0]`).
-             * @default null
-             */
-            clearanceRadius: number | null;
-            /**
-             * @description Optional hypothetical grounded takeoff position used when `checkJumpReachable: true`
-             *      (defaults to the local player's live pose).
-             * @default null
-             */
-            from: components["schemas"]["WorldPosition"] | null;
-            /** @constant */
-            kind: "walkable-surfaces";
-            /**
-             * Format: uint
-             * @description Maximum clustered pads returned, sorted by ascending 3D distance from `center`
-             *      (default `64`; `1..=256`).
-             * @default null
-             */
-            limit: number | null;
-            /**
-             * Format: float
-             * @description Optional maximum Z offset relative to `center.coords.z` (meters).
-             * @default null
-             */
-            maxZOffset: number | null;
-            /**
-             * Format: float
-             * @description Optional minimum Z offset relative to `center.coords.z` (meters).
-             * @default null
-             */
-            minZOffset: number | null;
-            /**
-             * Format: float
-             * @description Planar search radius in meters when `cellIds` is omitted (default `15.0`; finite in
-             *      `[1.0, 48.0]`).
-             * @default null
-             */
-            radius: number | null;
-        };
-        /** @description Discriminated union of responses returned by `POST /v1/preview` and WS `preview` requests. */
-        ApiPreviewResponse: ({
-            /** @constant */
-            kind: "item-use-target";
-        } & components["schemas"]["ItemUseTargetPreview"]) | {
-            /** @constant */
-            kind: "salvage";
-            outcome: components["schemas"]["SalvagePreview"];
-        } | ({
-            /** @constant */
-            kind: "vendor";
-        } & components["schemas"]["VendorPreviewView"]) | {
-            /** @constant */
-            kind: "spell-inspection";
-            outcome: components["schemas"]["SpellInspectionPreview"];
-        } | ({
-            /** @constant */
-            kind: "progression";
-        } & components["schemas"]["ProgressionPreview"]) | {
-            /** @constant */
-            kind: "inventory";
-            outcome: components["schemas"]["InventoryPreviewView"];
-        } | {
-            /** @constant */
-            kind: "housing-payment";
-            outcome: components["schemas"]["HousingPreviewOutcome"];
-        } | ({
-            /** @constant */
-            kind: "raycast";
-        } & components["schemas"]["RaycastPreview"]) | ({
-            /** @constant */
-            kind: "sphere-sweep";
-        } & components["schemas"]["SphereSweepPreview"]) | ({
-            /** @constant */
-            kind: "path";
-        } & components["schemas"]["PathPreview"]) | ({
-            /** @constant */
-            kind: "outdoor-coords";
-        } & components["schemas"]["OutdoorCoordsPreview"]) | ({
-            /** @constant */
-            kind: "jump-to";
-        } & components["schemas"]["JumpToPreview"]) | ({
-            /** @constant */
-            kind: "walkable-surfaces";
-        } & components["schemas"]["WalkableSurfacesPreview"]);
-        /** @description Unified read query enum shared by WebSocket (`WS /v1/ws`) and V8 scripting (`op_query`). */
-        ApiQuery: {
-            /** @constant */
-            kind: "info";
-        } | {
-            /** @constant */
-            kind: "characters";
-        } | {
-            /** @constant */
-            kind: "self-state";
-        } | {
-            /** @constant */
-            kind: "character-sheet";
-        } | {
-            /** @constant */
-            kind: "enchantments";
-        } | {
-            /** @constant */
-            kind: "spellbook";
-        } | {
-            /** @constant */
-            kind: "recalls";
-        } | {
-            /** @constant */
-            kind: "character-options";
-        } | {
-            /** @constant */
-            kind: "component-targets";
-        } | {
-            /** @constant */
-            kind: "death-locations";
-        } | {
-            /**
-             * @default {
-             *       "category": null,
-             *       "container": null,
-             *       "includeFacts": false,
-             *       "limit": null,
-             *       "maxDistance": null,
-             *       "name": null,
-             *       "wcid": null,
-             *       "worldOnly": false
-             *     }
-             */
-            filter: components["schemas"]["EntityFilter"];
-            /** @constant */
-            kind: "entities";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @default false */
-            includeProperties: boolean;
-            /** @constant */
-            kind: "entity-detail";
-        } | {
-            /** @constant */
-            kind: "inventory";
-        } | {
-            /** @constant */
-            kind: "equipment";
-        } | {
-            /** @constant */
-            kind: "combat";
-        } | {
-            /** @constant */
-            kind: "trade";
-        } | {
-            /** @constant */
-            kind: "vendor";
-        } | {
-            /** @constant */
-            kind: "housing";
-        } | {
-            /** @constant */
-            kind: "social";
-        } | {
-            /** @constant */
-            kind: "selection";
-        } | {
-            /** @constant */
-            kind: "waypoint";
-        } | {
-            /** @constant */
-            kind: "hud-markers";
-        } | {
-            /** @constant */
-            kind: "hud-status";
-        } | {
-            /** @constant */
-            kind: "hud-bars";
-        } | {
-            /** @constant */
-            kind: "hud-chat-rules";
-        } | {
-            /** @constant */
-            kind: "world-cells";
-            /** @default null */
-            landblock: components["schemas"]["Guid"] | null;
-        } | {
-            /**
-             * @description Restrict results to spells for which the active character currently carries all effective
-             *      formula components (accounting for foci, infused augmentations, and prismatic tapers).
-             * @default false
-             */
-            hasComponents: boolean;
-            /** @description Restrict results to these spell IDs. */
-            ids?: number[] | null;
-            /** @description Include the active character's effective formula. */
-            include?: components["schemas"]["SpellInclude"] | null;
-            /** @constant */
-            kind: "content-spells";
-            /**
-             * @description Restrict results to spells known by the active character.
-             * @default false
-             */
-            known: boolean;
-            /** @description Case-insensitive magic school substring. */
-            school?: string | null;
-            /** @description Case-insensitive spell name substring. */
-            search?: string | null;
-        } | {
-            /** Format: uint32 */
-            id: number;
-            /** @default null */
-            include: components["schemas"]["SpellInclude"] | null;
-            /** @constant */
-            kind: "content-spell";
-        } | {
-            /** @constant */
-            kind: "content-spell-components";
-            /** @default null */
-            search: string | null;
-        } | {
-            /** @constant */
-            kind: "content-skills";
-        };
-        /** @description Settlement outcome of `request-appraisal`. */
-        AppraisalOutcome: {
-            factsOnly: boolean;
-            guid: components["schemas"]["Guid"];
-            inspection?: components["schemas"]["ObjectInspectionView"] | null;
-            reason?: string | null;
-            status: components["schemas"]["AppraisalStatus"];
-        };
-        /** @description Flattened outcome status of an appraisal (`request-appraisal` / `AppraisalCompleted`). */
-        AppraisalStatus: "facts-only" | "ready" | "rejected" | "missing" | "unavailable";
-        /** @description Resolved semantic classification of a server `AttackDone` event. */
-        AttackDoneOutcomeView: "repeat-ready" | "sequence-ended" | "interrupted" | "failed";
-        /** @enum {string} */
-        AttackHeightSpec: "low" | "medium" | "high";
-        AttackProfileSpec: {
-            height: components["schemas"]["AttackHeightSpec"];
-            /** @constant */
-            kind: "melee";
-            /**
-             * Format: float
-             * @description Swing power fraction in `[0.0, 1.0]`.
-             */
-            power: number;
-        } | {
-            /**
-             * Format: float
-             * @description Aim accuracy fraction in `[0.0, 1.0]`.
-             */
-            accuracy: number;
-            height: components["schemas"]["AttackHeightSpec"];
-            /** @constant */
-            kind: "missile";
-        };
-        /** @description Detailed modifier breakdown for an attribute. */
-        AttributeBreakdownView: {
-            finalization: components["schemas"]["StatFinalizationView"];
-            modifiers: components["schemas"]["ModifierBreakdownView"];
-        };
-        /** @description Evaluated sum-of-attributes formula contributing to a vital or skill. */
-        AttributeFormulaBreakdownView: {
-            /** Format: float */
-            baseBeforeRounding: number;
-            /** Format: uint32 */
-            baseResult: number;
-            /** Format: uint32 */
-            divisor: number;
-            /** Format: float */
-            effectiveBeforeRounding: number;
-            /** Format: uint32 */
-            effectiveResult: number;
-            first: components["schemas"]["FormulaAttributeInputView"];
-            second?: components["schemas"]["FormulaAttributeInputView"] | null;
-        };
-        /** @enum {string} */
-        AttributeType: "StrengthAttr" | "EnduranceAttr" | "QuicknessAttr" | "CoordinationAttr" | "FocusAttr" | "SelfAttr";
-        /** @description Settlement outcome of `auto-merge-container`. */
-        AutoMergeOutcome: {
-            /** @description Present when `status == "completed"`; distinguishes a no-op from transfers freeing zero slots. */
-            changed?: boolean | null;
-            /** @description Present when `status` is `"rejected"` or `"stopped"`. */
-            reason?: string | null;
-            /**
-             * @description Merged source stacks removed from inventory during this merge (`settled` command response).
-             * @default []
-             */
-            removedItems: components["schemas"]["RemovedInventoryItemView"][];
-            /** Format: uint32 */
-            slotsFreed: number;
-            status: components["schemas"]["AutoMergeStatus"];
-            /**
-             * @description Surviving stacks whose quantity changed during this merge (`settled` command response).
-             * @default []
-             */
-            updatedItems: components["schemas"]["InventoryItemDeltaView"][];
-        };
-        /**
-         * @description Terminal status of `auto-merge-container` / `ApiEvent::AutoMergeFinished`.
-         * @enum {string}
-         */
-        AutoMergeStatus: "completed" | "rejected" | "stopped";
-        /** @description Settlement outcome of `read-book-page`. */
-        BookPageOutcome: {
-            authorName: string;
-            book: components["schemas"]["Guid"];
-            error?: string | null;
-            /** Format: uint32 */
-            pageIndex: number;
-            text?: string | null;
-        };
-        /** @description One page entry inside a book, note, or scroll (`EntityDetail.book.pages`). */
-        BookPageView: {
-            authorName: string;
-            /**
-             * Format: uint32
-             * @description Zero-based page index accepted by `read-book-page`.
-             */
-            index: number;
-            /** @description Page body text once fetched (`null` when only page metadata has arrived so far). */
-            text?: string | null;
-        };
-        /** @description Authoritative book, note, or scroll contents populated after opening (`use-entity` / `use-item`). */
-        BookView: {
-            authorName?: string | null;
-            inscription?: string | null;
-            /** Format: uint */
-            pageCount: number;
-            pages: components["schemas"]["BookPageView"][];
-        };
-        BusyOperationKind: ("use" | "use-with-target" | "spell-cast" | "buy" | "sell") | "housing-purchase" | "housing-maintenance" | "housing-management" | "recall";
-        /** @description Settlement outcome of a busy operation (`use-entity`, `cast-spell`, `recall`, `salvage`, etc.). */
-        BusyOperationOutcome: {
-            error?: string | null;
-            /** @description Present and `true` when `use-entity` failed because the target door or container is locked. */
-            locked?: boolean | null;
-            /** @description Server system/portal messages observed while this busy operation was in flight. */
-            messages?: string[];
-            /**
-             * @description Present when `use-entity` targeted a closed world container (chest or corpse): `true` if the
-             *      container opened (`InventoryView.openWorldContainer == guid`), `false` if the server refused
-             *      or did not open it.
-             */
-            openedContainer?: boolean | null;
-            operation: components["schemas"]["BusyOperationKind"];
-            succeeded: boolean;
-            teleported?: boolean | null;
-            timedOut: boolean;
-            /**
-             * @description Protocol refusal variant name when the server rejected the operation with a `WeenieError`
-             *      (for example `"YouMustCompleteQuestToUsePortal"` or `"YoureTooBusy"`).
-             */
-            weenieError?: string | null;
-        };
-        /** @description One portal connecting an indoor EnvCell to an adjacent cell or the outdoor surface. */
-        CellPortalView: {
-            /** @description Geometric centroid of the portal aperture polygon in landblock-local coordinates. */
-            center: components["schemas"]["Vector3"];
-            /**
-             * Format: float
-             * @description Downward vertical drop distance in meters when `traversal == "drop"`, allowing callers to
-             *      distinguish safe short hops from tall pit drops. Omitted for `"walk"` and `"none"`.
-             */
-            dropHeight?: number | null;
-            /** @description Walkable threshold point projected onto the doorway sill (`center.x`, `center.y`, `minZ + 0.15`). */
-            floorCenter: components["schemas"]["Vector3"];
-            /**
-             * Format: float
-             * @description Vertical height span (`maxZ - minZ`) of the portal aperture in meters.
-             */
-            height: number;
-            /**
-             * @description Unit horizontal XY vector `(nx, ny, 0.0)` pointing from the outdoor threshold *into* this
-             *      indoor EnvCell when `isOutdoor == true` (allowing callers to step `1.5-3.0m` inside along
-             *      `floorCenter + inwardNormal * d` even for thin entrance frames). Omitted for indoor-to-indoor
-             *      portals and purely vertical roof shafts.
-             */
-            inwardNormal?: components["schemas"]["Vector3"] | null;
-            /** @description True when this doorway exits to the outdoor landblock surface (`otherCellId` is `null`). */
-            isOutdoor: boolean;
-            /**
-             * Format: float
-             * @description Minimum Z elevation among the portal aperture vertices (sill elevation).
-             */
-            minZ: number;
-            /** @description Target indoor EnvCell GUID in the same landblock, or `null` when `isOutdoor` is `true`. */
-            otherCellId?: components["schemas"]["Guid"] | null;
-            /**
-             * @description Derived traversal classification (`"walk"`, `"drop"`, `"ledge"`, or `"none"`) combining
-             *      aperture dimensions with floor-continuity probing in the resident collision scene.
-             */
-            traversal: components["schemas"]["PortalTraversalKind"];
-            /** @description Ordered doorway polygon corners in landblock-local coordinates. */
-            vertices: components["schemas"]["Vector3"][];
-            /**
-             * @description True strictly when `traversal == "walk"` (continuous floor within step-up/step-down
-             *      tolerance so `steer` can cross without hitting ledge edge protection). Drop-offs (`"drop"`),
-             *      windows, transom slivers, and ceiling shafts report `false`.
-             */
-            walkable: boolean;
-            /**
-             * Format: float
-             * @description Maximum horizontal width span of the portal aperture in meters.
-             */
-            width: number;
-        };
-        /** @description One indoor EnvCell's origin, visibility links, and doorway portals (`GET /v1/world/cells`). */
-        CellTopologyView: {
-            cellId: components["schemas"]["Guid"];
-            /**
-             * @description Verified walkable interior floor point inside this cell (`null` for floorless air/shaft
-             *      cells). Prefer this over `origin` when targeting `path`, since `origin` can sit
-             *      inside solid rock on curved cave elbows, mid-air over pits, or outside thin archways.
-             */
-            floorPoint?: components["schemas"]["Vector3"] | null;
-            origin: components["schemas"]["Vector3"];
-            portals: components["schemas"]["CellPortalView"][];
-            seenOutside: boolean;
-            visibleCells: components["schemas"]["Guid"][];
-        };
-        /** @description One primary character attribute (`CharacterSheetView.attributes`). */
-        CharacterAttributeView: {
-            attrType: components["schemas"]["AttributeType"];
-            /** Format: uint32 */
-            base: number;
-            breakdown: components["schemas"]["AttributeBreakdownView"];
-            /** Format: uint32 */
-            current: number;
-            /**
-             * Format: uint32
-             * @description Maximum XP ranks allowed by the portal XP table (190 in vanilla EoR).
-             */
-            maxRanks: number;
-            /**
-             * Format: uint32
-             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
-             */
-            nextRankXp?: number | null;
-            /** Format: uint32 */
-            ranks: number;
-            /** Format: uint32 */
-            spentXp: number;
-            /** Format: uint32 */
-            start: number;
-        };
-        /** @description Complete character-information facts for the active player. */
-        CharacterInfo: {
-            /**
-             * Format: uint32
-             * @description Total played age in seconds, when reported by the server.
-             */
-            ageSeconds?: number | null;
-            augmentations: components["schemas"]["StandardAugmentationEntry"][];
-            /**
-             * Format: int32
-             * @description Chess rating (`PropertyInt::ChessRank`, defaulting to `DEFAULT_CHESS_RANK`).
-             */
-            chessRank: number;
-            /**
-             * Format: uint32
-             * @description Unix timestamp (seconds) when the character was created, when reported by the server.
-             */
-            creationTimestamp?: number | null;
-            /**
-             * Format: uint32
-             * @description Total recorded character deaths.
-             */
-            deaths: number;
-            /** @description Qualitative resistance and regeneration ratings derived from Strength and Endurance. */
-            endurance: components["schemas"]["EnduranceRating"];
-            /**
-             * Format: uint32
-             * @description Enlightenment rank count.
-             */
-            enlightenment: number;
-            /**
-             * Format: int32
-             * @description Legacy fishing skill (`PropertyInt::FakeFishingSkill`).
-             */
-            fishingSkill: number;
-            luminanceAugmentations: components["schemas"]["LuminanceAugmentationEntry"][];
-            masteries: components["schemas"]["CharacterMasteries"];
-        };
-        CharacterLevelInfo: {
-            availableLuminance: string;
-            currentXp: string;
-            /** Format: uint32 */
-            level: number;
-            nextLevelXp: string;
-            /** Format: uint32 */
-            unspentSkillPoints: number;
-            unspentXp: string;
-            xpForNextLevel: string;
-            xpIntoLevel: string;
-        };
-        /** @description Character mastery slots. */
-        CharacterMasteries: {
-            melee?: components["schemas"]["MeleeMastery"] | null;
-            ranged?: components["schemas"]["RangedMastery"] | null;
-            summoning?: components["schemas"]["SummoningMastery"] | null;
-        };
-        /** @enum {string} */
-        CharacterOption: "AutoRepeatAttacks" | "IgnoreAllegianceRequests" | "IgnoreFellowshipRequests" | "IgnoreAllTradeRequests" | "DisableMostWeatherEffects" | "AlwaysDaylightOutdoors" | "LetOtherPlayersGiveYouItems" | "KeepCombatTargetsInView" | "Display3dTooltips" | "AttemptToDeceiveOtherPlayers" | "RunAsDefaultMovement" | "StayInChatModeAfterSendingMessage" | "AdvancedCombatInterface" | "AutoTarget" | "VividTargetingIndicator" | "ShareFellowshipExpAndLuminance" | "AcceptCorpseLootingPermissions" | "ShareFellowshipLoot" | "AutomaticallyAcceptFellowshipRequests" | "SideBySideVitals" | "ShowCoordinatesByTheRadar" | "DisplaySpellDurations" | "DisableHouseRestrictionEffects" | "DragItemToPlayerOpensTrade" | "ShowAllegianceLogons" | "UseChargeAttack" | "UseCraftingChanceOfSuccessDialog" | "ListenToAllegianceChat" | "AllowOthersToSeeYourDateOfBirth" | "AllowOthersToSeeYourAge" | "AllowOthersToSeeYourChessRank" | "AllowOthersToSeeYourFishingSkill" | "AllowOthersToSeeYourNumberOfDeaths" | "DisplayTimestamps" | "SalvageMultipleMaterialsAtOnce" | "ListenToGeneralChat" | "ListenToTradeChat" | "ListenToLFGChat" | "ListenToRoleplayChat" | "AppearOffline" | "AllowOthersToSeeYourNumberOfTitles" | "UseMainPackAsDefaultForPickingUpItems" | "LeadMissileTargets" | "UseFastMissiles" | "FilterLanguage" | "ConfirmUseOfRareGems" | "ListenToSocietyChat" | "ShowYourHelmOrHeadGear" | "DisableDistanceFog" | "UseMouseTurning" | "ShowYourCloak" | "LockUI" | "ListenToPKDeathMessages" | "CharacterOptions1Default" | "CharacterOptions2Default";
-        /** @description Server-stored character preference flags (`GET /v1/self/options`). */
-        CharacterOptionsView: {
-            /** @description Boolean value of every server-stored `CharacterOption` (keys match `set-character-option`). */
-            options: {
-                [key: string]: boolean;
-            };
-            /**
-             * Format: uint32
-             * @description Raw `CharacterOptions1` bitmask from `PlayerDescription`.
-             */
-            options1Mask: number;
-            /**
-             * Format: uint32
-             * @description Raw `CharacterOptions2` bitmask from `PlayerDescription`.
-             */
-            options2Mask: number;
-        };
-        /** @description Complete character sheet snapshot (`GET /v1/self/sheet`). */
-        CharacterSheetView: {
-            /** Format: int32 */
-            armor: number;
-            attributes: components["schemas"]["CharacterAttributeView"][];
-            character: components["schemas"]["Guid"];
-            guardedTargets: components["schemas"]["StatTargetView"][];
-            info: components["schemas"]["CharacterInfo"];
-            level: components["schemas"]["CharacterLevelInfo"];
-            /** @description Maximum luminance capacity as a decimal string when known. */
-            maximumLuminance?: string | null;
-            name?: string | null;
-            resistances: components["schemas"]["Resistances"];
-            skills: components["schemas"]["CharacterSkillView"][];
-            title?: string | null;
-            titleSelection?: components["schemas"]["ClientCharacterTitleSelection"] | null;
-            /** Format: float */
-            vitae: number;
-            vitals: components["schemas"]["CharacterVitalView"][];
-        };
-        /** @description One character skill row (`CharacterSheetView.skills`). */
-        CharacterSkillView: {
-            availableInEor: boolean;
-            description?: string | null;
-            stat: components["schemas"]["SkillStatView"];
-        };
-        /** @description Effective spell formula bound to the character used to evaluate it. */
-        CharacterSpellFormulaView: {
-            /** @description Character GUID to carry into component target edits, when a character is available. */
-            character?: components["schemas"]["Guid"] | null;
-        } & ({
-            /** @constant */
-            kind: "pending";
-        } | {
-            /** @description Ordered effective formula slots as component IDs, including trailing zeros. */
-            components: number[];
-            /** @description Resolved ingredients when a component catalog is available. */
-            ingredients?: components["schemas"]["SpellIngredientView"][] | null;
-            /** @constant */
-            kind: "ready";
-        } | {
-            detail: string;
-            /** @constant */
-            kind: "failed";
-        });
-        /** @description Settlement outcome of `set-character-title`. */
-        CharacterTitleOutcome: {
-            error?: string | null;
-            succeeded: boolean;
-            /** Format: uint32 */
-            titleId: number;
-        };
-        /** @description One character vital pool (`CharacterSheetView.vitals`). */
-        CharacterVitalView: {
-            /** Format: uint32 */
-            base: number;
-            breakdown: components["schemas"]["VitalBreakdownView"];
-            /** Format: uint32 */
-            buffedMax: number;
-            /** Format: uint32 */
-            current: number;
-            /**
-             * Format: uint32
-             * @description Maximum XP ranks allowed by the portal XP table (196 in vanilla EoR).
-             */
-            maxRanks: number;
-            /**
-             * Format: uint32
-             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` at cap.
-             */
-            nextRankXp?: number | null;
-            /** Format: uint32 */
-            ranks: number;
-            /** Format: uint32 */
-            spentXp: number;
-            /** Format: uint32 */
-            start: number;
-            vitalType: components["schemas"]["VitalType"];
-        };
-        /**
-         * @description Sendable channel destinations; notifications and unknown receive IDs cannot be submitted.
-         * @enum {string}
-         */
-        ChatChannelDestination: "fellowship" | "allegiance" | "allegiance-broadcast" | "vassals" | "patron" | "monarch" | "co-vassals" | "general" | "trade" | "lfg" | "roleplay" | "society" | "olthoi";
-        ChatChannelKind: ("fellowship" | "allegiance" | "vassals" | "patron" | "monarch" | "co-vassals" | "general" | "trade" | "lfg" | "roleplay" | "society" | "society-eldrytch-web" | "society-radiant-blood" | "olthoi" | "unknown") | "fellowship-broadcast" | "allegiance-broadcast" | "society-celestial-hand";
         /**
          * @description Outgoing in-game chat action. In h3d clients (including recipients), outdoor coordinates
          *      (e.g. `42.3N, 15.8E`) render as clickable waypoints and `[Label](0xHEX)` spans (1..=8
@@ -3061,190 +6210,360 @@ export interface components {
          *      other clients display plain text.
          */
         ChatCommandSpec: {
+            message: string;
             /** @constant */
             kind: "say";
-            message: string;
         } | {
+            target: components["schemas"]["ChatTellTarget"];
+            message: string;
             /** @constant */
             kind: "tell";
-            message: string;
-            target: components["schemas"]["ChatTellTarget"];
         } | {
             channel: components["schemas"]["ChatChannelDestination"];
+            message: string;
             /** @constant */
             kind: "channel";
-            message: string;
         } | {
+            message: string;
             /** @constant */
             kind: "emote";
-            message: string;
         } | {
+            token: string;
             /** @constant */
             kind: "soul-emote";
-            token: string;
         } | {
             command: string;
             /** @constant */
             kind: "server-command";
         };
         /**
-         * @description Authoritative speaker category derived from the protocol sender GUID when available.
+         * @description Sendable channel destinations; notifications and unknown receive IDs cannot be submitted.
          * @enum {string}
          */
-        ChatSpeakerKind: "player" | "non-player" | "unknown";
-        /** @description Address carried by a tell intent; NPC identity must survive selection changes and replies. */
-        ChatTellTarget: {
-            /** @constant */
-            kind: "player";
+        ChatChannelDestination: "fellowship" | "allegiance" | "allegiance-broadcast" | "vassals" | "patron" | "monarch" | "co-vassals" | "general" | "trade" | "lfg" | "roleplay" | "society" | "olthoi";
+        FellowshipCommandSpec: {
             name: string;
+            /** @constant */
+            kind: "create";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "invite";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "uninvite";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "promote-leader";
+        } | {
+            /** @constant */
+            kind: "leave";
+        } | {
+            /** @constant */
+            kind: "disband";
+        } | {
+            open: boolean;
+            /** @constant */
+            kind: "set-open";
+        };
+        AllegianceCommandSpec: {
+            /** @constant */
+            kind: "query";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "swear";
+        } | {
+            target: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "unswear";
+        };
+        FriendsCommandSpec: {
+            name: string;
+            /** @constant */
+            kind: "add";
         } | {
             guid: components["schemas"]["Guid"];
             /** @constant */
-            kind: "npc";
-            name: string;
+            kind: "remove";
         };
-        /** @description Existing-character identity needed by the first-cut selection screen. */
-        ClientCharacterSummary: {
-            /**
-             * Format: uint32
-             * @description Server deletion timestamp; zero denotes an active character.
-             */
-            deleteTime: number;
-            /** @description Server-assigned character identity used for world entry. */
+        SquelchCommandSpec: {
+            name: string;
+            /** @default account */
+            scope: components["schemas"]["SquelchScope"];
+            /** @constant */
+            kind: "add";
+        } | {
             guid: components["schemas"]["Guid"];
-            /** @description Server-provided character name. */
-            name: string;
-            /**
-             * Format: uint32
-             * @description Stable ordinal in the server-provided character list.
-             */
-            slot: number;
+            /** @default account */
+            scope: components["schemas"]["SquelchScope"];
+            /** @constant */
+            kind: "remove";
         };
-        /** @description One earned title with optional localized content; unknown IDs remain selectable. */
-        ClientCharacterTitle: {
-            /**
-             * Format: uint32
-             * @description Server-reported title identity.
-             */
-            id: number;
-            /** @description Localized name, absent when content does not resolve this ID. */
-            name?: string | null;
-        };
-        /** @description Complete title-selection facts, absent until the initial registry is received. */
-        ClientCharacterTitleSelection: {
-            /** @description Earned title entries, with presentation ordering left to the frontend. */
-            entries: components["schemas"]["ClientCharacterTitle"][];
-            /**
-             * Format: uint32
-             * @description Current server selection or optimistic selection; zero denotes none.
-             */
-            selectedId: number;
-        };
+        /** @description Target scope; the owning player's list always belongs to one character. */
+        SquelchScope: "account" | "character";
         /**
-         * @description Coarse lifecycle exposed to presentation without leaking reducer bookkeeping.
-         * @enum {string}
+         * @description Outgoing (`grant`/`revoke`) and incoming (`list-received`/`clear-received`/`remove-received`)
+         *      corpse-looting consent operations.
+         *
+         *      Note: `list-received` asks the server to print incoming permissions as system chat text rather
+         *      than returning a structured roster packet.
          */
-        ClientCombatControlState: "idle" | "charging" | "waiting-for-readiness" | "active" | "retiring";
-        /**
-         * @description Replacement activation causes proven by the protocol/retail trace.
-         * @enum {string}
-         */
-        ClientWorldActivationCause: "initial-entry" | "teleport";
-        /** @description Settlement outcome of `close-container`. */
-        CloseContainerOutcome: {
-            guid: components["schemas"]["Guid"];
-            /** @description `"closed"`, `"already-closed"`, or `"aborted"`. */
-            settledBy: string;
+        CorpseConsentCommandSpec: {
+            playerName: string;
+            /** @constant */
+            kind: "grant";
+        } | {
+            playerName: string;
+            /** @constant */
+            kind: "revoke";
+        } | {
+            /** @constant */
+            kind: "list-received";
+        } | {
+            /** @constant */
+            kind: "clear-received";
+        } | {
+            playerName: string;
+            /** @constant */
+            kind: "remove-received";
         };
-        /** @description Typed combat feedback payload emitted by `ApiEvent::CombatFeedback`. */
-        CombatFeedbackDetail: {
-            /** @description Resolved `WeenieError` name when `outcome` is `interrupted` or `failed`; `null` on clean completions. */
-            error?: string | null;
+        /** @description Target edits for a character's spell component buyer. */
+        ComponentTargetChanges: {
+            quantities: [
+                number,
+                number
+            ][];
             /** @constant */
-            kind: "attack-done";
-            /** @description True for `repeat-ready` and `sequence-ended`; false only for genuine interruptions/failures. */
-            ok: boolean;
-            /** @description Semantic outcome normalized by core from ACE's wire `AttackDone` + preceding errors. */
-            outcome: components["schemas"]["AttackDoneOutcomeView"];
+            kind: "edit";
         } | {
             /** @constant */
-            kind: "attack-commenced";
-        } | {
-            criticalHit: boolean;
-            /** Format: uint32 */
-            damage: number;
-            damageType: string;
-            defenderName: string;
-            /** Format: double */
-            healthPercent: number;
-            /** @constant */
-            kind: "attacker-notification";
-        } | {
-            attackerName: string;
-            criticalHit: boolean;
-            /** Format: uint32 */
-            damage: number;
-            damageLocation: string;
-            damageType: string;
-            /** Format: double */
-            healthPercent: number;
-            /** @constant */
-            kind: "defender-notification";
-        } | {
-            defenderName: string;
-            /** @constant */
-            kind: "evasion-attacker";
-        } | {
-            attackerName: string;
-            /** @constant */
-            kind: "evasion-defender";
-        } | {
-            deathMessage: string;
-            /** @constant */
-            kind: "victim-notification";
-        } | {
-            deathMessage: string;
-            /** @constant */
-            kind: "killer-notification";
-        } | {
-            deathMessage: string;
-            killerId: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "player-killed";
-            victimId: components["schemas"]["Guid"];
-        } | {
-            /** Format: uint32 */
-            amount: number;
-            criticalHit: boolean;
-            /** @constant */
-            kind: "spell-damage";
-            message: string;
-        } | {
-            /** @constant */
-            kind: "spell-resisted";
-            message: string;
-            selfResisted: boolean;
-        };
-        /** @description Settlement outcome of `set-combat-mode`. */
-        CombatModeOutcome: {
-            /** @description `true` when the confirmed mode matches the requested mode (`false` if the server fell back to `"peace"`). */
-            matched: boolean;
-            /** @description Confirmed server combat mode (`"peace"`, `"melee"`, `"missile"`, or `"magic"`). */
-            mode: string;
+            kind: "clear";
         };
         /** @enum {string} */
+        CharacterOption: "AutoRepeatAttacks" | "IgnoreAllegianceRequests" | "IgnoreFellowshipRequests" | "IgnoreAllTradeRequests" | "DisableMostWeatherEffects" | "AlwaysDaylightOutdoors" | "LetOtherPlayersGiveYouItems" | "KeepCombatTargetsInView" | "Display3dTooltips" | "AttemptToDeceiveOtherPlayers" | "RunAsDefaultMovement" | "StayInChatModeAfterSendingMessage" | "AdvancedCombatInterface" | "AutoTarget" | "VividTargetingIndicator" | "ShareFellowshipExpAndLuminance" | "AcceptCorpseLootingPermissions" | "ShareFellowshipLoot" | "AutomaticallyAcceptFellowshipRequests" | "SideBySideVitals" | "ShowCoordinatesByTheRadar" | "DisplaySpellDurations" | "DisableHouseRestrictionEffects" | "DragItemToPlayerOpensTrade" | "ShowAllegianceLogons" | "UseChargeAttack" | "UseCraftingChanceOfSuccessDialog" | "ListenToAllegianceChat" | "AllowOthersToSeeYourDateOfBirth" | "AllowOthersToSeeYourAge" | "AllowOthersToSeeYourChessRank" | "AllowOthersToSeeYourFishingSkill" | "AllowOthersToSeeYourNumberOfDeaths" | "DisplayTimestamps" | "SalvageMultipleMaterialsAtOnce" | "ListenToGeneralChat" | "ListenToTradeChat" | "ListenToLFGChat" | "ListenToRoleplayChat" | "AppearOffline" | "AllowOthersToSeeYourNumberOfTitles" | "UseMainPackAsDefaultForPickingUpItems" | "LeadMissileTargets" | "UseFastMissiles" | "FilterLanguage" | "ConfirmUseOfRareGems" | "ListenToSocietyChat" | "ShowYourHelmOrHeadGear" | "DisableDistanceFog" | "UseMouseTurning" | "ShowYourCloak" | "LockUI" | "ListenToPKDeathMessages" | "CharacterOptions1Default" | "CharacterOptions2Default";
+        /** @enum {string} */
         CombatModeSpec: "peace" | "melee" | "missile" | "magic";
-        CombatView: {
-            combatMode: string;
-            profile?: components["schemas"]["AttackProfileSpec"] | null;
+        /** @description Caller intent for a spellbook cast; normal casting resolves spell semantics. */
+        SpellCastAim: {
+            selection?: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "normal";
+        } | {
+            /** @constant */
+            kind: "untargeted";
+        };
+        /**
+         * @description Gameplay resting postures, distinct from similarly named social animations.
+         * @enum {string}
+         */
+        RestPosture: "standing" | "crouching" | "sitting" | "lying";
+        /**
+         * @description Intentionally omits `deny_unknown_fields` because `HudLoadoutBinding` (`GET /v1/hud/bars`)
+         *      carries extra display fields (`slots`, `name`) that callers are documented to pass straight
+         *      through into `apply-equipment-set`. Both `item` and `equipMask` are required with no defaults.
+         */
+        EquipmentBindingSpec: {
+            /** @description Item GUID to equip, or `null` to unequip/leave the slot empty. */
+            item?: components["schemas"]["Guid"] | null;
             /**
-             * @description Living, world-placed hostile entities currently targeting the local player or observed
-             *      attacking/damaging the player within the last 15 seconds, sorted closest first.
-             * @default []
+             * Format: uint32
+             * @description Raw AC `EquipMask` bitflags (copy from `GET /v1/equipment`; for single-item equipping without bitmasks, prefer `inventory` with `target.kind = "equip-preferred"`).
              */
-            recentAttackers: components["schemas"]["Guid"][];
-            state: components["schemas"]["ClientCombatControlState"];
-            target?: components["schemas"]["Guid"] | null;
+            equipMask: number;
+        };
+        /** @description A negotiation command captures its partner; additions and acceptance also capture the displayed offer. */
+        TradeRequest: {
+            partner: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "open";
+        } | {
+            /** @description Negotiation identity captured by the gesture. */
+            partner: components["schemas"]["Guid"];
+            /**
+             * Format: uint32
+             * @description Exact displayed offer, checked before any additions are sent.
+             */
+            revision: number;
+            /** @description Whole sources selected by the frontend, deduplicated during admission. */
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "add";
+        } | {
+            partner: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            revision: number;
+            /** @constant */
+            kind: "accept";
+        } | {
+            partner: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "withdraw";
+        } | {
+            partner: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "reset";
+        } | {
+            partner: components["schemas"]["Guid"];
+            /** @constant */
+            kind: "close";
+        };
+        /** @description Housing sub-commands accepted by `ApiCommand::Housing`. */
+        HousingCommandSpec: {
+            /** @constant */
+            kind: "refresh";
+        } | {
+            /** @constant */
+            kind: "query-access";
+        } | {
+            /** Format: uint32 */
+            houseType: number;
+            /** @constant */
+            kind: "search";
+        } | {
+            crystal: components["schemas"]["Guid"];
+            purpose: components["schemas"]["HousingPaymentPurpose"];
+            /** @default [] */
+            items: components["schemas"]["Guid"][];
+            /** @constant */
+            kind: "pay";
+        } | {
+            operation: components["schemas"]["HousingManagementActionSpec"];
+            /** @constant */
+            kind: "manage";
+        };
+        /**
+         * @description Signed character motion along the facing axis.
+         * @enum {string}
+         */
+        LongitudinalMotion: "forward" | "backward";
+        /**
+         * @description Signed character motion perpendicular to the facing axis.
+         * @enum {string}
+         */
+        LateralMotion: "left" | "right";
+        /** @enum {string} */
+        Turn: "left" | "right";
+        /**
+         * @description Local UI chat/log print styling (never transmitted to the game server).
+         * @enum {string}
+         */
+        UiPrintStyle: "info" | "warn" | "error" | "system" | "combat" | "magic" | "trade";
+        /**
+         * @description Toast severity level for 3D HUD notifications.
+         * @enum {string}
+         */
+        HudToastLevel: "info" | "success" | "warn" | "error";
+        /**
+         * @description Semantic non-diegetic UI attention chime identifier for `hud-play-cue`.
+         * @enum {string}
+         */
+        HudAudioCue: "info" | "success" | "warn" | "error" | "alert";
+        /** @description One keyed 3D HUD marker with an optional automatic expiration TTL. */
+        HudMarkerSpec: {
+            /** @description Stable identifier within `namespace`; upserting the same ID replaces the marker in place. */
+            id: string;
+            /**
+             * @description Optional logical group (e.g. `"nav"`, `"combat"`) used for targeted clearing.
+             * @default null
+             */
+            namespace: string | null;
+            /**
+             * @description Linear RGBA color components in `[0.0, 1.0]`.
+             * @default [
+             *       0.20000000298023224,
+             *       0.8500000238418579,
+             *       1,
+             *       0.8999999761581421
+             *     ]
+             */
+            color: number[];
+            /**
+             * Format: uint32
+             * @description Auto-expiration duration in milliseconds (`250..=3_600_000`, default `60_000` when omitted),
+             *      or `null` to persist until explicitly cleared, evicted by the 128-marker cap, or disconnected.
+             * @default 60000
+             */
+            ttlMs: number | null;
+            geometry: components["schemas"]["HudMarkerGeometry"];
+        };
+        /**
+         * @description Outdoor waypoint destination input for `hud-set-waypoint`.
+         *      Provide exactly one of printed `coords` (e.g. `"42.3N, 15.8E"`) or outdoor `position`.
+         */
+        HudWaypointInput: {
+            /**
+             * @description Printed AC outdoor map coordinates (e.g. `"42.3N, 15.8E"` or `"12.5S 8.2W"`).
+             * @default null
+             */
+            coords: string | null;
+            /**
+             * @description Outdoor `WorldPosition` to target.
+             * @default null
+             */
+            position: components["schemas"]["WorldPosition"] | null;
+            /**
+             * @description Optional short display label (max 64 chars, single line); defaults to formatted AC coords.
+             * @default null
+             */
+            label: string | null;
+        };
+        /** @description One keyed declarative chat-filter rule (`hud-upsert-chat-rules`, `GET /v1/hud/chat-rules`). */
+        HudChatRuleSpec: {
+            /** @description Stable identifier within `namespace`; upserting the same ID replaces the rule in place. */
+            id: string;
+            /** @description Optional logical group (e.g. `"oracle"`, `"spam"`) used for targeted clearing. */
+            namespace?: string | null;
+            /** @description Optional lowercase channel names to match (empty matches all inbound chat channels). */
+            channels?: string[];
+            /** @description Line or multi-line block matcher evaluated locally in h3d. */
+            match: components["schemas"]["HudChatRuleMatch"];
+            /** @description UI presentation action applied when the rule matches. */
+            action: components["schemas"]["HudChatRuleAction"];
+            /**
+             * Format: uint32
+             * @description Optional auto-expiration TTL in milliseconds (`250..=3_600_000`), or `null` / omitted for
+             *      persistent rules.
+             */
+            ttlMs?: number | null;
+        };
+        /** @description Wire envelope carrying an outgoing unknown / custom-server opcode. */
+        OutgoingCustomOpcodeKind: "message" | "game-action";
+        /**
+         * @description Optional waiting behavior for `POST /v1/command` and WS `command` frames.
+         *
+         *      Commands with async runtime/server settlement under `until = "settled"` are `select-character`,
+         *      `logout`, `recall`, `set-combat-mode`, `inventory`, `apply-equipment-set`, `auto-merge-container`,
+         *      `close-container`, `use-entity`, `use-item`, `request-appraisal`, `steer` (`move-to`/
+         *      `follow-path`/`approach`/`face-heading`/`face-entity`), `jump-to`, `cast-spell`, and
+         *      `vendor-trade`; other commands return `settled: false` immediately upon admission
+         *      (`outcome: null`).
+         */
+        WaitPolicy: {
+            /** @default accepted */
+            until: components["schemas"]["WaitUntil"];
+            /**
+             * Format: uint32
+             * @description Optional timeout in milliseconds when `until = "settled"` (capped at `30_000`). When
+             *      omitted, defaults to `25_000` for `recall` and teleport `cast-spell`s (whose channel /
+             *      portal transition can take ~16-19s) and `10_000` for all other commands.
+             */
+            timeoutMs?: number | null;
+        };
+        /** @enum {string} */
+        WaitUntil: "accepted" | "settled";
+        /** @description Response returned by `POST /v1/command` and WS `command` requests. */
+        CommandResponse: {
+            accepted: boolean;
+            /** Format: uint64 */
+            correlationId?: number | null;
+            settled: boolean;
+            timedOut: boolean;
+            outcome?: components["schemas"]["CommandOutcome"] | null;
+            /** Format: uint64 */
+            latestEventSeq: number;
         };
         /** @description Discriminated settlement outcome carried by `CommandResponse.outcome` when `wait.until = "settled"`. */
         CommandOutcome: ({
@@ -3302,1786 +6621,78 @@ export interface components {
             /** @constant */
             kind: "equipment-set";
         } & components["schemas"]["EquipmentSetOutcome"]);
-        /** @description Request envelope for `POST /v1/command`. */
-        CommandRequest: {
-            command: components["schemas"]["ApiCommand"];
-            /**
-             * @default {
-             *       "until": "accepted"
-             *     }
-             */
-            wait: components["schemas"]["WaitPolicy"];
-        };
-        /** @description Response returned by `POST /v1/command` and WS `command` requests. */
-        CommandResponse: {
-            accepted: boolean;
-            /** Format: uint64 */
-            correlationId?: number | null;
-            /** Format: uint64 */
-            latestEventSeq: number;
-            outcome?: components["schemas"]["CommandOutcome"] | null;
-            settled: boolean;
-            timedOut: boolean;
-        };
-        /** @description Components that still need stock after the fill. */
-        ComponentShortfall: {
-            /** @description Display name, or the item template ID if the definition is unresolved. */
-            name: string;
-            /**
-             * Format: uint32
-             * @description Additional units needed to reach the target.
-             */
-            quantity: number;
-        };
-        /** @description Target edits for a character's spell component buyer. */
-        ComponentTargetChanges: {
-            /** @constant */
-            kind: "edit";
-            quantities: [
-                number,
-                number
-            ][];
-        } | {
-            /** @constant */
-            kind: "clear";
-        };
-        /** @description Saved targets for the active character, independent of vendor and catalog availability. */
-        ComponentTargets: {
-            character: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            maxTarget: number;
-            /** @description Item template and restock quantity pairs. */
-            targets: [
-                number,
-                number
-            ][];
-        };
-        /** @enum {string} */
-        ConfirmationType: "Undefined" | "SwearAllegiance" | "AlterSkill" | "AlterAttribute" | "Fellowship" | "CraftInteraction" | "Augmentation" | "YesNo";
-        /** @description Active server confirmation dialog requiring explicit acceptance or denial. */
-        ConfirmationView: {
-            confirmationType: components["schemas"]["ConfirmationType"];
-            /** Format: uint32 */
-            context: number;
-            /** Format: uint64 */
-            requestId: number;
-            text: string;
-        };
-        /** @description Physical surface-contact classification for the local player's runtime body (`GET /v1/self`). */
-        ContactStateView: "unknown" | "airborne" | "sliding" | "grounded";
-        /** @description Carried container and its direct contents. */
-        ContainerView: {
-            guid: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            itemCapacity?: number | null;
-            items: components["schemas"]["InventoryItemView"][];
-            name?: string | null;
-            /** Format: uint32 */
-            packCapacity?: number | null;
-            /**
-             * Format: uint
-             * @description Number of server-announced items inside this container whose `CreateObject` descriptions
-             *      have not materialized yet (`0` once all container contents are populated).
-             */
-            pendingItemCount: number;
-        };
-        /** @description Selected contact and destination kept together. */
-        ContractContact: {
-            /** @description Selected contact's location. */
-            location: components["schemas"]["ContractLocation"];
-            /** @description Authored NPC name. */
-            name: string;
-            /** @description Starting/ending authored role. */
-            role: components["schemas"]["ContractContactRole"];
-        };
-        /** @description Authored role of the selected contact, rather than an inferred quest objective. */
-        ContractContactRole: "start" | "end";
-        /** @description Deadline semantics independent of completion/status. */
-        ContractDeadline: {
-            /** @constant */
-            kind: "finished";
-        } | {
-            /** @constant */
-            kind: "running";
-            /**
-             * Format: double
-             * @description Positive seconds remaining.
-             */
-            remainingSeconds: number;
-        };
-        /** @description Destination classification with retail journal labels and lossless outdoor placement. */
-        ContractLocation: {
-            /** @constant */
-            kind: "missing";
-        } | {
-            /**
-             * Format: uint32
-             * @description Preserve the identity without guessing an entrance.
-             */
-            cellId: number;
-            /** @constant */
-            kind: "indoor";
-        } | {
-            /** @constant */
-            kind: "outdoor";
-            /**
-             * Format: double
-             * @description Degrees north; negative values are south.
-             */
-            latitude: number;
-            /**
-             * Format: double
-             * @description Degrees east; negative values are west.
-             */
-            longitude: number;
-            /**
-             * @description Original cell, local origin, and orientation for consumers such as the map.
-             *      Indirection keeps the resolved/unresolved row union compact without changing serialization.
-             */
-            position: components["schemas"]["WorldPosition"];
-        };
-        /** @description Resolved journal facts or an explicit content lookup failure for one identity. */
-        ContractRow: {
-            /** @description Authored quest-area destination. */
-            area: components["schemas"]["ContractLocation"];
-            /** @description Selected authored contact, absent only when both names are empty. */
-            contact?: components["schemas"]["ContractContact"] | null;
-            /** @description Absent when no deadline flag exists. */
-            deadline?: components["schemas"]["ContractDeadline"] | null;
-            /** @description Authored quest notes. */
-            description: string;
-            /**
-             * Format: uint32
-             * @description Stable identity, never the name.
-             */
-            id: number;
-            /** @constant */
-            kind: "resolved";
-            /** @description Authored display name. */
-            name: string;
-            /** @description Server stage interpreted with static repeat/progress facts. */
-            status: components["schemas"]["ContractStatus"];
-        } | {
-            /**
-             * Format: uint32
-             * @description Identity whose definition was not supplied by client content.
-             */
-            id: number;
-            /** @constant */
-            kind: "unresolved";
-        };
-        /** @description Shared quest state, with counter text and repeat semantics already interpreted. */
-        ContractStatus: {
-            /** @constant */
-            kind: "available";
-        } | {
-            /** @constant */
-            kind: "inProgress";
-            /** @description Authored counter text, absent when no counter format applies. */
-            progress?: string | null;
-        } | {
-            /** @constant */
-            kind: "completed";
-        } | {
-            /** @constant */
-            kind: "waitingToRepeat";
-            /**
-             * Format: double
-             * @description Remaining seconds at snapshot production.
-             */
-            remainingSeconds: number;
-        };
-        /** @description One coherent shared read model, sampled without periodic core publication. */
-        ContractsSnapshot: {
-            /** @description Every retained identity, including unresolved content. */
-            rows: components["schemas"]["ContractRow"][];
-        };
-        /**
-         * @description Identifies whether a command originated from direct human interaction or automation.
-         * @enum {string}
-         */
-        ControlSource: "user" | "automation";
-        /**
-         * @description Outgoing (`grant`/`revoke`) and incoming (`list-received`/`clear-received`/`remove-received`)
-         *      corpse-looting consent operations.
-         *
-         *      Note: `list-received` asks the server to print incoming permissions as system chat text rather
-         *      than returning a structured roster packet.
-         */
-        CorpseConsentCommandSpec: {
-            /** @constant */
-            kind: "grant";
-            playerName: string;
-        } | {
-            /** @constant */
-            kind: "revoke";
-            playerName: string;
-        } | {
-            /** @constant */
-            kind: "list-received";
-        } | {
-            /** @constant */
-            kind: "clear-received";
-        } | {
-            /** @constant */
-            kind: "remove-received";
-            playerName: string;
-        };
-        /** @description Recorded player death locations (`GET /v1/self/death-locations`). */
-        DeathLocationsView: {
-            /** @description Most recent outdoor death location, if recorded. */
-            lastOutdoor?: unknown;
-            /** @description Recent death locations in reverse chronological order. */
-            recent?: unknown;
-        };
-        /**
-         * @description Independent server query that contributes beneath an affected-stat heading.
-         *      Attack/defense-wide skill effects are added after the ordinary skill query.
-         * @enum {string}
-         */
-        EnchantmentChannel: "ordinary" | "attackSkills" | "defenseSkills";
-        /** @description Identity used by update and removal packets; layer is not stacking priority. */
-        EnchantmentKey: {
-            /** Format: uint16 */
-            layer: number;
-            /** Format: uint16 */
-            spellId: number;
-        };
-        /**
-         * @description Classification of an ordinary effect; item group cooldowns have their own contract.
-         * @enum {string}
-         */
-        EnchantmentKind: "beneficial" | "harmful" | "vitae";
-        /** @description One independently effective category in one affected-stat/operation context. */
-        EnchantmentLayerGroup: {
-            affectedStat: components["schemas"]["AffectedStat"];
-            /** @description Distinguishes independent queries beneath the same stat and category. */
-            channel: components["schemas"]["EnchantmentChannel"];
-            effective: components["schemas"]["EnchantmentKey"];
-            operation: components["schemas"]["EnchantmentOperation"];
-            overridden: components["schemas"]["EnchantmentKey"][];
-            /** Format: uint16 */
-            spellCategory: number;
-            /** @description Authoritative display label formatted by world for all client views. */
-            statLabel: string;
-        };
-        /**
-         * @description Server resolves additive and multiplicative modifiers in separate query contexts.
-         * @enum {string}
-         */
-        EnchantmentOperation: "additive" | "multiplicative" | "other";
-        /** @description Qualitative resistance and regeneration tiers derived from current Strength and Endurance. */
-        EnduranceRating: {
-            regeneration: components["schemas"]["EnduranceTier"];
-            resistance: components["schemas"]["EnduranceTier"];
-        };
-        /**
-         * @description Qualitative endurance tier shown on the retail character info sheet.
-         * @enum {string}
-         */
-        EnduranceTier: "none" | "poor" | "mediocre" | "hardy" | "resilient" | "indomitable";
-        /**
-         * @description Detailed entity view returned by `GET /v1/entities/{guid}`.
-         *
-         *      Flattens [`EntitySummary`] fields (including `guid`, `name`, `position`, and `facts`) directly
-         *      at the top level alongside appraisal profiles, cached `inspection`, opened `book` contents,
-         *      and optional raw `properties`.
-         */
-        EntityDetail: {
-            armorProfile?: unknown;
-            /**
-             * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
-             *      or without a registered spatial body.
-             */
-            bodyPosition?: components["schemas"]["WorldPosition"] | null;
-            /** @description Opened book/note/scroll metadata and fetched pages, populated after opening the object. */
-            book?: components["schemas"]["BookView"] | null;
-            category: string;
-            container?: components["schemas"]["Guid"] | null;
-            creatureProfile?: unknown;
-            /** Format: float */
-            distanceToSelf?: number | null;
-            /**
-             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
-             *      and always populated on `GET /v1/entities/{guid}`).
-             */
-            facts?: components["schemas"]["EntityFactsView"] | null;
-            guid: components["schemas"]["Guid"];
-            /**
-             * Format: float
-             * @description Target health fraction in `[0.0, 1.0]`; `null` on remote creatures until selected/targeted
-             *      (retail AC only reports creature health on demand).
-             */
-            healthFraction?: number | null;
-            /**
-             * @description Full server appraisal inspection view, populated once this entity has received a
-             *      successful server appraisal (`request-appraisal`); `null` before appraisal.
-             */
-            inspection?: components["schemas"]["ObjectInspectionView"] | null;
-            isDead: boolean;
-            isHostile: boolean;
-            /**
-             * @description True when server-authored item properties mark this entity as a rare drop (purple rare
-             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
-             */
-            isRare: boolean;
-            /**
-             * @description True when this living entity's active motion (`stickyTarget` or `MoveToObject` /
-             *      `TurnToObject` directive) is currently targeting the local player.
-             */
-            isTargetingSelf: boolean;
-            isVendor: boolean;
-            name: string;
-            /** @description Last server-authoritative entity position (`Entity::position`). */
-            position: components["schemas"]["WorldPosition"];
-            properties?: components["schemas"]["EntityPropertiesView"] | null;
-            /**
-             * Format: float
-             * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
-             */
-            scale?: number | null;
-            spellBook: number[];
-            /** Format: uint32 */
-            stackCount?: number | null;
-            /** Format: uint32 */
-            wcid?: number | null;
-            weaponProfile?: components["schemas"]["WeaponProfileView"] | null;
-            wielder?: components["schemas"]["Guid"] | null;
-        };
-        EntityDetailQuery: {
-            /**
-             * @description When `true`, includes full named `WorldObject` property maps.
-             * @default false
-             */
-            properties: boolean;
-        };
-        /** @description Derived client gameplay facts on an entity (`EntityDetail.facts`). */
-        EntityFactsView: {
-            /**
-             * @description `true` when the entity is physically solid to dynamic collision; flips to `false` when a
-             *      door opens or an object becomes ethereal/hidden.
-             */
-            blocksMovement: boolean;
-            canOfferTrade: boolean;
-            canPickUp: boolean;
-            canReceiveGive: boolean;
-            canTrade: boolean;
-            corpseOpen: boolean;
-            isCorpse: boolean;
-            isHostile: boolean;
-            /**
-             * @description Lock state when known from appraisal (`PropertyBool::Locked`) or a failed-open lock sound;
-             *      `null` before appraisal or an open attempt.
-             */
-            isLocked?: boolean | null;
-            /**
-             * @description Open state on doors and containers. On world-placed doors this is derived from live
-             *      `!blocksMovement` (since remote lever/timer toggles update `PhysicsState::ETHEREAL` without
-             *      re-broadcasting appraised `PropertyBool::Open`); on non-door containers it uses
-             *      `PropertyBool::Open` when present.
-             */
-            isOpen?: boolean | null;
-            /** Format: uint32 */
-            itemCapacity?: number | null;
-            /**
-             * Format: int32
-             * @description Lockpicking resistance (`PropertyInt::ResistLockpick`) when the entity is known to be
-             *      locked (`isLocked == true`) and appraised; omitted otherwise.
-             */
-            lockDifficulty?: number | null;
-            lockTool?: components["schemas"]["LockToolFacts"] | null;
-            ownedByPlayer: boolean;
-            /** Format: uint32 */
-            packCapacity?: number | null;
-            /**
-             * @description `true` when this world-placed entity has `PhysicsState::REPORT_COLLISIONS` active (not
-             *      hidden). Combined with `!blocksMovement` on a non-portal/non-door `static_object`, this
-             *      identifies visible server collision-trigger volumes such as lava hotspots (`"Mag-Ma!"`)
-             *      and visible pressure plates, distinguishing them from passive decorative props.
-             */
-            reportsCollisions: boolean;
-            summonOwner?: components["schemas"]["Guid"] | null;
-            useCapability: components["schemas"]["ItemUseCapability"];
-            worldContainerContent: boolean;
-        };
-        /** @description Filter parameters for `GET /v1/entities` and `ApiQuery::Entities`. */
-        EntityFilter: {
-            /**
-             * @description Comma-separated entity categories to include: `player`, `npc`, `vendor`, `monster`,
-             *      `weapon`, `apparel`, `container`, `item`, `consumable`, `money`, `key`, `writable`,
-             *      `healing_kit`, `mana_stone`, `door`, `portal`, `life_stone`, `chest`, `corpse`, `wand`,
-             *      `tool`, `static_object`, `unknown`. Note: puzzle levers, switches, and triggers do not have
-             *      a dedicated category and often appear under `door`, `item`, `static_object`, or `unknown`.
-             * @default null
-             */
-            category: string | null;
-            /**
-             * @description Restrict results to entities directly contained inside this container GUID (e.g. a backpack
-             *      or `InventoryView.openWorldContainer`).
-             * @default null
-             */
-            container: components["schemas"]["Guid"] | null;
-            /**
-             * @description When `true`, attaches derived gameplay `facts` (including `blocksMovement`, `isOpen`, `isLocked`,
-             *      `useCapability`) to each returned `EntitySummary`, avoiding N+1 `entity-detail` round-trips.
-             * @default false
-             */
-            includeFacts: boolean;
-            /**
-             * Format: uint
-             * @description Maximum number of nearest entities to return (results are sorted by ascending `distanceToSelf`).
-             * @default null
-             */
-            limit: number | null;
-            /**
-             * Format: float
-             * @description Maximum distance in meters from the local player.
-             * @default null
-             */
-            maxDistance: number | null;
-            /**
-             * @description Case-insensitive substring match against the entity name.
-             * @default null
-             */
-            name: string | null;
-            /**
-             * Format: uint32
-             * @description Exact Weenie Class ID (WCID) filter.
-             * @default null
-             */
-            wcid: number | null;
-            /**
-             * @description When `true`, restricts results to independent world-placed non-projectile entities
-             *      (`container == null && wielder == null`, excluding carried/wielded gear, parent-attached
-             *      child objects such as monster-held weapons, and in-flight spell/missile projectiles)
-             *      before applying `limit`.
-             * @default false
-             */
-            worldOnly: boolean;
-        };
-        EntityGuidPath: {
-            /**
-             * Format: uint32
-             * @description Decimal entity GUID.
-             */
-            guid: number;
-        };
-        /** @description Full raw `WorldObject` property maps keyed by canonical property name. */
-        EntityPropertiesView: {
-            bools: {
-                [key: string]: boolean;
-            };
-            dids: {
-                [key: string]: components["schemas"]["Guid"];
-            };
-            floats: {
-                [key: string]: number;
-            };
-            iids: {
-                [key: string]: components["schemas"]["Guid"];
-            };
-            int64s: {
-                [key: string]: number;
-            };
-            ints: {
-                [key: string]: number;
-            };
-            strings: {
-                [key: string]: string;
-            };
-            /** @description Custom-server / non-retail properties keyed by decimal numeric property ID; omitted when empty. */
-            unknown?: components["schemas"]["UnknownEntityPropertiesView"] | null;
-        };
-        /** @description Compact summary row returned by `GET /v1/entities`. */
-        EntitySummary: {
-            /**
-             * @description Simulated/rendered spatial body pose (`SpatialScene`), or `null` when contained, equipped,
-             *      or without a registered spatial body.
-             */
-            bodyPosition?: components["schemas"]["WorldPosition"] | null;
-            category: string;
-            container?: components["schemas"]["Guid"] | null;
-            /** Format: float */
-            distanceToSelf?: number | null;
-            /**
-             * @description Derived client gameplay facts (populated on `GET /v1/entities` when `includeFacts=true`,
-             *      and always populated on `GET /v1/entities/{guid}`).
-             */
-            facts?: components["schemas"]["EntityFactsView"] | null;
-            guid: components["schemas"]["Guid"];
-            /**
-             * Format: float
-             * @description Target health fraction in `[0.0, 1.0]`; `null` on remote creatures until selected/targeted
-             *      (retail AC only reports creature health on demand).
-             */
-            healthFraction?: number | null;
-            isDead: boolean;
-            isHostile: boolean;
-            /**
-             * @description True when server-authored item properties mark this entity as a rare drop (purple rare
-             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
-             */
-            isRare: boolean;
-            /**
-             * @description True when this living entity's active motion (`stickyTarget` or `MoveToObject` /
-             *      `TurnToObject` directive) is currently targeting the local player.
-             */
-            isTargetingSelf: boolean;
-            isVendor: boolean;
-            name: string;
-            /** @description Last server-authoritative entity position (`Entity::position`). */
-            position: components["schemas"]["WorldPosition"];
-            /**
-             * Format: float
-             * @description Non-default visual scale factor (`DefaultScale`), omitted when equal to `1.0`.
-             */
-            scale?: number | null;
-            /** Format: uint32 */
-            stackCount?: number | null;
-            /** Format: uint32 */
-            wcid?: number | null;
-            wielder?: components["schemas"]["Guid"] | null;
-        };
-        /**
-         * @description Intentionally omits `deny_unknown_fields` because `HudLoadoutBinding` (`GET /v1/hud/bars`)
-         *      carries extra display fields (`slots`, `name`) that callers are documented to pass straight
-         *      through into `apply-equipment-set`. Both `item` and `equipMask` are required with no defaults.
-         */
-        EquipmentBindingSpec: {
-            /**
-             * Format: uint32
-             * @description Raw AC `EquipMask` bitflags (copy from `GET /v1/equipment`; for single-item equipping without bitmasks, prefer `inventory` with `target.kind = "equip-preferred"`).
-             */
-            equipMask: number;
-            /** @description Item GUID to equip, or `null` to unequip/leave the slot empty. */
-            item?: components["schemas"]["Guid"] | null;
-        };
-        /** @description Settlement outcome of `apply-equipment-set`. */
-        EquipmentSetOutcome: {
-            error?: string | null;
-            /**
-             * Format: uint
-             * @description Number of requested bindings satisfied in live equipment state when settled.
-             */
-            satisfied: number;
-            /** @description `"applied"`, `"already-equipped"`, or `"rejected"`. */
-            settledBy: string;
-            /**
-             * Format: uint
-             * @description Total number of requested bindings.
-             */
-            total: number;
-        };
-        EquipmentView: {
-            items: components["schemas"]["EquippedItemView"][];
-        };
-        EquippedItemView: {
-            /** Format: uint32 */
-            equipMask: number;
-            guid: components["schemas"]["Guid"];
-            name?: string | null;
-            /** @description Decoded kebab-case `EquipMask` slot names (e.g. `["melee-weapon"]`, `["caster"]`, `["chest-armor"]`). */
-            slots: string[];
-        };
-        /** @description Speaker identity attached to chat/tell/emote events. */
-        EventSpeaker: {
-            kind: components["schemas"]["ChatSpeakerKind"];
-            name: string;
-            replyTarget?: components["schemas"]["ChatTellTarget"] | null;
-        };
-        /** @description Cursor-paginated response from `GET /v1/events`. */
-        EventsPage: {
-            /**
-             * Format: uint64
-             * @description Non-null when events older than the requested `since` cursor were evicted from the ring buffer.
-             */
-            droppedBefore?: number | null;
-            events: components["schemas"]["ApiEventEnvelope"][];
-            /** Format: uint64 */
-            nextSeq: number;
-        };
-        EventsQuery: {
-            /**
-             * Format: uint
-             * @description Maximum number of events to return in one page (`1..=500`, default `100`).
-             * @default 100
-             */
-            limit: number;
-            /**
-             * Format: uint64
-             * @description Return events with `seq > since` (default `0`).
-             * @default 0
-             */
-            since: number;
-            /**
-             * @description Optional comma-separated topic names (e.g. `chat,combat,selection,hud,entities_lifecycle`).
-             *      Valid topics match `ApiEventTopic`.
-             * @default null
-             */
-            topics: string | null;
-            /**
-             * Format: uint32
-             * @description Long-poll duration in milliseconds when no matching events are available yet (max `30000`).
-             * @default 0
-             */
-            waitMs: number;
-        };
-        FellowshipCommandSpec: {
-            /** @constant */
-            kind: "create";
-            name: string;
-        } | {
-            /** @constant */
-            kind: "invite";
-            target: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "uninvite";
-            target: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "promote-leader";
-            target: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "leave";
-        } | {
-            /** @constant */
-            kind: "disband";
-        } | {
-            /** @constant */
-            kind: "set-open";
-            open: boolean;
-        };
-        /** @description One active member in the local player's fellowship. */
-        FellowshipMemberView: {
-            /** Format: uint32 */
-            currentHealth: number;
-            /** Format: uint32 */
-            currentMana: number;
-            /** Format: uint32 */
-            currentStamina: number;
-            guid: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            level: number;
-            /** Format: uint32 */
-            maxHealth: number;
-            /** Format: uint32 */
-            maxMana: number;
-            /** Format: uint32 */
-            maxStamina: number;
-            name: string;
-            shareLoot: boolean;
-        };
-        /** @description Active fellowship state (`SocialView.fellowship`). */
-        FellowshipView: {
-            evenShare: boolean;
-            isLocked: boolean;
-            leaderGuid?: components["schemas"]["Guid"] | null;
-            members: components["schemas"]["FellowshipMemberView"][];
-            name: string;
-            open: boolean;
-            shareXp: boolean;
-        };
-        /** @description Primary attribute input to a vital or skill formula. */
-        FormulaAttributeInputView: {
-            attribute: components["schemas"]["AttributeType"];
-            /** Format: uint32 */
-            base: number;
-            /** Format: uint32 */
-            effective: number;
-            modifiers: components["schemas"]["ModifierContributionView"][];
-        };
-        /** @description Primary category of obstruction found ahead of a grounded actor along a heading. */
-        ForwardObstructionKind: "steep-slope" | "closed-door" | "entity" | "water" | "static-obstacle" | "edge-drop" | "unknown";
-        /** @description One character entry on the friends list (`SocialView.friends`). */
-        FriendView: {
-            guid: components["schemas"]["Guid"];
-            name: string;
-            online: boolean;
-        };
-        FriendsCommandSpec: {
-            /** @constant */
-            kind: "add";
-            name: string;
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "remove";
-        };
-        /** @enum {string} */
-        Gait: "walk" | "run";
-        /** @description One selected server timer per group, sampled at the enclosing snapshot's receipt clock. */
-        GroupCooldown: {
-            /**
-             * Format: uint32
-             * @description ACE encodes the shared group in the low fifteen bits of the cooldown spell ID.
-             */
-            groupId: number;
-            /**
-             * Format: double
-             * @description Seconds left at snapshot time; zero remains harmless until server removal arrives.
-             */
-            remainingSeconds: number;
-        };
-        /** Format: uint32 */
-        Guid: number;
-        /** @description Effective-home query knowledge. Unqueried is distinct from an authoritative absence. */
-        HomeKnowledge: {
-            /** @constant */
-            kind: "unqueried";
-        } | {
-            /** @constant */
-            kind: "none";
-        } | {
-            /** @description Current authoritative home data and derived maintenance facts. */
-            home: components["schemas"]["HousingHome"];
-            /** @constant */
-            kind: "owned";
-        };
-        /** @description Retained permission facts do not establish which account character may administer them. */
-        HousingAccessRecords: {
-            /** @description Absent when an older wire format did not disclose allegiance rules. */
-            allegiance?: components["schemas"]["HousingAllegianceAccess"] | null;
-            /** @description Named guest entries; hash bucket metadata has no game permission meaning. */
-            guests: components["schemas"]["HousingGuestAccess"][];
-            /** @description Public entry, distinct from storage permission. */
-            publicEntry: boolean;
-            /** @description Account roommates, excluding the owner; absent when not disclosed by that wire version. */
-            roommates?: components["schemas"]["Guid"][] | null;
-        };
-        /** @description Access replacement state is independent of tab lifetime and query dispatch. */
-        HousingAccessSnapshot: {
-            /**
-             * Format: uint64
-             * @description Local effective-home epoch guards administrative requests against stale reviewed facts.
-             */
-            generation: number;
-            /** @description Last accepted records, absent until queried or after home invalidation. */
-            records?: components["schemas"]["HousingAccessRecords"] | null;
-            /** @description Covers initialization, scheduled delays, and outstanding permission replies. */
-            refreshing: boolean;
-        };
-        /** @description Versioned HAR provides these facts; legacy records leave the whole disclosure absent. */
-        HousingAllegianceAccess: {
-            /** @description Storage permission also implies entry, per server access flag construction. */
-            entryAllowed: boolean;
-            /** @description Server-disclosed monarch; this is not the effective-home owner. */
-            monarch: components["schemas"]["Guid"];
-            /** @description Allegiance storage permission is explicitly disclosed. */
-            storageAllowed: boolean;
-        };
-        /** @description Housing sub-commands accepted by `ApiCommand::Housing`. */
-        HousingCommandSpec: {
-            /** @constant */
-            kind: "refresh";
-        } | {
-            /** @constant */
-            kind: "query-access";
-        } | {
-            /** Format: uint32 */
-            houseType: number;
-            /** @constant */
-            kind: "search";
-        } | {
-            crystal: components["schemas"]["Guid"];
-            /** @default [] */
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "pay";
-            purpose: components["schemas"]["HousingPaymentPurpose"];
-        } | {
-            /** @constant */
-            kind: "manage";
-            operation: components["schemas"]["HousingManagementActionSpec"];
-        };
-        /** @description One crystal's authoritative profile; account relationship is classified in core. */
-        HousingCrystal: {
-            /** @description Whether the server allows transactions at this dwelling. */
-            active: boolean;
-            /** @description Validated purchase requirements with derived remaining amounts. */
-            buy: components["schemas"]["HousingRequirement"][];
-            /** @description Crystal object used for wire payment actions. */
-            crystal: components["schemas"]["Guid"];
-            /**
-             * Format: uint32
-             * @description Authored dwelling ID, distinct from the crystal object identity.
-             */
-            dwellingId: number;
-            /**
-             * Format: uint32
-             * @description Raw house type, retaining unknown values.
-             */
-            houseType: number;
-            /** @description Maintenance exemption disclosed by the crystal profile. */
-            maintenanceFree: boolean;
-            /** @description All maintenance requirements have been credited in this accepted profile. */
-            maintenancePaid: boolean;
-            /**
-             * Format: int32
-             * @description Maximum purchase allegiance rank; -1 is unbounded.
-             */
-            maxAllegianceRank: number;
-            /**
-             * Format: int32
-             * @description Maximum purchase level; -1 is the wire's unbounded sentinel.
-             */
-            maxLevel: number;
-            /**
-             * Format: int32
-             * @description Minimum purchase allegiance rank; -1 is unbounded.
-             */
-            minAllegianceRank: number;
-            /**
-             * Format: int32
-             * @description Minimum purchase level; -1 is the wire's unbounded sentinel.
-             */
-            minLevel: number;
-            /** @description Owning character, or Guid::NULL when available. */
-            owner: components["schemas"]["Guid"];
-            /** @description Display name of the owner, without inferring account identity. */
-            ownerName: string;
-            /** @description Validated maintenance requirements with derived remaining amounts. */
-            rent: components["schemas"]["HousingRequirement"][];
-            /** @description Whether purchase requires a monarch. */
-            requiresMonarch: boolean;
-        };
-        /** @description Crystal facts with the core-owned account relationship already resolved. */
-        HousingCrystalView: {
-            /** @description Accepted authoritative profile and payment requirements. */
-            crystal: components["schemas"]["HousingCrystal"];
-            /** @description Account relationship, independent of server-specific action eligibility. */
-            ownership: components["schemas"]["HousingOwnership"];
-        };
-        /** @description Named entry permission and optional storage grant, independent of nearby occupants. */
-        HousingGuestAccess: {
-            /** @description Permitted character, not the house owner. */
-            character: components["schemas"]["Guid"];
-            /** @description Server-provided name accepted by guest/storage/boot actions. */
-            name: string;
-            /** @description This named guest can also use storage. */
-            storageAllowed: boolean;
-        };
-        /** @description Own-home information; the wire contract does not disclose its owner or dwelling ID. */
-        HousingHome: {
-            /**
-             * Format: uint32
-             * @description Known landscape purchase date; ACE does not set apartment purchase dates.
-             */
-            boughtAt?: number | null;
-            /** @description Historical purchase requirements. */
-            buy: components["schemas"]["HousingRequirement"][];
-            /**
-             * Format: uint32
-             * @description Raw house type, retaining unknown types without inventing maintenance rules.
-             */
-            houseType: number;
-            /** @description Maintenance exemption disclosed by the effective-home query. */
-            maintenanceFree: boolean;
-            /** @description True when every maintenance requirement has been satisfied. */
-            maintenancePaid: boolean;
-            /** @description Known maintenance timing, absent for unknown house types. */
-            period?: components["schemas"]["HousingMaintenancePeriod"] | null;
-            /** @description Exact home position, also retained for apartments without map presentation. */
-            position: components["schemas"]["WorldPosition"];
-            /** @description Current-period maintenance requirements. */
-            rent: components["schemas"]["HousingRequirement"][];
-        };
-        /** @description Current maintenance interval and next deadline, calculated at the world boundary. */
-        HousingMaintenancePeriod: {
-            /**
-             * Format: uint64
-             * @description End of the current period, in Unix seconds.
-             */
-            end: number;
-            /**
-             * Format: uint64
-             * @description Next due date; no date is due while maintenance is explicitly free.
-             */
-            nextDue?: number | null;
-            /**
-             * Format: uint32
-             * @description Beginning of the server's current period, in Unix seconds.
-             */
-            start: number;
-        };
-        /** @description Administrative action targeting the active character's effective home (`housing` `manage`). */
-        HousingManagementActionSpec: {
-            /** @constant */
-            kind: "add-guest";
-            name: string;
-        } | {
-            /** @constant */
-            kind: "remove-guest";
-            name: string;
-        } | {
-            allowed: boolean;
-            /** @constant */
-            kind: "storage";
-            name: string;
-        } | {
-            enabled: boolean;
-            /** @constant */
-            kind: "public-entry";
-        } | {
-            enabled: boolean;
-            /** @constant */
-            kind: "allegiance-entry";
-        } | {
-            enabled: boolean;
-            /** @constant */
-            kind: "allegiance-storage";
-        } | {
-            /** @constant */
-            kind: "remove-all-guests";
-        } | {
-            /** @constant */
-            kind: "add-all-storage";
-        } | {
-            /** @constant */
-            kind: "remove-all-storage";
-        } | {
-            /** @constant */
-            kind: "boot-guest";
-            name: string;
-        } | {
-            /** @constant */
-            kind: "boot-everyone";
-        } | {
-            enabled: boolean;
-            /** @constant */
-            kind: "hooks";
-        } | {
-            /** @constant */
-            kind: "abandon";
-        };
-        /** @description Distinguish confirmed abandonment from dispatched requests and local uncertainty. */
-        HousingManagementOutcome: {
-            /** @constant */
-            kind: "confirmed";
-        } | {
-            /** @constant */
-            kind: "requested";
-        } | {
-            /** @constant */
-            kind: "rejected";
-            /** @description One admission or server refusal reason. */
-            reason: string;
-        } | {
-            /** @constant */
-            kind: "unresolved";
-            /** @description Missing/contradictory evidence that prevents confirmation. */
-            reason: string;
-        };
-        /** @description Terminal outcome stays correlated independently of panel lifetime. */
-        HousingManagementResult: {
-            /**
-             * Format: uint64
-             * @description Matches its reviewed home epoch.
-             */
-            generation: number;
-            /** @description Exact terminal evidence classification. */
-            outcome: components["schemas"]["HousingManagementOutcome"];
-            /**
-             * Format: uint32
-             * @description Matches the submitted local sequence.
-             */
-            sequence: number;
-        };
-        /** @description Relationship to a crystal owner; this does not grant management permissions. */
-        HousingOwnership: "available" | "character" | "account" | "other";
-        /** @description One physical source consumed for a quoted requirement. */
-        HousingPaymentConsumption: {
-            /** @description Inventory object whose stack will be consumed or split. */
-            item: components["schemas"]["Guid"];
-            /**
-             * Format: uint32
-             * @description Expected number of physical items consumed from that object.
-             */
-            quantity: number;
-            /**
-             * Format: uint64
-             * @description Value consumed; denomination rounding may exceed the credited contribution.
-             */
-            value: number;
-        };
-        /** @description Requirement-specific consumption and shortfall, in server requirement order. */
-        HousingPaymentLine: {
-            /** @description Physical sources in ACE's consumption order. */
-            consumption: components["schemas"]["HousingPaymentConsumption"][];
-            /**
-             * Format: uint32
-             * @description Contribution credited toward the outstanding requirement.
-             */
-            credited: number;
-            /**
-             * Format: uint64
-             * @description Already-paid progress plus this draft's effective contribution, for compact progress UI.
-             */
-            effectivePaid: number;
-            /**
-             * Format: uint64
-             * @description Consumed value exceeding credited value, including rounded-up trade notes.
-             */
-            excess: number;
-            /**
-             * Format: uint32
-             * @description Remaining amount after this draft's contribution.
-             */
-            shortfall: number;
-            /**
-             * @description All selected matching GUIDs in draft order, including sources not consumed.
-             *      Requirement-row editing uses these identities rather than consumption amounts.
-             */
-            sources: components["schemas"]["Guid"][];
-            /**
-             * Format: uint32
-             * @description Requirement template; names and totals come from accepted housing facts.
-             */
-            wcid: number;
-        };
-        /** @description Authoritative fulfillment differs from local dispatch and ordinary UseDone. */
-        HousingPaymentOutcome: {
-            /** @constant */
-            kind: "completed";
-        } | {
-            /** @constant */
-            kind: "partial";
-            /** @description Feedback describing incomplete evidence. */
-            reason: string;
-        } | {
-            /** @constant */
-            kind: "rejected";
-            /** @description Specific refusal shown through existing feedback. */
-            reason: string;
-        } | {
-            /** @constant */
-            kind: "unresolved";
-            /** @description Explain uncertainty without claiming the server cancelled. */
-            reason: string;
-        };
-        /** @description Which accepted crystal requirements the draft contributes toward. */
-        HousingPaymentPurpose: "purchase" | "maintenance";
-        /** @description Shared quote read by draft presentation and submission admission. */
-        HousingPaymentQuote: {
-            /** @description True when this draft covers every outstanding requirement. */
-            complete: boolean;
-            /** @description True when this draft would contribute at least one required item/value. */
-            contributes: boolean;
-            /** @description One result per requirement, including already-paid requirements. */
-            lines: components["schemas"]["HousingPaymentLine"][];
-        };
-        /**
-         * @description Correlated settlement receipt for `housing` `pay` (`ApiEvent::HousingPaymentFinished`),
-         *      redacting core's internal UI toast-ownership flag.
-         */
-        HousingPaymentResultView: {
-            crystal: components["schemas"]["Guid"];
-            outcome: components["schemas"]["HousingPaymentOutcome"];
-            /** Format: uint32 */
-            sequence: number;
-        };
-        /** @description Active in-flight housing administrative request (`HousingView.pendingManagement`). */
-        HousingPendingManagementView: {
-            /** Format: uint64 */
-            generation: number;
-            operation: components["schemas"]["HousingManagementActionSpec"];
-            /** Format: uint32 */
-            sequence: number;
-        };
-        /** @description Replacement-state admission survives HUD dismissal and subscriber recovery. */
-        HousingPendingPayment: {
-            /** @description Interaction owning the submitted payment. */
-            crystal: components["schemas"]["Guid"];
-            /** @description Submitted action shown while inventory mutation remains locked. */
-            purpose: components["schemas"]["HousingPaymentPurpose"];
-            /**
-             * Format: uint32
-             * @description Correlation retained when a frontend replaces its local draft state.
-             */
-            sequence: number;
-        };
-        /** @description Draft editing is evaluated against current inventory and requirement facts. */
-        HousingPreviewOperation: {
-            /** @constant */
-            kind: "quote";
-        } | {
-            /** @description Actual carried inventory source, never a template identifier. */
-            item: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "add";
-            /**
-             * Format: uint32
-             * @description Requirement template in the draft's accepted purchase/maintenance purpose.
-             */
-            wcid: number;
-        } | {
-            /** @constant */
-            kind: "fill";
-            /**
-             * Format: uint32
-             * @description Requirement template to fill without changing other rows.
-             */
-            wcid: number;
-        };
-        /** @description Selected objects and accounting, or a specific evaluation refusal. */
-        HousingPreviewOutcome: {
-            /** @description Existing IDs plus auto-filled IDs; no inventory transfer occurs. */
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "ready";
-            /** @description World-owned consumption, contribution, excess, and shortfall. */
-            quote: components["schemas"]["HousingPaymentQuote"];
-            /** @description Auto-fill exclusions, such as missing descriptions, shown in draft feedback. */
-            unavailable: string[];
-        } | {
-            /** @constant */
-            kind: "rejected";
-            /** @description User-facing refusal, never parsed back into execution state. */
-            reason: string;
-        };
-        /** @description Settlement outcome of `housing` `refresh`, `query-access`, or `search`. */
-        HousingQueryOutcome: {
-            error?: string | null;
-            housing?: components["schemas"]["HousingView"] | null;
+        /** @description Settlement outcome of a busy operation (`use-entity`, `cast-spell`, `recall`, `salvage`, etc.). */
+        BusyOperationOutcome: {
+            operation: components["schemas"]["BusyOperationKind"];
             succeeded: boolean;
-        };
-        /** @description Validated requirement and its single authoritative remaining-payment calculation. */
-        HousingRequirement: {
-            /** @description Singular display name disclosed by the server. */
-            name: string;
-            /**
-             * Format: uint32
-             * @description Amount the server has credited, including contributions by other players.
-             */
-            paid: number;
-            /** @description Plural display name disclosed by the server. */
-            pluralName: string;
-            /**
-             * Format: uint32
-             * @description Outstanding amount, capped at zero when the server credits excess payment.
-             */
-            remaining: number;
-            /**
-             * Format: uint32
-             * @description Total amount required for this period or purchase.
-             */
-            required: number;
-            /**
-             * Format: uint32
-             * @description Required item template; pyreal requirements can accept trade notes.
-             */
-            wcid: number;
-        };
-        /** @description Available locations describe areas; the server's total counts individual houses. */
-        HousingSearchResults: {
-            /** @description Distinct location cells in server order, never precise crystal identities. */
-            areas: components["schemas"]["Guid"][];
-            /**
-             * Format: uint32
-             * @description Raw searched HouseType, including unsupported future types as retained knowledge.
-             */
-            houseType: number;
-            /**
-             * Format: uint32
-             * @description Number of available houses, independent of area count.
-             */
-            totalAvailable: number;
-        };
-        /** @description Search results and pending type survive subscriber replacement without a window replay. */
-        HousingSearchSnapshot: {
-            /**
-             * Format: uint32
-             * @description Current query type, distinct from the retained result's type.
-             */
-            pendingType?: number | null;
-            /** @description Most recently accepted areas with their explicitly disclosed house type. */
-            results?: components["schemas"]["HousingSearchResults"] | null;
-        };
-        /** @description Complete housing snapshot returned by `GET /v1/housing` and `ApiEvent::HousingUpdated`. */
-        HousingView: {
-            access: components["schemas"]["HousingAccessSnapshot"];
-            crystal?: components["schemas"]["HousingCrystalView"] | null;
-            home: components["schemas"]["HomeKnowledge"];
-            pendingManagement?: components["schemas"]["HousingPendingManagementView"] | null;
-            pendingPayment?: components["schemas"]["HousingPendingPayment"] | null;
-            refreshing: boolean;
-            search: components["schemas"]["HousingSearchSnapshot"];
-        };
-        /** @description One configured h3d action bar containing its occupied cells in slot order. */
-        HudActionBar: {
-            cells: components["schemas"]["HudActionBarCell"][];
-            /**
-             * Format: uint32
-             * @description Stable 1-based bar identity from h3d.
-             */
-            id: number;
-            /**
-             * Format: uint8
-             * @description Zero-based display order index (`0` = primary bar 1).
-             */
-            index: number;
-        };
-        /** @description One occupied cell inside an h3d action bar. */
-        HudActionBarCell: {
-            content: components["schemas"]["HudActionBarCellContent"];
-            /**
-             * Format: uint8
-             * @description Zero-based slot index within the bar (`0..=9`; `0` is key `1`, `9` is key `0`).
-             */
-            slot: number;
-        };
-        /** @description Discriminated content of one occupied h3d action-bar cell. */
-        HudActionBarCellContent: {
-            itemGuid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "item";
-            mode: components["schemas"]["HudItemActionMode"];
-            /** @description Resolved live entity name when currently present in `WorldState`. */
-            name?: string | null;
-        } | {
-            bindings: components["schemas"]["HudLoadoutBinding"][];
-            /** @constant */
-            kind: "loadout";
-            name: string;
-        } | {
-            /** @constant */
-            kind: "chat-macro";
-            lines: string[];
-            name: string;
-        };
-        /**
-         * @description Semantic non-diegetic UI attention chime identifier for `hud-play-cue`.
-         * @enum {string}
-         */
-        HudAudioCue: "info" | "success" | "warn" | "error" | "alert";
-        /** @description Combined read-only snapshot of h3d's configured action bars and spell bar (`GET /v1/hud/bars`). */
-        HudBarsView: {
-            actionBars: components["schemas"]["HudActionBar"][];
-            spellBar: components["schemas"]["HudSpellBar"];
-        };
-        /**
-         * @description UI presentation action applied by a declarative chat-filter rule (never hides the underlying
-         *      chat event from `LiveApiEngine` or other subscribers).
-         */
-        HudChatRuleAction: {
-            /** @constant */
-            kind: "eat";
-        } | {
-            /** @constant */
-            kind: "style";
-            prefix: string;
-        };
-        /**
-         * @description Matching mode of a declarative chat-filter rule evaluated locally in h3d.
-         *
-         *      Patterns are validated with linear-time regular expression syntax (no lookaround or
-         *      backreferences).
-         */
-        HudChatRuleMatch: {
-            /** @constant */
-            kind: "line";
-            pattern: string;
-        } | {
-            endPattern?: string | null;
-            /**
-             * Format: uint32
-             * @description Silence window in milliseconds (`100..=30_000`) after which the active block closes.
-             */
-            idleTimeoutMs: number;
-            /** @constant */
-            kind: "block";
-            /**
-             * Format: uint32
-             * @description Optional maximum lines captured per block (`1..=2_000`).
-             */
-            maxLines?: number | null;
-            startPattern: string;
-        };
-        /** @description One keyed declarative chat-filter rule (`hud-upsert-chat-rules`, `GET /v1/hud/chat-rules`). */
-        HudChatRuleSpec: {
-            /** @description UI presentation action applied when the rule matches. */
-            action: components["schemas"]["HudChatRuleAction"];
-            /** @description Optional lowercase channel names to match (empty matches all inbound chat channels). */
-            channels?: string[];
-            /** @description Stable identifier within `namespace`; upserting the same ID replaces the rule in place. */
-            id: string;
-            /** @description Line or multi-line block matcher evaluated locally in h3d. */
-            match: components["schemas"]["HudChatRuleMatch"];
-            /** @description Optional logical group (e.g. `"oracle"`, `"spam"`) used for targeted clearing. */
-            namespace?: string | null;
-            /**
-             * Format: uint32
-             * @description Optional auto-expiration TTL in milliseconds (`250..=3_600_000`), or `null` / omitted for
-             *      persistent rules.
-             */
-            ttlMs?: number | null;
-        };
-        /** @description One active declarative chat-filter rule returned by `GET /v1/hud/chat-rules`. */
-        HudChatRuleView: {
-            action: components["schemas"]["HudChatRuleAction"];
-            channels?: string[];
-            id: string;
-            match: components["schemas"]["HudChatRuleMatch"];
-            namespace?: string | null;
-            /** Format: uint32 */
-            remainingTtlMs?: number | null;
-            /** Format: uint32 */
-            ttlMs?: number | null;
-        };
-        /** @description Read-only snapshot of active declarative chat-filter rules (`GET /v1/hud/chat-rules`). */
-        HudChatRulesView: {
-            /**
-             * Format: uint
-             * @description Maximum concurrently retained chat-filter rules before oldest entries are evicted.
-             */
-            capacity: number;
-            /** @description Active non-expired rules in ascending revision order (oldest first). */
-            rules: components["schemas"]["HudChatRuleView"][];
-        };
-        /** @description Activation mode of an inventory-backed action-bar item shortcut. */
-        HudItemActionMode: "equipment" | "direct" | "targeted";
-        /**
-         * @description One slot row inside a saved action-bar equipment loadout.
-         *
-         *      Uses the same `item` and `equipMask` field names as `EquipmentBindingSpec` so callers can pass
-         *      `bindings` directly to `apply-equipment-set`.
-         */
-        HudLoadoutBinding: {
-            /**
-             * Format: uint32
-             * @description Raw AC `EquipMask` bitflags for this equipment row.
-             */
-            equipMask: number;
-            /** @description Exact item GUID to equip in this slot, or `null` to explicitly clear/unequip the slot. */
-            item?: components["schemas"]["Guid"] | null;
-            /**
-             * @description Captured item label when `item` is present, or `null` for an unequip row.
-             * @default null
-             */
-            name: string | null;
-            /**
-             * @description Decoded kebab-case `EquipMask` slot names (e.g. `["melee-weapon"]`, `["chest-armor"]`).
-             * @default []
-             */
-            slots: string[];
-        };
-        /** @description World-space 3D overlay primitive rendered via existing h3d WebGL2 overlay passes. */
-        HudMarkerGeometry: {
-            /**
-             * @description Whether scene geometry occludes this ring (`true` by default; `false` draws over walls/floors within the active portal domain).
-             * @default true
-             */
-            depthTest: boolean;
-            /**
-             * Format: float
-             * @description Optional radial band width in meters (`(0.0, radius]`; defaults to `28%` of `radius`).
-             */
-            lineWidth?: number | null;
-            position: components["schemas"]["WorldPoint"];
-            /**
-             * Format: float
-             * @description Outer radius in meters (`(0.0, 25.0]`, default `1.25`).
-             * @default 1.25
-             */
-            radius: number;
-            /** @constant */
-            shape: "ring";
-            /** @default false */
-            spin: boolean;
-        } | {
-            /**
-             * @description Whether scene geometry occludes this polyline (`true` by default; `false` draws over walls/floors within the active portal domain).
-             * @default true
-             */
-            depthTest: boolean;
-            /**
-             * Format: float
-             * @description Ribbon stroke width in drawing pixels (`1.0..=24.0`, default `3.0`).
-             * @default 3
-             */
-            lineWidth: number;
-            points: components["schemas"]["WorldPoint"][];
-            /** @constant */
-            shape: "polyline";
-        } | {
-            /**
-             * @description Draw a colored 3D hollow cylinder beacon around the entity (default `true`).
-             * @default true
-             */
-            beacon: boolean;
-            guid: components["schemas"]["Guid"];
-            /**
-             * @description Optional short static badge tag rendered on the nameplate (max 48 chars, single line).
-             * @default null
-             */
-            label: string | null;
-            /** @constant */
-            shape: "entity";
-            /**
-             * @description Render the nameplate through walls/indoor portals via overlay occlusion (default `true`).
-             * @default true
-             */
-            throughWall: boolean;
-        };
-        /** @description One keyed 3D HUD marker with an optional automatic expiration TTL. */
-        HudMarkerSpec: {
-            /**
-             * @description Linear RGBA color components in `[0.0, 1.0]`.
-             * @default [
-             *       0.20000000298023224,
-             *       0.8500000238418579,
-             *       1,
-             *       0.8999999761581421
-             *     ]
-             */
-            color: number[];
-            geometry: components["schemas"]["HudMarkerGeometry"];
-            /** @description Stable identifier within `namespace`; upserting the same ID replaces the marker in place. */
-            id: string;
-            /**
-             * @description Optional logical group (e.g. `"nav"`, `"combat"`) used for targeted clearing.
-             * @default null
-             */
-            namespace: string | null;
-            /**
-             * Format: uint32
-             * @description Auto-expiration duration in milliseconds (`250..=3_600_000`, default `60_000` when omitted),
-             *      or `null` to persist until explicitly cleared, evicted by the 128-marker cap, or disconnected.
-             * @default 60000
-             */
-            ttlMs: number | null;
-        };
-        /** @description One active 3D HUD marker returned by `GET /v1/hud/markers` and `ApiQuery::HudMarkers`. */
-        HudMarkerView: {
-            color: number[];
-            geometry: components["schemas"]["HudMarkerGeometry"];
-            id: string;
-            namespace?: string | null;
-            /**
-             * Format: uint32
-             * @description Remaining duration before expiration in milliseconds, or `null` when persistent.
-             */
-            remainingTtlMs?: number | null;
-            /**
-             * @description Unique renderer portal scope key(s) projected for spatial markers in first-seen order
-             *      (`"outdoor"` or `"0xXXXXXXXX"`), empty for entity-anchored markers.
-             */
-            renderScopes: string[];
-            /**
-             * @description Whether the referenced entity GUID (for `entity`) or indoor EnvCell(s) (for indoor
-             *      `ring`/`polyline`) are currently tracked/resident in authoritative world state (`true` for
-             *      outdoor spatial markers).
-             */
-            resident: boolean;
-            /**
-             * Format: uint32
-             * @description Configured TTL in milliseconds, or `null` when persistent.
-             */
-            ttlMs?: number | null;
-        };
-        /** @description Read-only snapshot of active 3D HUD markers (`GET /v1/hud/markers`, h3d only). */
-        HudMarkersView: {
-            /**
-             * Format: uint
-             * @description Maximum concurrently retained markers before oldest entries are evicted.
-             */
-            capacity: number;
-            /** @description Active non-expired markers in ascending revision order (oldest first). */
-            markers: components["schemas"]["HudMarkerView"][];
-        };
-        /** @description Read-only snapshot of h3d's configured spell bar. */
-        HudSpellBar: {
-            /**
-             * Format: uint8
-             * @description Active zero-based spell-bar tab index (`0..=9`).
-             */
-            selectedTab: number;
-            /** @description Tabs containing at least one bound spell, in ascending tab order. */
-            tabs: components["schemas"]["HudSpellBarTab"][];
-        };
-        /** @description One occupied spell slot inside an h3d spell-bar tab. */
-        HudSpellBarSlot: {
-            /** @description Resolved spell name from the spell catalog when loaded. */
-            name?: string | null;
-            /**
-             * Format: uint16
-             * @description Zero-based slot index within the tab (`0..=9` are keyboard-bound; `>= 10` overflow).
-             */
-            slot: number;
-            /** Format: uint32 */
-            spellId: number;
-        };
-        /** @description One spell-bar tab containing its occupied spell slots in slot order. */
-        HudSpellBarTab: {
-            slots: components["schemas"]["HudSpellBarSlot"][];
-            /**
-             * Format: uint8
-             * @description Zero-based tab index (`0..=9`).
-             */
-            tab: number;
-        };
-        /** @description Persistent text-only status panel displayed in h3d's HUD (`hud-set-status`, `GET /v1/hud/status`). */
-        HudStatusPanel: {
-            /**
-             * @description Basic markdown body supporting bold (`**text**`), italic (`*text*`), underline (`__text__`),
-             *      strikethrough (`~~text~~`), bullet lists (`- ` / `* `), task checkboxes (`- [ ] ` / `- [x] `),
-             *      and numbered lists (`1. `).
-             */
-            content: string;
-            /** @description Optional single-line heading shown in the status panel header. */
-            title?: string | null;
-        };
-        /** @description Active persistent API status HUD panel (`GET /v1/hud/status`, h3d only). */
-        HudStatusView: {
-            /** @description Active status panel payload, or `null` when cleared/inactive. */
-            status?: components["schemas"]["HudStatusPanel"] | null;
-        };
-        /**
-         * @description Toast severity level for 3D HUD notifications.
-         * @enum {string}
-         */
-        HudToastLevel: "info" | "success" | "warn" | "error";
-        /**
-         * @description Outdoor waypoint destination input for `hud-set-waypoint`.
-         *      Provide exactly one of printed `coords` (e.g. `"42.3N, 15.8E"`) or outdoor `position`.
-         */
-        HudWaypointInput: {
-            /**
-             * @description Printed AC outdoor map coordinates (e.g. `"42.3N, 15.8E"` or `"12.5S 8.2W"`).
-             * @default null
-             */
-            coords: string | null;
-            /**
-             * @description Optional short display label (max 64 chars, single line); defaults to formatted AC coords.
-             * @default null
-             */
-            label: string | null;
-            /**
-             * @description Outdoor `WorldPosition` to target.
-             * @default null
-             */
-            position: components["schemas"]["WorldPosition"] | null;
-        };
-        /** @description Active outdoor navigation waypoint mirrored from h3d's navigation waypoint owner. */
-        HudWaypointView: {
-            /** @description Standard AC map notation (e.g. `"42.3N, 15.8E"`). */
-            coords: string;
-            /** @description Display label shown in HUD and tooltips (custom label when set, otherwise `coords`). */
-            label: string;
-            /**
-             * Format: float
-             * @description Signed unbiased AC latitude in degrees (matches `OutdoorCoordsView.lat`).
-             */
-            lat: number;
-            /**
-             * Format: float
-             * @description Signed unbiased AC longitude in degrees (matches `OutdoorCoordsView.lon`).
-             */
-            lon: number;
-            /** @description Normalized outdoor `WorldPosition` (`coords.z` is `0.0` when created from map coordinates). */
-            position: components["schemas"]["WorldPosition"];
-        };
-        /** @description Wire envelope carrying an incoming unknown / custom-server opcode. */
-        IncomingCustomOpcodeKind: "message" | "game-event";
-        /**
-         * @description Subject classification of a flattened `ObjectInspectionView`.
-         * @enum {string}
-         */
-        InspectionSubjectKind: "item" | "creature";
-        /** @description Carried item whose stack count, name, or container changed during a `use-item` command. */
-        InventoryItemDeltaView: {
-            container: components["schemas"]["Guid"];
-            guid: components["schemas"]["Guid"];
-            name: string;
-            /** Format: uint32 */
-            previousStackCount?: number | null;
-            /** Format: uint32 */
-            stackCount?: number | null;
-            /** Format: uint32 */
-            wcid?: number | null;
-        };
-        /**
-         * @description Agent-friendly summary of one carried item inside a container (`ContainerView.items`),
-         *      spawned by crafting (`ItemUseOutcome.spawnedItems`), or created by splitting (`InventoryOutcome.createdItem`).
-         */
-        InventoryItemView: {
-            category: string;
-            /** @description Direct containing inventory/pack GUID. */
-            container: components["schemas"]["Guid"];
-            guid: components["schemas"]["Guid"];
-            /**
-             * @description True when server-authored item properties mark this item as a rare drop (purple rare
-             *      icon underlay `0x06005B0C` in `CreateObject`, or positive `RareId`).
-             */
-            isRare: boolean;
-            /** Format: uint32 */
-            maxStackSize?: number | null;
-            name: string;
-            /** Format: uint32 */
-            stackCount?: number | null;
-            useCapability: components["schemas"]["ItemUseCapability"];
-            /** Format: uint32 */
-            wcid?: number | null;
-        };
-        /** @description Settlement outcome of `inventory` moves/equips/drops/pickups/splits. */
-        InventoryOutcome: {
-            /** @description Newly created stack summary (including container GUID and stack count) when `inventory` performed a `split`. */
-            createdItem?: components["schemas"]["InventoryItemView"] | null;
             error?: string | null;
-            item: components["schemas"]["Guid"];
-            /** @description `"updated"`, `"despawned"`, `"already-in-target"`, `"examined"`, or `"rejected"`. */
-            settledBy: string;
             /**
-             * Format: uint32
-             * @description Remaining stack count on `item` after a `split`.
+             * @description Protocol refusal variant name when the server rejected the operation with a `WeenieError`
+             *      (for example `"YouMustCompleteQuestToUsePortal"` or `"YoureTooBusy"`).
              */
-            sourceStackCount?: number | null;
-        };
-        /** @description Result of `ApiPreviewRequest::Inventory` (normalized from core's `InventoryPreview`). */
-        InventoryPreviewView: {
-            /** @constant */
-            kind: "split";
-            /** Format: uint32 */
-            maxAmount: number;
-        } | {
-            /** @constant */
-            kind: "noop";
-        } | {
-            /** Format: uint32 */
-            amount: number;
-            /** @constant */
-            kind: "merge";
-        } | {
-            /** @constant */
-            kind: "move";
-        } | {
-            /** @constant */
-            kind: "drop";
-        } | {
-            /** @constant */
-            kind: "give";
-        } | {
-            displaced: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "equip";
-        } | {
-            /** @constant */
-            kind: "swap";
-        } | {
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        };
-        /** @description Identity-based destination; no frontend array positions cross this boundary. */
-        InventoryTarget: {
-            /** @constant */
-            kind: "unequip";
-        } | {
-            /**
-             * @description Optional carried-container preference from scripting; allocation may use other packs.
-             * @default null
-             */
-            container: components["schemas"]["Guid"] | null;
-            /** @constant */
-            kind: "pickup";
-        } | {
-            /** @constant */
-            kind: "ground";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "give";
-        } | {
-            /** Format: uint32 */
-            amount: number;
-            /** @default null */
-            container: components["schemas"]["Guid"] | null;
-            /** @constant */
-            kind: "split";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "item";
-        } | {
-            /**
-             * Format: uint32
-             * @default null
-             */
-            amount: number | null;
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "stack";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "container";
-        } | {
-            /** @constant */
-            kind: "equipment";
-            /** Format: uint32 */
-            mask: number;
-        } | {
-            /** @default false */
-            alternate: boolean;
-            /** @constant */
-            kind: "equip-preferred";
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "pack";
-        };
-        InventoryView: {
-            /** Format: float */
-            burden?: number | null;
-            /** @description Carried containers plus the currently open world container (`openWorldContainer`), if any. */
-            containers: components["schemas"]["ContainerView"][];
-            openWorldContainer?: components["schemas"]["Guid"] | null;
-            projectileSupply: components["schemas"]["ProjectileSupply"];
-            /** Format: uint32 */
-            pyreals?: number | null;
-        };
-        /** @description Authored use shape, independent of the current target and character busy state. */
-        ItemUseCapability: "unavailable" | "unsupported" | "direct" | "salvage-tool" | "targeted";
-        /**
-         * @description Terminal `UseDone` status for a guarded `use-item` command.
-         *
-         *      Note: in Asheron's Call, crafting recipe mismatches and failed skill rolls complete with
-         *      `weenieError: null` and communicate their result via crafting chat messages and item spawns.
-         */
-        ItemUseCompletionView: {
-            /** @description Human-readable error message when `weenieError` is present; omitted otherwise. */
-            errorMessage?: string | null;
-            /** @constant */
-            kind: "completed";
-            /** @description Protocol refusal variant name when `UseDone` carried a non-`None` `WeenieError`; omitted when `None`. */
             weenieError?: string | null;
-        } | {
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        } | {
-            /** @constant */
-            kind: "timed-out";
-        } | {
-            /** @constant */
-            kind: "aborted";
+            timedOut: boolean;
+            teleported?: boolean | null;
+            /**
+             * @description Present when `use-entity` targeted a closed world container (chest or corpse): `true` if the
+             *      container opened (`InventoryView.openWorldContainer == guid`), `false` if the server refused
+             *      or did not open it.
+             */
+            openedContainer?: boolean | null;
+            /** @description Present and `true` when `use-entity` failed because the target door or container is locked. */
+            locked?: boolean | null;
+            /** @description Server system/portal messages observed while this busy operation was in flight. */
+            messages?: string[];
+        };
+        /** @description Settlement outcome of `request-appraisal`. */
+        AppraisalOutcome: {
+            guid: components["schemas"]["Guid"];
+            factsOnly: boolean;
+            status: components["schemas"]["AppraisalStatus"];
+            reason?: string | null;
+            inspection?: components["schemas"]["ObjectInspectionView"] | null;
+        };
+        /** @description Settlement outcome of `read-book-page`. */
+        BookPageOutcome: {
+            book: components["schemas"]["Guid"];
+            /** Format: uint32 */
+            pageIndex: number;
+            authorName: string;
+            text?: string | null;
+            error?: string | null;
+        };
+        /** @description Settlement outcome of a `progression` command (`raise`, `raise-max`, or `train`). */
+        ProgressionOutcome: {
+            target: components["schemas"]["StatTargetView"];
+            succeeded: boolean;
+            /** Format: uint32 */
+            previousRanks: number;
+            /** Format: uint32 */
+            resultingRanks: number;
+            training?: components["schemas"]["TrainingLevel"] | null;
+            /** Format: uint32 */
+            xpSpent: number;
+            /** Format: uint32 */
+            creditsSpent: number;
+            error?: string | null;
+        };
+        /** @description Settlement outcome of `set-character-title`. */
+        CharacterTitleOutcome: {
+            /** Format: uint32 */
+            titleId: number;
+            succeeded: boolean;
+            error?: string | null;
         };
         /** @description Settlement outcome of `use-item` when `wait.until = "settled"`. */
         ItemUseOutcome: {
+            /** Format: uint32 */
+            sequence: number;
             completion: components["schemas"]["ItemUseCompletionView"];
             /**
              * @description Crafting, salvaging, and system messages observed while this `use-item` was in flight.
              * @default []
              */
             messages: string[];
-            /**
-             * @description Carried items consumed or removed from inventory during this `use-item`.
-             * @default []
-             */
-            removedItems: components["schemas"]["RemovedInventoryItemView"][];
-            /** Format: uint32 */
-            sequence: number;
             /**
              * @description Carried items newly added to inventory during this `use-item` (after draining any
              *      `CreateObject` packets trailing `UseDone` on `SmartboxQueue`).
@@ -5094,1811 +6705,105 @@ export interface components {
              * @default []
              */
             updatedItems: components["schemas"]["InventoryItemDeltaView"][];
+            /**
+             * @description Carried items consumed or removed from inventory during this `use-item`.
+             * @default []
+             */
+            removedItems: components["schemas"]["RemovedInventoryItemView"][];
         };
-        /**
-         * @description Result of `ApiPreviewRequest::ItemUseTarget`.
-         *
-         *      Reflects client-side targeting bitmask, ownership, and location checks (plus lockpick chance).
-         *      Because Asheron's Call crafting recipes are server-authoritative, `eligible: true` means the
-         *      client permits sending `use-item` — not that a crafting recipe exists for the pair.
-         */
-        ItemUseTargetPreview: {
-            eligible: boolean;
-            /** Format: double */
-            lockpickSuccessPercent?: number | null;
-            /** @description Client-side reason why targeting is rejected when `eligible == false`; omitted when eligible. */
-            reason?: string | null;
+        /** @description Settlement outcome of `housing` `refresh`, `query-access`, or `search`. */
+        HousingQueryOutcome: {
+            succeeded: boolean;
+            housing?: components["schemas"]["HousingView"] | null;
+            error?: string | null;
         };
-        /** @description Result of `ApiPreviewRequest::JumpTo`. */
-        JumpToPreview: {
-            /**
-             * Format: float
-             * @description Maximum body Z altitude reached along the predicted trajectory (useful under low ceilings).
-             */
-            apexZ?: number | null;
-            /**
-             * Format: uint8
-             * @description Number of collision rollouts performed (`0` on pre-flight rejection, `1` for explicit power, `1..=17` for auto-solve).
-             */
-            attempts: number;
-            /**
-             * Format: uint32
-             * @description Predicted flight duration in milliseconds for the selected or best attempt.
-             */
-            flightDurationMs?: number | null;
-            /**
-             * Format: float
-             * @description Optional decoupled horizontal launch speed in m/s selected by auto-solve on deep downward
-             *      drops (e.g. under low doorway lintels). Pass back alongside `power` on `jump-to` to replay
-             *      the exact previewed trajectory.
-             */
-            horizontalSpeedOverride?: number | null;
-            /**
-             * @description Predicted first-impact touchdown surface position (not the final post-slide resting
-             *      position; the character may coast slightly forward on touchdown under ground friction),
-             *      or the closest diagnostic landing when `reachable == false`.
-             */
-            landedPosition?: components["schemas"]["WorldPosition"] | null;
-            /**
-             * Format: float
-             * @description Selected or auto-solved jump power (`null` if pre-flight validation failed).
-             */
-            power?: number | null;
-            /** @description `true` iff a collision-verified arc lands on the requested target surface. */
-            reachable: boolean;
-            /** @description Structured reason when `reachable == false`. */
-            reason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
-            /**
-             * @description Sampled `WorldPosition` points along the collision-simulated physics trajectory, present
-             *      when `includeTrajectory: true` was requested.
-             */
-            trajectory?: components["schemas"]["WorldPosition"][] | null;
+        /** @description Settlement outcome of `close-container`. */
+        CloseContainerOutcome: {
+            guid: components["schemas"]["Guid"];
+            /** @description `"closed"`, `"already-closed"`, or `"aborted"`. */
+            settledBy: string;
         };
-        /**
-         * @description Signed character motion perpendicular to the facing axis.
-         * @enum {string}
-         */
-        LateralMotion: "left" | "right";
         /** @description Settlement outcome of `select-character` or `logout`. */
         LifecycleOutcome: {
             lifecycle: components["schemas"]["LifecyclePhase"];
             rejection?: string | null;
         };
-        /**
-         * @description Coarse client lifecycle phase identifier shared identically across discovery records,
-         *      `GET /v1/info`, and settlement outcomes (`"in-world"`, `"portal-space"`, etc.).
-         * @enum {string}
-         */
-        LifecyclePhase: "connecting" | "authenticating" | "character-selection" | "entering-world" | "portal-space" | "in-world" | "logging-out" | "exiting";
-        /** @description Detailed client lifecycle state advertised in `ApiInfo.lifecycleDetail` and `lifecycle` events. */
-        LifecyclePhaseView: {
-            /** @constant */
-            kind: "connecting";
-        } | {
-            /** @constant */
-            kind: "authenticating";
-        } | {
-            characters: components["schemas"]["ClientCharacterSummary"][];
-            /** @constant */
-            kind: "character-selection";
-            /** Format: uint32 */
-            maxSlots: number;
-            rejection?: string | null;
-        } | {
-            characterGuid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "entering-world";
-        } | {
-            cause: components["schemas"]["ClientWorldActivationCause"];
-            /** @constant */
-            kind: "portal-space";
-            /** Format: uint64 */
-            worldGeneration: number;
-        } | {
-            /** @constant */
-            kind: "in-world";
-        } | {
-            /** @constant */
-            kind: "logging-out";
-        } | {
-            /** @constant */
-            kind: "exiting";
-            reason: string;
+        /** @description Settlement outcome of `set-combat-mode`. */
+        CombatModeOutcome: {
+            /** @description Confirmed server combat mode (`"peace"`, `"melee"`, `"missile"`, or `"magic"`). */
+            mode: string;
+            /** @description `true` when the confirmed mode matches the requested mode (`false` if the server fell back to `"peace"`). */
+            matched: boolean;
         };
-        /** @description Event payload published when local steering concludes. */
-        LocalNavigationFinished: {
-            /** Format: uint64 */
-            correlationId: number;
-            outcome: components["schemas"]["LocalNavigationOutcome"];
-            /**
-             * @description Cold-path obstruction diagnosis populated when `outcome` is `stuck` and a collision scene
-             *      is available; omitted for all other outcomes.
-             */
-            stuckDetail?: components["schemas"]["LocalNavigationStuckDetail"] | null;
-        };
-        /**
-         * @description Terminal outcome emitted once when a local steering operation ends.
-         * @enum {string}
-         */
-        LocalNavigationOutcome: "arrived" | "stuck" | "target-lost" | "timed-out" | "cancelled" | "superseded" | "interrupted-by-user" | "interrupted-by-server" | "teleported";
-        /** @description Cold-path obstruction diagnosis attached to `LocalNavigationFinished` on `Stuck`. */
-        LocalNavigationStuckDetail: {
-            /** @description Solid entity obstructing forward travel (e.g. closed door or blocking creature), when applicable. */
-            blockingEntity?: components["schemas"]["Guid"] | null;
-            /** @description Outward surface normal of the obstructing geometry or slope, when available. */
-            normal?: components["schemas"]["Vector3"] | null;
-            /** @description Primary obstruction category along the player's attempted heading. */
-            reason: components["schemas"]["ForwardObstructionKind"];
-        };
-        /** @description High-level local steering goal executed through `MovementSystem`. */
-        LocalSteeringGoal: {
-            /**
-             * Format: float
-             * @default 1
-             */
-            arrivalDistance: number;
-            /**
-             * @description Target world position. Indoors, set `landblockId` to the target room's `cellId` from
-             *      `GET /v1/world/cells`. Outdoors, steering follows streaming terrain even if `coords.z`
-             *      is `0.0` (e.g. from `outdoor-coords` when `terrainResident` is `false`), and range,
-             *      stuck-progress, and arrival distance are measured horizontally in XY.
-             */
-            destination: components["schemas"]["WorldPosition"];
-            /**
-             * Format: float
-             * @default null
-             */
-            finalHeading: number | null;
-            /** @default run */
-            gait: components["schemas"]["Gait"];
-            /** @constant */
-            kind: "move-to";
-        } | {
-            /**
-             * Format: float
-             * @default 1
-             */
-            arrivalDistance: number;
-            /**
-             * Format: float
-             * @default null
-             */
-            finalHeading: number | null;
-            /** @default run */
-            gait: components["schemas"]["Gait"];
-            /** @constant */
-            kind: "follow-path";
-            /**
-             * Format: float
-             * @default 1.2000000476837158
-             */
-            waypointRadius: number;
-            waypoints: components["schemas"]["WorldPosition"][];
-        } | {
-            /**
-             * Format: float
-             * @default null
-             */
-            arrivalDistance: number | null;
-            /** @default run */
-            gait: components["schemas"]["Gait"];
-            /** @constant */
-            kind: "approach";
-            target: components["schemas"]["Guid"];
-        } | {
-            /**
-             * Format: float
-             * @default 2
-             */
-            followDistance: number;
-            /** @default run */
-            gait: components["schemas"]["Gait"];
-            /** @constant */
-            kind: "follow";
-            target: components["schemas"]["Guid"];
-        } | {
-            /** Format: float */
-            heading: number;
-            /** @constant */
-            kind: "face-heading";
-        } | {
-            /** @constant */
-            kind: "face-entity";
-            target: components["schemas"]["Guid"];
-        };
-        /** @description Read-only snapshot of the currently active local steering operation. */
-        LocalSteeringStatus: {
-            /** Format: uint64 */
-            correlationId: number;
-            goal: components["schemas"]["LocalSteeringGoal"];
-            origin: components["schemas"]["ControlSource"];
-            /**
-             * Format: float
-             * @description Current distance to the active waypoint/goal when measurable.
-             */
-            remainingDistance?: number | null;
-            /** @description True when `Follow` is currently settled within range and awaiting target movement. */
-            settled: boolean;
-            /**
-             * Format: uint
-             * @description Total waypoint count when `goal` is `follow-path`; omitted otherwise.
-             */
-            waypointCount?: number | null;
-            /**
-             * Format: uint
-             * @description Zero-based active waypoint index when `goal` is `follow-path`; omitted otherwise.
-             */
-            waypointIndex?: number | null;
-        };
-        /** @description Public tool classification and authored template knowledge for targeted lock interactions. */
-        LockToolFacts: {
-            /** @constant */
-            kind: "key";
-        } | {
-            /** Format: int32 */
-            bonus?: number | null;
-            /** @constant */
-            kind: "lockpick";
-        };
-        /**
-         * @description Signed character motion along the facing axis.
-         * @enum {string}
-         */
-        LongitudinalMotion: "forward" | "backward";
-        /** @description One active luminance augmentation track and its rank count. */
-        LuminanceAugmentationEntry: {
-            /** Format: uint32 */
-            count: number;
-            kind: components["schemas"]["LuminanceAugmentationKind"];
-        };
-        /**
-         * @description Luminance augmentation tracks surfaced on the retail character info sheet.
-         * @enum {string}
-         */
-        LuminanceAugmentationKind: "baseDamage" | "specDamage" | "baseDamageReduction" | "specDamageReduction" | "baseCritDamage" | "specCritDamage" | "baseCritReduction" | "specCritReduction" | "surgeChance" | "itemManaUsage" | "itemManaGain" | "healing" | "skilledCraft" | "skilledSpec" | "allSkills";
-        /** @description Melee weapon mastery reported via `PropertyInt::MeleeMastery`. */
-        MeleeMastery: {
-            /** @constant */
-            kind: "unarmedWeapons";
-        } | {
-            /** @constant */
-            kind: "swords";
-        } | {
-            /** @constant */
-            kind: "axes";
-        } | {
-            /** @constant */
-            kind: "maces";
-        } | {
-            /** @constant */
-            kind: "spears";
-        } | {
-            /** @constant */
-            kind: "daggers";
-        } | {
-            /** @constant */
-            kind: "staves";
-        } | {
-            /** @constant */
-            kind: "twoHandedWeapons";
-        } | {
-            /** Format: int32 */
-            id: number;
-            /** @constant */
-            kind: "unknown";
-        };
-        /** @description One missing spell component deficit reported inside `SpellCastReadinessView`. */
-        MissingSpellComponentView: {
+        /** @description Settlement outcome of `inventory` moves/equips/drops/pickups/splits. */
+        InventoryOutcome: {
+            item: components["schemas"]["Guid"];
+            /** @description `"updated"`, `"despawned"`, `"already-in-target"`, `"examined"`, or `"rejected"`. */
+            settledBy: string;
             /**
              * Format: uint32
-             * @description Units currently carried or equipped.
+             * @description Remaining stack count on `item` after a `split`.
              */
-            available: number;
-            /**
-             * Format: uint32
-             * @description Formula component ID from the effective spell formula.
-             */
-            componentId: number;
-            /** @description Component name from the static catalog, when available. */
-            name?: string | null;
-            /**
-             * Format: uint8
-             * @description Units required for a single cast.
-             */
-            required: number;
-            /**
-             * Format: uint32
-             * @description Item template WCID required in carried or equipped inventory.
-             */
-            wcid: number;
-        };
-        /** @description Aggregate enchantment multipliers and additive modifiers applied to a stat. */
-        ModifierBreakdownView: {
-            /** Format: float */
-            additive: number;
-            contributions: components["schemas"]["ModifierContributionView"][];
-            /** Format: float */
-            multiplier: number;
-        };
-        /** @description One spell category's winning enchantment contribution on a stat. */
-        ModifierContributionView: {
-            channel: components["schemas"]["EnchantmentChannel"];
-            effective: components["schemas"]["EnchantmentKey"];
-            operation: components["schemas"]["EnchantmentOperation"];
-            overridden: components["schemas"]["EnchantmentKey"][];
-            /** Format: float */
-            value: number;
-        };
-        /** @description Opt-in live-only motion sample pushed over WebSocket when `includeMotionHz` is enabled. */
-        MotionEventFrame: {
-            guid: components["schemas"]["Guid"];
-            position: components["schemas"]["WorldPosition"];
-            /** Format: uint64 */
-            timestampMs: number;
-        };
-        /** @description Core movement composition policy advertised by `GET /v1/info`. */
-        MovementPolicyView: "physical" | "navigation";
-        /**
-         * @description Flattened object appraisal payload returned on `request-appraisal` / `AppraisalCompleted`.
-         *
-         *      Unlike internal `ObjectInspection` (which double-nests `details.details`), this surface places
-         *      `kind` alongside a single `details` object and enriches `weapon.damageTypes` and
-         *      `artwork.itemTypes` with decoded kebab-case flag names.
-         */
-        ObjectInspectionView: {
-            description?: string | null;
-            details: unknown;
-            guid: components["schemas"]["Guid"];
-            kind: components["schemas"]["InspectionSubjectKind"];
-            /** Format: uint32 */
-            level?: number | null;
-            name: string;
-        };
-        /** @description Result of `ApiPreviewRequest::OutdoorCoords`. */
-        OutdoorCoordsPreview: {
-            /** @description Equivalent AC outdoor map coordinates (`lat`, `lon`, `alt`, and printed `label`). */
-            outdoorCoords: components["schemas"]["OutdoorCoordsView"];
-            /**
-             * @description Canonical outdoor `WorldPosition` (on `coords -> position` conversion, `coords.z` is sampled
-             *      from resident terrain when `terrainResident` is `true`, or from the static terrain catalog
-             *      when non-resident, falling back to `0.0` only if no terrain source is available; on
-             *      `position -> coords`, preserves the caller's `coords.z`).
-             */
-            position: components["schemas"]["WorldPosition"];
-            /**
-             * @description `true` when `coords` was resolved against resident terrain (`false` when sampled from the
-             *      static terrain catalog or unavailable).
-             */
-            terrainResident: boolean;
-        };
-        /** @description Outdoor AC map coordinates corresponding to an outdoor `WorldPosition`. */
-        OutdoorCoordsView: {
-            /**
-             * Format: float
-             * @description Elevation in world meters (`coords.z`).
-             */
-            alt: number;
-            /** @description Standard AC map notation (e.g. `"42.3N, 15.8E"`). */
-            label: string;
-            /**
-             * Format: float
-             * @description Signed unbiased latitude in degrees (North positive, South negative).
-             */
-            lat: number;
-            /**
-             * Format: float
-             * @description Signed unbiased longitude in degrees (East positive, West negative).
-             */
-            lon: number;
-        };
-        /** @description Wire envelope carrying an outgoing unknown / custom-server opcode. */
-        OutgoingCustomOpcodeKind: "message" | "game-action";
-        /** @description One circular hazard/avoidance zone accepted by `POST /v1/preview` (`kind: "path"`). */
-        PathAvoidZoneSpec: {
-            /** @description Center of the avoid zone (indoor or outdoor `WorldPosition`). */
-            position: components["schemas"]["WorldPosition"];
-            /**
-             * Format: float
-             * @description Horizontal exclusion radius in meters (default `3.0`; finite in `[0.5, 25.0]`).
-             * @default null
-             */
-            radius: number | null;
-        };
-        /** @description Structured diagnostic reason returned when [`PathResult::reachable`] is `false`. */
-        PathFailureReason: "start-off-mesh" | "goal-off-mesh" | "blocked-by-door" | "node-budget-exceeded" | "goal-unreachable";
-        /** @description Result of unified `ApiPreviewRequest::Path`. */
-        PathPreview: {
-            /**
-             * @description Present when `includeDynamicDoors: true` and all routes are blocked by a currently visible/
-             *      retained solid closed dynamic door.
-             */
-            blockedByDoor?: components["schemas"]["Guid"] | null;
-            /** @description Indices into `waypoints` where the path steps across a directed vertical drop portal. */
-            dropWaypointIndices?: number[];
-            /** @description Present when `reachable` is `false`, identifying why no route was returned. */
-            failureReason?: components["schemas"]["PathFailureReason"] | null;
-            /**
-             * Format: float
-             * @description Remaining estimated macro distance (meters) from the final waypoint to `to` when
-             *      `reachedGoal` is `false` and macro terrain routing ran.
-             */
-            macroRemainingDistance?: number | null;
-            /**
-             * @description `true` when a traversable route (full to `to`, or receding-horizon leg toward a far-field
-             *      outdoor target) exists without hitting a currently visible/retained solid closed door.
-             */
-            reachable: boolean;
-            /**
-             * @description `true` when `waypoints` reach `to` (or within `arrivalRadius`); `false` when returning a
-             *      receding-horizon resident frontier prefix toward a non-resident outdoor target, or when
-             *      `reachable` is `false`.
-             */
-            reachedGoal: boolean;
-            /**
-             * Format: float
-             * @description Total 3D polyline length of `waypoints` from `from` in meters.
-             */
-            totalDistance: number;
-            /**
-             * @description Ordered, funnel-smoothed 3D `WorldPosition` waypoints ready for `steer`
-             *      (`kind: "follow-path"`), capped at `128`. Each waypoint carries its exact owning
-             *      `landblockId` (indoor `EnvCell` ID indoors, normalized outdoor cell ID outdoors).
-             */
-            waypoints: components["schemas"]["WorldPosition"][];
-        };
-        /** @description How a grounded actor can traverse an indoor cell portal. */
-        PortalTraversalKind: "walk" | "drop" | "ledge" | "none";
-        /** @description Character advancement intent accepted by `POST /v1/command` (`progression`) and `POST /v1/preview` (`progression`). */
-        ProgressionCommandSpec: {
-            /** @constant */
-            kind: "raise";
-            /**
-             * Format: uint32
-             * @default 1
-             */
-            ranks: number;
-            target: components["schemas"]["StatTargetView"];
-        } | {
-            /** @constant */
-            kind: "raise-max";
-            target: components["schemas"]["StatTargetView"];
-        } | {
-            /** @constant */
-            kind: "train";
-            skill: components["schemas"]["SkillType"];
-        };
-        /** @description One quoted intent row returned by `ApiPreviewRequest::Progression`. */
-        ProgressionEvaluationView: {
-            intent: components["schemas"]["ProgressionCommandSpec"];
-            outcome: components["schemas"]["ProgressionQuoteOutcomeView"];
-        };
-        /** @description Local progression dispatch/rejection feedback emitted on `character_sheet`. */
-        ProgressionFeedbackView: {
-            /** @constant */
-            kind: "submitted";
-            target: components["schemas"]["StatTargetView"];
-        } | {
-            intent: components["schemas"]["ProgressionCommandSpec"];
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        } | {
-            intent: components["schemas"]["ProgressionCommandSpec"];
-            /** @constant */
-            kind: "dispatch-failed";
-            message: string;
-        };
-        /** @description Settlement outcome of a `progression` command (`raise`, `raise-max`, or `train`). */
-        ProgressionOutcome: {
-            /** Format: uint32 */
-            creditsSpent: number;
+            sourceStackCount?: number | null;
+            /** @description Newly created stack summary (including container GUID and stack count) when `inventory` performed a `split`. */
+            createdItem?: components["schemas"]["InventoryItemView"] | null;
             error?: string | null;
-            /** Format: uint32 */
-            previousRanks: number;
-            /** Format: uint32 */
-            resultingRanks: number;
-            succeeded: boolean;
-            target: components["schemas"]["StatTargetView"];
-            training?: components["schemas"]["TrainingLevel"] | null;
-            /** Format: uint32 */
-            xpSpent: number;
         };
-        /** @description Batched dry-run progression quote response (`POST /v1/preview` `progression`). */
-        ProgressionPreview: {
-            evaluations: components["schemas"]["ProgressionEvaluationView"][];
-        };
-        /** @description Evaluation outcome for one intent in `ProgressionPreview`. */
-        ProgressionQuoteOutcomeView: {
-            /** Format: uint32 */
-            availableCredits: number;
-            /** @description Current available experience as a decimal string. */
-            availableXp: string;
-            /** Format: uint32 */
-            creditsSpent: number;
-            /** @constant */
-            kind: "available";
-            /** Format: uint32 */
-            resultingRanks: number;
-            /** Format: uint32 */
-            xpSpent: number;
-        } | {
-            /** @constant */
-            kind: "unavailable";
-            reason: components["schemas"]["ProgressionUnavailableView"];
-        };
-        /** @description Typed reason a progression intent cannot currently be executed. */
-        ProgressionUnavailableView: {
-            /** @constant */
-            kind: "character-not-ready";
-        } | {
-            /** @constant */
-            kind: "awaiting-target-update";
-        } | {
-            /** @constant */
-            kind: "character-unavailable";
-        } | {
-            /** @constant */
-            kind: "target-unavailable";
-        } | {
-            /** @constant */
-            kind: "not-trainable";
-        } | {
-            /** @constant */
-            kind: "already-trained";
-        } | {
-            /** @constant */
-            kind: "skill-not-trained";
-        } | {
-            /** @constant */
-            kind: "invalid-rank-count";
-        } | {
-            /** @constant */
-            kind: "rank-cap";
-        } | {
-            /** @description Available experience as a decimal string. */
-            available: string;
-            /** @constant */
-            kind: "insufficient-xp";
-            /** Format: uint32 */
-            required: number;
-        } | {
-            /** Format: uint32 */
-            available: number;
-            /** @constant */
-            kind: "insufficient-credits";
-            /** Format: uint32 */
-            required: number;
-        } | {
-            /** @constant */
-            kind: "inconsistent-experience";
-        };
-        /** @description Reusable missile supply, independent of combat controls and HUD formatting. */
-        ProjectileSupply: {
-            /** @description Core may appraise this source to establish its consumption policy. */
-            appraisal?: components["schemas"]["Guid"] | null;
-            /** @constant */
-            kind: "pending";
-        } | {
-            /** @constant */
-            kind: "not-applicable";
-        } | {
+        /** @description Settlement outcome of `apply-equipment-set`. */
+        EquipmentSetOutcome: {
+            /** @description `"applied"`, `"already-equipped"`, or `"rejected"`. */
+            settledBy: string;
             /**
-             * Format: uint32
-             * @description Quantity of the equipped ammunition or thrown weapon, excluding reserves.
+             * Format: uint
+             * @description Number of requested bindings satisfied in live equipment state when settled.
              */
-            count: number;
-            /** @constant */
-            kind: "finite";
-        } | {
-            /** @constant */
-            kind: "unlimited";
-        };
-        Quaternion: {
-            /** Format: float */
-            w: number;
-            /** Format: float */
-            x: number;
-            /** Format: float */
-            y: number;
-            /** Format: float */
-            z: number;
-        };
-        /** @description Ranged/magic mastery reported via `PropertyInt::RangedMastery`. */
-        RangedMastery: {
-            /** @constant */
-            kind: "bows";
-        } | {
-            /** @constant */
-            kind: "crossbows";
-        } | {
-            /** @constant */
-            kind: "thrownWeapons";
-        } | {
-            /** @constant */
-            kind: "magicalSpells";
-        } | {
-            /** Format: int32 */
-            id: number;
-            /** @constant */
-            kind: "unknown";
-        };
-        /** @description One ray result within `RaycastPreview`. */
-        RaycastHitView: {
+            satisfied: number;
             /**
-             * Format: float
-             * @description Hit distance from `from` in meters, or `null` on miss.
+             * Format: uint
+             * @description Total number of requested bindings.
              */
-            distance?: number | null;
-            /** @description Populated with the occluding door's GUID when `includeDynamicDoors: true` hit a closed door. */
-            entityGuid?: components["schemas"]["Guid"] | null;
-            /** @description `true` when the ray intersected static geometry or a blocking dynamic door before reaching `to`. */
-            hit: boolean;
-            /** @description Unit surface normal at the hit point in AC coordinates (`+Z` up), or `null` on miss. */
-            normal?: components["schemas"]["Vector3"] | null;
-            /**
-             * @description Normalized world position of the first hit (`landblockId` set to the hit indoor EnvCell or
-             *      outdoor cell, ready to pass into markers/pathing), or `null` on miss.
-             */
-            position?: components["schemas"]["WorldPosition"] | null;
-            /** @description `true` when part of the ray crossed an unloaded/uncovered landblock. */
-            uncovered: boolean;
-        };
-        /**
-         * @description World point accepted by `POST /v1/preview` (`kind: "raycast"`).
-         *
-         *      Accepts either a rotation-free `WorldPoint` (`{ landblockId, coords }`, such as
-         *      `ScreenshotCameraView.position`) or a full `WorldPosition` (the optional `rotation` field is
-         *      accepted and ignored so callers can also pass `self.position` or `entity.position` directly).
-         */
-        RaycastPoint: {
-            coords: components["schemas"]["Vector3"];
-            landblockId: components["schemas"]["Guid"];
-            rotation?: components["schemas"]["Quaternion"] | null;
-        };
-        /** @description Result of `ApiPreviewRequest::Raycast`. */
-        RaycastPreview: {
-            results: components["schemas"]["RaycastHitView"][];
-        };
-        /**
-         * @description One ray segment for batch static collision raycasting (`POST /v1/preview` `raycast`).
-         *
-         *      Rays automatically cross indoor EnvCell portals and indoor/outdoor building doorways along
-         *      `from -> to`. Indoors, set `from.landblockId` to the EnvCell containing `from.coords` (when
-         *      `from.coords` lies outside `from.landblockId`, placement recovers only if a single resident
-         *      cell volume contains it).
-         */
-        RaycastSpec: {
-            /**
-             * @description Start position; defaults to the local player's position + 1.5m eye height when omitted.
-             * @default null
-             */
-            from: components["schemas"]["RaycastPoint"] | null;
-            /** @description End target position in world coordinates. */
-            to: components["schemas"]["RaycastPoint"];
-        };
-        /** @description Built-in travel actions; spell casting and privileged map teleport are separate behaviors. */
-        RecallDestination: "lifestone" | "marketplace" | "house" | "allegiance-housing" | "allegiance-hometown" | "pk-arena" | "pk-lite-arena";
-        /** @description Carried item consumed or removed from inventory during a `use-item` command. */
-        RemovedInventoryItemView: {
-            container: components["schemas"]["Guid"];
-            guid: components["schemas"]["Guid"];
-            name: string;
-            /** Format: uint32 */
-            previousStackCount?: number | null;
-            /** Format: uint32 */
-            wcid?: number | null;
-        };
-        /**
-         * @description Elemental or physical damage resistance stat affected by enchantments.
-         * @enum {string}
-         */
-        ResistanceStat: "slash" | "pierce" | "bludgeon" | "fire" | "cold" | "acid" | "electric" | "nether";
-        Resistances: {
-            /** Format: float */
-            acid: number;
-            /** Format: float */
-            bludgeon: number;
-            /** Format: float */
-            cold: number;
-            /** Format: float */
-            electric: number;
-            /** Format: float */
-            fire: number;
-            /** Format: float */
-            nether: number;
-            /** Format: float */
-            pierce: number;
-            /** Format: float */
-            slash: number;
-        };
-        /** @description One record retained exactly once even if several affected-stat groups refer to it. */
-        ResolvedEnchantment: {
-            key: components["schemas"]["EnchantmentKey"];
-            kind: components["schemas"]["EnchantmentKind"];
-            /** Format: uint32 */
-            powerLevel: number;
-            /** Format: double */
-            remainingSeconds?: number | null;
-            /** Format: uint16 */
-            spellCategory: number;
-            /** Format: uint32 */
-            statModKey: number;
-            /** Format: uint32 */
-            statModType: number;
-            /** Format: float */
-            statModValue: number;
-        };
-        /** @description Reusable semantic snapshot; frontends choose filters and display order. */
-        ResolvedEnchantments: {
-            /** @description Unique item reuse groups, separate from ordinary spell presentation and stacking. */
-            cooldowns: components["schemas"]["GroupCooldown"][];
-            groups: components["schemas"]["EnchantmentLayerGroup"][];
-            instances: components["schemas"]["ResolvedEnchantment"][];
-        };
-        /**
-         * @description Gameplay resting postures, distinct from similarly named social animations.
-         * @enum {string}
-         */
-        RestPosture: "standing" | "crouching" | "sitting" | "lying";
-        /** @description Result of `ApiPreviewRequest::Salvage`. */
-        SalvagePreview: {
-            bags: components["schemas"]["SalvagePreviewBagView"][];
-            /** @constant */
-            kind: "ready";
-            tool: components["schemas"]["Guid"];
-        } | {
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "pending-details";
-            tool: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        };
-        /** @description One estimated salvage bag produced by `ApiPreviewRequest::Salvage`. */
-        SalvagePreviewBagView: {
-            materialType: string;
-            /** Format: uint32 */
-            units: number;
-            /** Format: double */
-            workmanship: number;
-        };
-        /** @description Typed dispatch outcome emitted by `ApiEvent::SalvageSubmitted`. */
-        SalvageSubmitOutcomeView: {
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        } | {
-            evaluation: components["schemas"]["SalvagePreview"];
-            /** @constant */
-            kind: "changed";
-        } | {
-            /** @constant */
-            kind: "dispatched";
-        };
-        SchemaNamePath: {
-            /** @description OpenAPI component schema name (e.g. `ApiCommand`, `EntitySummary`, `CharacterSheetView`). */
-            name: string;
-        };
-        /**
-         * @description AC-space pinhole camera projection matching the exact frame captured by `GET /v1/screenshot`.
-         *
-         *      To unproject a 0-indexed pixel `(u, v)` (top-left origin, pixel center `(u + 0.5, v + 0.5)`)
-         *      into a unit ray direction in AC world axes (`+X` east, `+Y` north, `+Z` up):
-         *      - `ndcX = ((u + 0.5) / width) * 2.0 - 1.0`
-         *      - `ndcY = 1.0 - ((v + 0.5) / height) * 2.0`
-         *      - `tanHalfFov = tan(fovYDeg * PI / 360.0)`
-         *      - `dir = normalize(forward + right * (ndcX * tanHalfFov * aspect) + up * (ndcY * tanHalfFov))`
-         *
-         *      Pass `position` directly as `from` and `{ landblockId: position.landblockId, coords: position.coords + dir * maxDistance }`
-         *      as `to` in `POST /v1/preview` (`kind: "raycast"`).
-         */
-        ScreenshotCameraView: {
-            /**
-             * Format: float
-             * @description Exact renderer projection aspect ratio (`renderWidth / renderHeight`), preserved even if
-             *      `maxWidth` rounding introduces sub-pixel aspect drift between `width` and `height`.
-             */
-            aspect: number;
-            /**
-             * Format: float
-             * @description Far clip plane distance in meters.
-             */
-            far: number;
-            /** @description Unit camera forward axis in AC world space (`+X` east, `+Y` north, `+Z` up). */
-            forward: components["schemas"]["Vector3"];
-            /**
-             * Format: float
-             * @description Vertical field of view in degrees.
-             */
-            fovYDeg: number;
-            /**
-             * Format: uint32
-             * @description Encoded image height in pixels (after `maxWidth` scaling).
-             */
-            height: number;
-            /**
-             * Format: float
-             * @description Near clip plane distance in meters.
-             */
-            near: number;
-            /**
-             * @description Camera eye position in AC world space (`landblockId` is the eye's indoor EnvCell when
-             *      indoors, or the outdoor landblock owner `0xXXXXFFFF` when outdoors).
-             */
-            position: components["schemas"]["WorldPoint"];
-            /** @description Unit camera right axis in AC world space. */
-            right: components["schemas"]["Vector3"];
-            /** @description Unit camera up axis in AC world space. */
-            up: components["schemas"]["Vector3"];
-            /**
-             * Format: uint32
-             * @description Encoded image width in pixels (after `maxWidth` scaling).
-             */
-            width: number;
-        };
-        ScreenshotQuery: {
-            /**
-             * Format: uint32
-             * @description Maximum image width in pixels (`64..=2560`, default `960`; aspect ratio preserved).
-             * @default 960
-             */
-            maxWidth: number;
-            /**
-             * Format: float
-             * @description JPEG quality in `[0.1, 1.0]` (default `0.8`).
-             * @default 0.800000011920929
-             */
-            quality: number;
-        };
-        /** @description Encoded HUD-free 3D viewport screenshot and frame-atomic camera projection (`GET /v1/screenshot`). */
-        ScreenshotView: {
-            /**
-             * @description Frame-atomic AC-space camera projection for the rendered world frame, or `null` when
-             *      captured on a non-world screen (such as character selection).
-             */
-            camera?: components["schemas"]["ScreenshotCameraView"] | null;
-            /** @description MIME type of the encoded image (e.g. `"image/jpeg"`). */
-            contentType: string;
-            /** @description Standard base64-encoded image bytes. */
-            dataBase64: string;
-        };
-        /** @description Currently selected entity in the frontend UI (`GET /v1/selection`). */
-        SelectionView: {
-            /** @description Selected entity GUID in decimal, or `null` when nothing is selected. */
-            guid?: components["schemas"]["Guid"] | null;
-        };
-        /** @description Current local-player vitals, pose, combat stance, busy state, and economy summary. */
-        SelfView: {
-            /** @description Whether the local player's physical body is currently airborne. */
-            airborne: boolean;
-            /** @description Last server-authoritative player position (`Entity::position`). */
-            authoritativePosition?: components["schemas"]["WorldPosition"] | null;
-            /** Format: float */
-            burden?: number | null;
-            busy?: components["schemas"]["BusyOperationKind"] | null;
-            combatMode: string;
-            confirmation?: components["schemas"]["ConfirmationView"] | null;
-            /**
-             * @description Current surface-contact state (`"grounded"`, `"sliding"`, `"airborne"`, or `"unknown"`).
-             *      Useful for distinguishing steep-slope sliding from flat-ground obstacles after `steer` stalls.
-             */
-            contact: components["schemas"]["ContactStateView"];
-            guid: components["schemas"]["Guid"];
-            /**
-             * Format: float
-             * @description Current facing heading in AC radians (`0 = West`, `PI/2 = North`, `PI = East`,
-             *      `3*PI/2 = South`, increasing clockwise).
-             */
-            heading?: number | null;
-            /** Format: uint32 */
-            health: number;
-            /** Format: uint32 */
-            healthMax: number;
-            /** @description Active queued or in-flight targeted jump, if any. */
-            jump?: components["schemas"]["TargetedJumpStatus"] | null;
-            /** Format: uint32 */
-            mana: number;
-            /** Format: uint32 */
-            manaMax: number;
-            name?: string | null;
-            navigation?: components["schemas"]["LocalSteeringStatus"] | null;
-            /** @description Outdoor AC map coordinates when outdoors; `null` indoors or when position is unavailable. */
-            outdoorCoords?: components["schemas"]["OutdoorCoordsView"] | null;
-            /** @description Local simulated runtime pose (falls back to server-authoritative pose when absent). */
-            position?: components["schemas"]["WorldPosition"] | null;
-            /** Format: uint32 */
-            pyreals?: number | null;
-            /** Format: double */
-            serverTime?: number | null;
-            spellCastTarget?: components["schemas"]["Guid"] | null;
-            /**
-             * @description Whether the server requires carried spell components for casting (`false` when
-             *      `PropertyBool::SpellComponentsRequired = false` is replicated for componentless casting).
-             */
-            spellComponentsRequired: boolean;
-            /** Format: uint32 */
-            stamina: number;
-            /** Format: uint32 */
-            staminaMax: number;
-        };
-        /** @description Nonzero augmentation or enlightenment bonus applied to a skill. */
-        SkillBonusContributionView: {
-            source: components["schemas"]["SkillBonusSourceView"];
-            /** Format: uint32 */
-            value: number;
-        };
-        /**
-         * @description Source of a server-owned flat bonus on a skill.
-         * @enum {string}
-         */
-        SkillBonusSourceView: "allSkills" | "skilledMelee" | "skilledMissile" | "skilledMagic" | "enlightenment" | "jackOfAllTrades" | "specializedLuminance";
-        /** @description Detailed formula, augmentation, vitae, and modifier breakdown for a skill. */
-        SkillBreakdownView: {
-            baseBonuses: components["schemas"]["SkillBonusContributionView"][];
-            currentBonuses: components["schemas"]["SkillBonusContributionView"][];
-            finalization: components["schemas"]["StatFinalizationView"];
-            formula: components["schemas"]["SkillFormulaBreakdownView"];
-            modifiers: components["schemas"]["ModifierBreakdownView"];
-            /** Format: float */
-            vitae: number;
-            /** Format: float */
-            wideAdditiveRounded: number;
-            wideModifiers: components["schemas"]["ModifierContributionView"][];
-        };
-        /** @description Static skill metadata from `SkillTable` with retail EoR credit costs. */
-        SkillDefinitionView: {
-            description: string;
-            /** Format: uint32 */
-            id: number;
-            name: string;
-            /**
-             * Format: int32
-             * @description Skill credit cost to upgrade from Trained to Specialized.
-             */
-            specializedCost: number;
-            /**
-             * Format: int32
-             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
-             */
-            trainedCost: number;
-        };
-        /** @description Outcome of an authored skill formula evaluation. */
-        SkillFormulaBreakdownView: {
-            formula: components["schemas"]["AttributeFormulaBreakdownView"];
-            /** @constant */
-            kind: "applied";
-        } | {
-            /** @constant */
-            kind: "no-formula";
-        } | {
-            /** @constant */
-            kind: "unusable";
-        };
-        /** @description Numeric skill stat record (`CharacterSkillView.stat`). */
-        SkillStatView: {
-            /** Format: uint32 */
-            base: number;
-            breakdown: components["schemas"]["SkillBreakdownView"];
-            /** Format: uint32 */
-            current: number;
-            /** Format: uint32 */
-            init: number;
-            /**
-             * Format: uint32
-             * @description Maximum XP ranks allowed for the current training level (0 untrained/unusable, 208 trained, 226 specialized).
-             */
-            maxRanks: number;
-            /**
-             * Format: uint32
-             * @description Cumulative total XP required to reach `ranks + 1` (subtract `spentXp` for remaining XP), or `null` when untrained/unusable or at cap.
-             */
-            nextRankXp?: number | null;
-            /** Format: uint32 */
-            ranks: number;
-            skillType: components["schemas"]["SkillType"];
-            /**
-             * Format: uint32
-             * @description Skill credit cost to upgrade from Trained to Specialized.
-             */
-            specializedCost: number;
-            /** Format: uint32 */
-            spentXp: number;
-            /**
-             * Format: uint32
-             * @description Skill credit cost to train from Untrained to Trained (`0` for always-trained skills such as `ArcaneLore`, `Jump`, `Run`, `Loyalty`, `MagicDefense`, and `Salvaging`).
-             */
-            trainedCost: number;
-            training: components["schemas"]["TrainingLevel"];
-        };
-        /** @enum {string} */
-        SkillType: "Axe" | "Bow" | "Crossbow" | "Dagger" | "Mace" | "MeleeDefense" | "MissileDefense" | "Sling" | "Spear" | "Staff" | "Sword" | "ThrownWeapon" | "UnarmedCombat" | "ArcaneLore" | "MagicDefense" | "ManaConversion" | "Spellcraft" | "ItemTinkering" | "AssessPerson" | "Deception" | "Healing" | "Jump" | "Lockpick" | "Run" | "Awareness" | "ArmsAndArmorRepair" | "AssessCreature" | "WeaponTinkering" | "ArmorTinkering" | "MagicItemTinkering" | "CreatureEnchantment" | "ItemEnchantment" | "LifeMagic" | "WarMagic" | "Leadership" | "Loyalty" | "Fletching" | "Alchemy" | "Cooking" | "Salvaging" | "TwoHandedCombat" | "Gearcraft" | "VoidMagic" | "HeavyWeapons" | "LightWeapons" | "FinesseWeapons" | "MissileWeapons" | "Shield" | "DualWield" | "Recklessness" | "SneakAttack" | "DirtyFighting" | "Challenge" | "Summoning";
-        /** @description Combined social state (`GET /v1/social`). */
-        SocialView: {
-            allegiance: components["schemas"]["AllegianceView"];
-            contracts?: components["schemas"]["ContractsSnapshot"] | null;
-            fellowship?: components["schemas"]["FellowshipView"] | null;
-            friends?: components["schemas"]["FriendView"][] | null;
-            squelch?: components["schemas"]["SquelchView"] | null;
-        };
-        /** @description Caller intent for a spellbook cast; normal casting resolves spell semantics. */
-        SpellCastAim: {
-            /** @constant */
-            kind: "normal";
-            selection?: components["schemas"]["Guid"] | null;
-        } | {
-            /** @constant */
-            kind: "untargeted";
-        };
-        /** @description Live character prerequisites for casting an inspected spell right now. */
-        SpellCastReadinessView: {
-            /** @description Whether a casting implement (`EquipMask::CASTER`) is currently equipped. */
-            hasCasterEquipped: boolean;
-            /**
-             * @description Whether carried/equipped inventory satisfies every component in the effective formula
-             *      (accounting for foci, infused-school augmentations, and prismatic tapers; `null` while
-             *      formula, component catalog, or inventory rosters are pending).
-             */
-            hasComponents?: boolean | null;
-            /** @description Whether the character is currently in `"magic"` combat mode. */
-            inMagicMode: boolean;
-            /** @description Whether the character knows this spell (`null` before spellbook login state arrives). */
-            known?: boolean | null;
-            /**
-             * @description Missing component deficits when `hasComponents` is `false`; omitted when all required
-             *      components are present or readiness is pending.
-             */
-            missingComponents?: components["schemas"]["MissingSpellComponentView"][] | null;
-            /** @description Whether current mana is at least the spell's `baseMana` (`null` if spell metadata is absent). */
-            sufficientMana?: boolean | null;
-        };
-        /** @description Recipient source for an ordinary spellbook cast, independent of UI selection. */
-        SpellCastingRoute: "self-target" | "untargeted" | "selected-target";
-        /**
-         * @description Retail spell component categories used for the component buyer's category filter.
-         * @enum {string}
-         */
-        SpellComponentCategory: "scarab" | "herb" | "powder" | "potion" | "talisman" | "taper" | "pea";
-        /** @description Static mapping from a formula component ID to the item template used for restocking. */
-        SpellComponentView: {
-            /** @description Restocking category when the component has one. */
-            category?: components["schemas"]["SpellComponentCategory"] | null;
-            /**
-             * Format: uint32
-             * @description ID found in spell formula slots.
-             */
-            componentId: number;
-            /** @description Name from the component table. */
-            name: string;
-            /**
-             * Format: uint32
-             * @description Absent for formula elements without an item template.
-             */
-            wcid?: number | null;
-        };
-        SpellComponentsQuery: {
-            /** @description Case-insensitive substring match on component name. */
-            search?: string | null;
-        };
-        /** @description Static spell metadata from `SpellCatalog`. */
-        SpellDefinitionView: {
-            /** Format: uint32 */
-            baseMana: number;
-            /** Format: float */
-            baseRangeConstant: number;
-            /** Format: float */
-            baseRangeMod: number;
-            /** Format: uint32 */
-            bitfield: number;
-            /** @description Decoded targeting route (`self-target`, `untargeted`, or `selected-target`). */
-            castingRoute: components["schemas"]["SpellCastingRoute"];
-            /** Format: uint32 */
-            category: number;
-            /** @description Authored formula component IDs, independent of the current character. */
-            components: number[];
-            description: string;
-            /** Format: double */
-            duration?: number | null;
-            /** @description Character-specific formula, present when requested. */
-            effectiveComponents?: components["schemas"]["CharacterSpellFormulaView"] | null;
-            /** Format: uint32 */
-            iconId: number;
-            /** Format: uint32 */
-            id: number;
-            /** @description True when the spell is beneficial (buff/heal/etc.) rather than harmful. */
-            isBeneficial: boolean;
-            name: string;
-            /** Format: uint32 */
-            power: number;
-            school: string;
-        };
-        /** @description Formula availability inside `SpellInspectionPreview::Ready`. */
-        SpellFormulaPreview: {
-            /** @constant */
-            kind: "pending";
-        } | {
-            /** @description Ordered effective formula slots as component IDs, including trailing zeros. */
-            components: number[];
-            /** @description Resolved ingredients when a component catalog is available. */
-            ingredients?: components["schemas"]["SpellIngredientView"][] | null;
-            /** @constant */
-            kind: "ready";
-        } | {
-            detail: string;
-            /** @constant */
-            kind: "failed";
-        };
-        SpellIdPath: {
-            /**
-             * Format: uint32
-             * @description Decimal spell ID.
-             */
-            id: number;
-        };
-        /**
-         * @description Optional character-dependent projection of a catalog spell.
-         * @enum {string}
-         */
-        SpellInclude: "effectiveComponents";
-        /** @description One effective formula ingredient, grouped by formula component ID. */
-        SpellIngredientView: {
-            /**
-             * Format: uint32
-             * @description ID shared with the raw slots and component catalog.
-             */
-            componentId: number;
-            /** @description Absent when the component definition is unavailable. */
-            name?: string | null;
-            /**
-             * Format: uint8
-             * @description Number of occurrences in one cast of the spell.
-             */
-            unitsPerCast: number;
-            /**
-             * Format: uint32
-             * @description Item template ID for `set-component-targets`, when the catalog maps one.
-             */
-            wcid?: number | null;
-        };
-        /** @description Result of `ApiPreviewRequest::SpellInspection`. */
-        SpellInspectionPreview: {
-            /** @constant */
-            kind: "pending";
-        } | {
-            /** @constant */
-            kind: "missing";
-        } | {
-            formula: components["schemas"]["SpellFormulaPreview"];
-            /** @constant */
-            kind: "ready";
-            /** Format: float */
-            rangeMetres: number;
-            readiness: components["schemas"]["SpellCastReadinessView"];
-        };
-        SpellQuery: {
-            /** @description Include the active character's effective ingredients. */
-            include?: components["schemas"]["SpellInclude"] | null;
-        };
-        /** @description Known spells and active cast target (`GET /v1/self/spells`). */
-        SpellbookView: {
-            /** @description Current target GUID of an in-progress spell cast, if any. */
-            castTarget?: components["schemas"]["Guid"] | null;
-            /** @description Spell IDs known by the local character, or `null` before character login completes. */
-            knownSpells?: number[] | null;
-        };
-        SpellsQuery: {
-            /**
-             * @description Restrict results to spells for which the character currently carries all effective components.
-             * @default false
-             */
-            hasComponents: boolean;
-            /** @description Comma-separated decimal spell IDs. */
-            ids?: string | null;
-            /** @description Include the active character's effective ingredients. */
-            include?: components["schemas"]["SpellInclude"] | null;
-            /**
-             * @description When `true`, returns only spells known by the local character.
-             * @default false
-             */
-            known: boolean;
-            /**
-             * @description Case-insensitive substring match on magic school name.
-             * @default null
-             */
-            school: string | null;
-            /**
-             * @description Case-insensitive substring match on spell name.
-             * @default null
-             */
-            search: string | null;
-        };
-        /** @description Result of `ApiPreviewRequest::SphereSweep`. */
-        SphereSweepPreview: {
-            anchor: components["schemas"]["Guid"];
-            blocked: boolean;
-            /** Format: float */
-            fraction: number;
-            normal?: components["schemas"]["Vector3"] | null;
-            point: components["schemas"]["Vector3"];
-            uncovered: boolean;
-        };
-        /** @description One squelched character or account record (`SquelchView.characters`). */
-        SquelchCharacterView: {
-            account: boolean;
-            coverage: string;
-            guid: components["schemas"]["Guid"];
-            name: string;
-            removalScope?: string | null;
-        };
-        SquelchCommandSpec: {
-            /** @constant */
-            kind: "add";
-            name: string;
-            /** @default account */
-            scope: components["schemas"]["SquelchScope"];
-        } | {
-            guid: components["schemas"]["Guid"];
-            /** @constant */
-            kind: "remove";
-            /** @default account */
-            scope: components["schemas"]["SquelchScope"];
-        };
-        /** @description Global squelch filter summary (`SquelchView.globals`). */
-        SquelchGlobalView: {
-            coverage: string;
-            name: string;
-        };
-        /** @description Target scope; the owning player's list always belongs to one character. */
-        SquelchScope: "account" | "character";
-        /** @description Squelch/ignore database summary (`SocialView.squelch`). */
-        SquelchView: {
-            accounts: {
-                [key: string]: components["schemas"]["Guid"];
-            };
-            characters: components["schemas"]["SquelchCharacterView"][];
-            globals: components["schemas"]["SquelchGlobalView"];
-        };
-        /** @description One active standard augmentation track and its rank count. */
-        StandardAugmentationEntry: {
-            /** Format: uint32 */
-            count: number;
-            kind: components["schemas"]["StandardAugmentationKind"];
-        };
-        /**
-         * @description Standard augmentation tracks surfaced on the retail character info sheet.
-         * @enum {string}
-         */
-        StandardAugmentationKind: "innateStrength" | "innateEndurance" | "innateCoordination" | "innateQuickness" | "innateFocus" | "innateSelf" | "resistanceSlash" | "resistancePierce" | "resistanceBlunt" | "resistanceAcid" | "resistanceNether" | "resistanceFire" | "resistanceFrost" | "resistanceLightning" | "specializeSalvaging" | "specializeItemTinkering" | "specializeArmorTinkering" | "specializeMagicItemTinkering" | "specializeWeaponTinkering" | "specializeGearcraft" | "extraPackSlot" | "increasedCarryingCapacity" | "lessDeathItemLoss" | "spellsRemainPastDeath" | "criticalDefense" | "bonusXp" | "bonusSalvage" | "bonusImbueChance" | "fasterRegen" | "increasedSpellDuration" | "infusedCreatureMagic" | "infusedItemMagic" | "infusedLifeMagic" | "infusedWarMagic" | "infusedVoidMagic" | "skilledMelee" | "skilledMissile" | "skilledMagic" | "damageBonus" | "damageReduction" | "criticalExpertise" | "criticalPower" | "jackOfAllTrades";
-        /** @description Rounding and floor step applied when computing an effective stat value. */
-        StatFinalizationView: {
-            /** Format: float */
-            beforeRounding: number;
-            /** Format: float */
-            minimum: number;
-            /** Format: uint32 */
-            result: number;
-            /** Format: float */
-            rounded: number;
-        };
-        /** @description Stat target currently awaiting an authoritative progression change (`CharacterSheetView.guardedTargets`). */
-        StatTargetView: {
-            attribute: components["schemas"]["AttributeType"];
-            /** @constant */
-            kind: "attribute";
-        } | {
-            /** @constant */
-            kind: "vital";
-            vital: components["schemas"]["VitalType"];
-        } | {
-            /** @constant */
-            kind: "skill";
-            skill: components["schemas"]["SkillType"];
-        };
-        /** @description Observed reasons a summon stopped participating; removal does not prove death. */
-        SummonEndCause: "death" | "server-removal";
-        /** @description Summoning specialty reported via `PropertyInt::SummoningMastery`. */
-        SummoningMastery: {
-            /** @constant */
-            kind: "primalist";
-        } | {
-            /** @constant */
-            kind: "necromancer";
-        } | {
-            /** @constant */
-            kind: "naturalist";
-        } | {
-            /** Format: int32 */
-            id: number;
-            /** @constant */
-            kind: "unknown";
-        };
-        /**
-         * @description Terminal outcome emitted on `jump-finished` (for admitted jumps) or returned inline on
-         *      pre-flight rejections (`correlation_id: None`, no event emitted).
-         */
-        TargetedJumpFinished: {
-            /**
-             * Format: uint64
-             * @description Core-minted correlation ID for admitted jumps (`None` for pre-flight rejections).
-             */
-            correlationId?: number | null;
-            /** @description Whether touchdown was within support-sphere tolerance of the requested target. */
-            matchedTarget: boolean;
-            origin: components["schemas"]["ControlSource"];
-            outcome: components["schemas"]["TargetedJumpOutcome"];
-            /** @description Actual player position when the jump settled or was rejected. */
-            position?: components["schemas"]["WorldPosition"] | null;
-            /**
-             * Format: float
-             * @description Power actually committed (`None` if rejected before takeoff).
-             */
-            power?: number | null;
-            /** @description Diagnostic predicted first-impact landing point when `outcome == RejectedUnreachable`. */
-            predictedLanding?: components["schemas"]["WorldPosition"] | null;
-            /** @description Structured reachability reason when `outcome == RejectedUnreachable`. */
-            unreachableReason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
-        };
-        /**
-         * @description Terminal outcome of an admitted or pre-flight-rejected targeted jump command.
-         * @enum {string}
-         */
-        TargetedJumpOutcome: "landed" | "rejected-unreachable" | "rejected-airborne" | "rejected-unsupported" | "rejected-overburdened" | "rejected-launch" | "interrupted-by-user" | "cancelled" | "superseded" | "teleported" | "timed-out";
-        /** @description Active targeted jump snapshot exposed on `SelfView` while a jump is queued or in-flight. */
-        TargetedJumpStatus: {
-            /** Format: uint64 */
-            correlationId: number;
-            /** Format: float */
-            power: number;
-            target: components["schemas"]["WorldPosition"];
-        };
-        /**
-         * @description Structured reason why a targeted jump preview or auto-solve could not reach its target.
-         * @enum {string}
-         */
-        TargetedJumpUnreachableReason: "airborne" | "out-of-range" | "insufficient-power" | "blocked" | "non-walkable-target" | "collision-unavailable" | "flight-horizon-exhausted" | "body-unavailable" | "invalid-target";
-        /** @description A negotiation command captures its partner; additions and acceptance also capture the displayed offer. */
-        TradeRequest: {
-            /** @constant */
-            kind: "open";
-            partner: components["schemas"]["Guid"];
-        } | {
-            /** @description Whole sources selected by the frontend, deduplicated during admission. */
-            items: components["schemas"]["Guid"][];
-            /** @constant */
-            kind: "add";
-            /** @description Negotiation identity captured by the gesture. */
-            partner: components["schemas"]["Guid"];
-            /**
-             * Format: uint32
-             * @description Exact displayed offer, checked before any additions are sent.
-             */
-            revision: number;
-        } | {
-            /** @constant */
-            kind: "accept";
-            partner: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            revision: number;
-        } | {
-            /** @constant */
-            kind: "withdraw";
-            partner: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "reset";
-            partner: components["schemas"]["Guid"];
-        } | {
-            /** @constant */
-            kind: "close";
-            partner: components["schemas"]["Guid"];
-        };
-        /** @description Active player-to-player trade negotiation state. */
-        TradeSessionView: {
-            initiatorGuid: components["schemas"]["Guid"];
-            partnerGuid: components["schemas"]["Guid"];
-            partnerSide: components["schemas"]["TradeSideView"];
-            /**
-             * Format: uint32
-             * @description Monotonic client revision required by `trade` `add` and `accept` actions.
-             */
-            revision: number;
-            selfSide: components["schemas"]["TradeSideView"];
-        };
-        /** @description One participant's side of an active player-to-player trade window. */
-        TradeSideView: {
-            accepted: boolean;
-            guid: components["schemas"]["Guid"];
-            items: components["schemas"]["Guid"][];
-        };
-        /** @description Player-to-player trade snapshot (`GET /v1/trade` and `TradeUpdated` events). */
-        TradeView: {
-            /** @description Offered item GUIDs still awaiting server acknowledgment. */
-            pendingItems: components["schemas"]["Guid"][];
-            /** @description Active trade session, or `null` when no trade window is open. */
-            trade?: components["schemas"]["TradeSessionView"] | null;
-        };
-        /** @enum {string} */
-        TrainingLevel: "Unusable" | "Untrained" | "Trained" | "Specialized";
-        /** @enum {string} */
-        Turn: "left" | "right";
-        /**
-         * @description Local UI chat/log print styling (never transmitted to the game server).
-         * @enum {string}
-         */
-        UiPrintStyle: "info" | "warn" | "error" | "system" | "combat" | "magic" | "trade";
-        /** @description Non-retail / custom-server raw property maps keyed by decimal numeric property ID. */
-        UnknownEntityPropertiesView: {
-            bools?: {
-                [key: string]: boolean;
-            };
-            dids?: {
-                [key: string]: components["schemas"]["Guid"];
-            };
-            floats?: {
-                [key: string]: number;
-            };
-            iids?: {
-                [key: string]: components["schemas"]["Guid"];
-            };
-            int64s?: {
-                [key: string]: number;
-            };
-            ints?: {
-                [key: string]: number;
-            };
-            strings?: {
-                [key: string]: string;
-            };
-        };
-        Vector3: {
-            /** Format: float */
-            x: number;
-            /** Format: float */
-            y: number;
-            /** Format: float */
-            z: number;
-        };
-        /** @description Projected balance of one currency affected by a vendor trade draft. */
-        VendorCurrencyQuoteView: {
-            /** Format: uint32 */
-            current: number;
-            name: string;
-            /** Format: int64 */
-            projected: number;
-            /** Format: uint32 */
-            wcid: number;
-        };
-        /** @description Complete price and affordability breakdown for a valid vendor trade draft. */
-        VendorDraftQuoteView: {
-            affordable: boolean;
-            buys: components["schemas"]["VendorLineQuoteView"][];
-            currencies: components["schemas"]["VendorCurrencyQuoteView"][];
-            sells: components["schemas"]["VendorLineQuoteView"][];
-        };
-        /** @description User-selected restrictions for a component fill. */
-        VendorFillOptions: {
-            /**
-             * Format: uint32
-             * @description Ceiling on the additional cost of this fill, in pyreals.
-             */
-            budget?: number | null;
-            /** @description If set, fill only this retail category. */
-            category?: components["schemas"]["SpellComponentCategory"] | null;
-        };
-        /** @description Proposed additions and any remaining limits on the fill. */
-        VendorFillView: {
-            /** @description The next component's purchase would have exceeded the additional budget. */
-            budgetReached: boolean;
-            /** @description Exact vendor-trade payload after adding available components. */
-            draft: components["schemas"]["VendorTradeSpec"];
-            /** @description Unavailable quantities for evaluated targets. */
-            shortfalls: components["schemas"]["ComponentShortfall"][];
-        };
-        /** @description Agent-friendly summary of one item stocked by an open vendor. */
-        VendorItemView: {
-            category: string;
-            guid: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            maxStackSize?: number | null;
-            name: string;
-            /** Format: uint32 */
-            stackCount: number;
-            /**
-             * Format: uint32
-             * @description Quoted purchase price for 1 unit under the vendor's buy multiplier, when calculable.
-             */
-            unitBuyPrice?: number | null;
-            /**
-             * Format: uint32
-             * @description Intrinsic per-unit value (pyreals or alternate currency base).
-             */
-            value: number;
-            /**
-             * Format: uint32
-             * @description Remaining vendor supply (`None` means unlimited stock).
-             */
-            vendorSupply?: number | null;
-            /** Format: uint32 */
-            wcid: number;
-        };
-        /** @description Quoted single buy or sell line inside `VendorDraftQuoteView`. */
-        VendorLineQuoteView: {
-            /** Format: uint32 */
-            amount: number;
-            item: components["schemas"]["Guid"];
-            /** Format: uint32 */
-            mergeKey?: number | null;
-            /** Format: uint32 */
             total: number;
-        };
-        VendorLineSpec: {
-            /** Format: uint32 */
-            amount: number;
-            item: components["schemas"]["Guid"];
-        };
-        /** @description Evaluation verdict for `VendorPreviewView`. */
-        VendorPreviewOutcomeView: {
-            fill?: components["schemas"]["VendorFillView"] | null;
-            /** @constant */
-            kind: "ready";
-            quote: components["schemas"]["VendorDraftQuoteView"];
-        } | {
-            /** @constant */
-            kind: "rejected";
-            reason: string;
-        };
-        /** @description Result of `ApiPreviewRequest::Vendor`. */
-        VendorPreviewView: {
-            outcome: components["schemas"]["VendorPreviewOutcomeView"];
-            /** Format: uint32 */
-            sequence: number;
-            vendor: components["schemas"]["Guid"];
-        };
-        /** @description Terminal phase verdict on `VendorTradeResultView`. */
-        VendorTradeOutcomeView: {
-            /** @constant */
-            kind: "completed";
-        } | {
-            /** @constant */
-            kind: "failed";
-            message: string;
-            phase: components["schemas"]["VendorTradePhaseView"];
-        };
-        /**
-         * @description Phase at which a vendor trade failed.
-         * @enum {string}
-         */
-        VendorTradePhaseView: "selling" | "buying";
-        /** @description Typed settlement result of `vendor-trade` / `ApiEvent::VendorTradeFinished`. */
-        VendorTradeResultView: {
-            outcome: components["schemas"]["VendorTradeOutcomeView"];
-            saleIssue?: string | null;
-            /** Format: uint32 */
-            sequence: number;
-            sold: components["schemas"]["Guid"][];
-            vendor: components["schemas"]["Guid"];
-        };
-        VendorTradeSpec: {
-            /** @default [] */
-            buys: components["schemas"]["VendorLineSpec"][];
-            /**
-             * @description Owned item GUIDs to sell (whole stacks).
-             * @default []
-             */
-            sells: components["schemas"]["Guid"][];
-            vendor: components["schemas"]["Guid"];
-        };
-        /** @description Inclusive per-unit value bounds accepted by a vendor when buying from the player. */
-        VendorValueLimitsView: {
-            /** Format: uint32 */
-            maximum?: number | null;
-            /** Format: uint32 */
-            minimum?: number | null;
-        };
-        /** @description Open vendor inventory and pricing parameters (`GET /v1/vendor` and `VendorUpdated` events). */
-        VendorView: {
-            /** Format: uint32 */
-            alternateCurrencyAmount: number;
-            alternateCurrencyName: string;
-            /** Format: uint32 */
-            alternateCurrencyWcid: number;
-            /** Format: float */
-            buyMultiplier: number;
-            items: components["schemas"]["VendorItemView"][];
-            /** Format: uint32 */
-            merchandiseItemTypes: number;
-            /** Format: float */
-            sellMultiplier: number;
-            valueLimits: components["schemas"]["VendorValueLimitsView"];
-            vendorGuid: components["schemas"]["Guid"];
-        };
-        /** @description Detailed formula, vitae, and modifier breakdown for a vital. */
-        VitalBreakdownView: {
-            finalization: components["schemas"]["StatFinalizationView"];
-            formula?: components["schemas"]["AttributeFormulaBreakdownView"] | null;
-            modifiers: components["schemas"]["ModifierBreakdownView"];
-            /** Format: float */
-            vitae: number;
-        };
-        /** @enum {string} */
-        VitalType: "Health" | "Stamina" | "Mana";
-        /**
-         * @description Optional waiting behavior for `POST /v1/command` and WS `command` frames.
-         *
-         *      Commands with async runtime/server settlement under `until = "settled"` are `select-character`,
-         *      `logout`, `recall`, `set-combat-mode`, `inventory`, `apply-equipment-set`, `auto-merge-container`,
-         *      `close-container`, `use-entity`, `use-item`, `request-appraisal`, `steer` (`move-to`/
-         *      `follow-path`/`approach`/`face-heading`/`face-entity`), `jump-to`, `cast-spell`, and
-         *      `vendor-trade`; other commands return `settled: false` immediately upon admission
-         *      (`outcome: null`).
-         */
-        WaitPolicy: {
-            /**
-             * Format: uint32
-             * @description Optional timeout in milliseconds when `until = "settled"` (capped at `30_000`). When
-             *      omitted, defaults to `25_000` for `recall` and teleport `cast-spell`s (whose channel /
-             *      portal transition can take ~16-19s) and `10_000` for all other commands.
-             */
-            timeoutMs?: number | null;
-            /** @default accepted */
-            until: components["schemas"]["WaitUntil"];
-        };
-        /** @enum {string} */
-        WaitUntil: "accepted" | "settled";
-        /** @description Jump-reachability summary attached to a `WalkableSurfaceView` when `checkJumpReachable: true`. */
-        WalkableSurfaceJumpView: {
-            /**
-             * Format: float
-             * @description Maximum body Z altitude reached along the simulated arc.
-             */
-            apexZ?: number | null;
-            /** @description Predicted touchdown surface position (when verified or a close miss was simulated). */
-            landedPosition?: components["schemas"]["WorldPosition"] | null;
-            /**
-             * Format: float
-             * @description Lowest verified jump power in `[0.001, 1.0]` when reachable.
-             */
-            power?: number | null;
-            /** @description `true` iff a collision-verified jump arc lands on this pad. */
-            reachable: boolean;
-            /** @description Structured reason when `reachable == false`. */
-            reason?: components["schemas"]["TargetedJumpUnreachableReason"] | null;
-        };
-        /** @description One clearance-verified walkable landing pad returned by `ApiPreviewRequest::WalkableSurfaces`. */
-        WalkableSurfaceView: {
-            /**
-             * Format: float
-             * @description Approximate planar (XY) area of the clustered pad in square meters.
-             */
-            area: number;
-            /** @description Maximum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
-            boundsMax: components["schemas"]["Vector3"];
-            /** @description Minimum AABB corner of the pad in `position.landblockId`'s landblock coordinate frame. */
-            boundsMin: components["schemas"]["Vector3"];
-            /** @description Jump reachability from `from` (or current pose), populated when `checkJumpReachable: true`. */
-            jump?: components["schemas"]["WalkableSurfaceJumpView"] | null;
-            /** @description Average unit upward surface normal (`normal.z >= 0.664`, ready for `jump-to`). */
-            normal: components["schemas"]["Vector3"];
-            /** @description Representative clearance-verified standing point on the pad (ready for `jump-to`). */
-            position: components["schemas"]["WorldPosition"];
-        };
-        /** @description Result of `ApiPreviewRequest::WalkableSurfaces`. */
-        WalkableSurfacesPreview: {
-            /** @description Clustered landing pads sorted by ascending 3D distance from `center`. */
-            surfaces: components["schemas"]["WalkableSurfaceView"][];
-            /** @description `true` when more valid pads were discovered than `limit`. */
-            truncated: boolean;
-        };
-        /** @description Active outdoor navigation waypoint in the frontend HUD (`GET /v1/hud/waypoint`, h3d only). */
-        WaypointView: {
-            /** @description Active outdoor waypoint, or `null` when no waypoint is set. */
-            waypoint?: components["schemas"]["HudWaypointView"] | null;
-        };
-        /** @description Decoded weapon combat stats (`EntityDetail.weaponProfile`). */
-        WeaponProfileView: {
-            /** Format: uint32 */
-            damage: number;
-            /** Format: double */
-            damageMod: number;
-            /**
-             * Format: uint32
-             * @description Raw `DamageType` bitmask from the server weapon profile.
-             */
-            damageType: number;
-            /** @description Decoded kebab-case `DamageType` flag names (e.g. `["fire"]`, `["slash", "pierce"]`, `["base"]`). */
-            damageTypes: string[];
-            /** Format: double */
-            damageVariance: number;
-            /** Format: double */
-            maxVelocity: number;
-            /** Format: uint32 */
-            maxVelocityEstimated: number;
-            /** Format: double */
-            weaponLength: number;
-            /** Format: double */
-            weaponOffense: number;
-            /**
-             * Format: uint32
-             * @description Numeric `SkillType` ID from the server weapon profile.
-             */
-            weaponSkill: number;
-            /** @description Decoded `SkillType` variant name matching `/v1/self/sheet` and appraisal (e.g. `"LightWeapons"`, `"MissileWeapons"`). */
-            weaponSkillName?: string | null;
-            /** Format: uint32 */
-            weaponTime: number;
-        };
-        WorldCellsQuery: {
-            /**
-             * Format: uint32
-             * @description Optional decimal landblock or EnvCell GUID; defaults to the player's current landblock.
-             * @default null
-             */
-            landblock: number | null;
-        };
-        /** @description Resident indoor cell-portal graph for a landblock (`GET /v1/world/cells`). */
-        WorldCellsView: {
-            /** @description All resident indoor cells in `landblockId` with their doorway portal connections. */
-            cells: components["schemas"]["CellTopologyView"][];
-            /** @description Local player's current indoor EnvCell GUID, or `null` when outdoors or in another landblock. */
-            currentCellId?: components["schemas"]["Guid"] | null;
-            /** @description True when the local player is currently outdoors. */
-            isOutdoor: boolean;
-            /** @description Normalized landblock owner GUID (`(id & 0xFFFF_0000) | 0xFFFF`). */
-            landblockId: components["schemas"]["Guid"];
-        };
-        /**
-         * @description Rotation-free Asheron's Call world point (`landblockId` + local `coords`).
-         *
-         *      Used by API surfaces where orientation has no meaning (e.g. ground ring centers and polyline
-         *      vertices). Indoors, `landblockId` is an EnvCell GUID (`0xXXXX0100..=0xXXXXFFFE`); outdoors, it
-         *      is an outdoor landblock/cell GUID.
-         */
-        WorldPoint: {
-            coords: components["schemas"]["Vector3"];
-            landblockId: components["schemas"]["Guid"];
-        };
-        WorldPosition: {
-            coords: components["schemas"]["Vector3"];
-            landblockId: components["schemas"]["Guid"];
-            /**
-             * @default {
-             *       "w": 1,
-             *       "x": 0,
-             *       "y": 0,
-             *       "z": 0
-             *     }
-             */
-            rotation: components["schemas"]["Quaternion"];
+            error?: string | null;
         };
         /** @description Client-to-server WebSocket message (`WS /v1/ws`). */
         WsClientFrame: {
             /** Format: uint64 */
             id: number;
+            query: components["schemas"]["ApiQuery"];
             /** @constant */
             kind: "query";
-            query: components["schemas"]["ApiQuery"];
         } | {
             /** Format: uint64 */
             id: number;
+            preview: components["schemas"]["ApiPreviewRequest"];
             /** @constant */
             kind: "preview";
-            preview: components["schemas"]["ApiPreviewRequest"];
         } | {
-            command: components["schemas"]["ApiCommand"];
             /** Format: uint64 */
             id: number;
-            /** @constant */
-            kind: "command";
+            command: components["schemas"]["ApiCommand"];
             /**
              * @default {
              *       "until": "accepted"
              *     }
              */
             wait: components["schemas"]["WaitPolicy"];
+            /** @constant */
+            kind: "command";
         } | {
             /** Format: uint64 */
             id: number;
+            /**
+             * @description Empty subscribes to all semantic topics.
+             * @default []
+             */
+            topics: components["schemas"]["ApiEventTopic"][];
+            /**
+             * Format: uint64
+             * @description Optional starting sequence cursor for catch-up replay from the ring buffer.
+             * @default null
+             */
+            since: number | null;
             /**
              * Format: uint8
              * @description Optional live throttled motion feed rate in Hz (1..=15); never stored in the ring buffer.
@@ -6907,29 +6812,153 @@ export interface components {
             includeMotionHz: number | null;
             /** @constant */
             kind: "subscribe";
+        };
+        /** @description Unified read query enum shared by WebSocket (`WS /v1/ws`) and V8 scripting (`op_query`). */
+        ApiQuery: {
+            /** @constant */
+            kind: "info";
+        } | {
+            /** @constant */
+            kind: "characters";
+        } | {
+            /** @constant */
+            kind: "self-state";
+        } | {
+            /** @constant */
+            kind: "character-sheet";
+        } | {
+            /** @constant */
+            kind: "enchantments";
+        } | {
+            /** @constant */
+            kind: "spellbook";
+        } | {
+            /** @constant */
+            kind: "recalls";
+        } | {
+            /** @constant */
+            kind: "character-options";
+        } | {
+            /** @constant */
+            kind: "component-targets";
+        } | {
+            /** @constant */
+            kind: "death-locations";
+        } | {
             /**
-             * Format: uint64
-             * @description Optional starting sequence cursor for catch-up replay from the ring buffer.
-             * @default null
+             * @default {
+             *       "maxDistance": null,
+             *       "category": null,
+             *       "name": null,
+             *       "wcid": null,
+             *       "container": null,
+             *       "limit": null,
+             *       "includeFacts": false,
+             *       "worldOnly": false
+             *     }
              */
-            since: number | null;
+            filter: components["schemas"]["EntityFilter"];
+            /** @constant */
+            kind: "entities";
+        } | {
+            guid: components["schemas"]["Guid"];
+            /** @default false */
+            includeProperties: boolean;
+            /** @constant */
+            kind: "entity-detail";
+        } | {
+            /** @constant */
+            kind: "inventory";
+        } | {
+            /** @constant */
+            kind: "equipment";
+        } | {
+            /** @constant */
+            kind: "combat";
+        } | {
+            /** @constant */
+            kind: "trade";
+        } | {
+            /** @constant */
+            kind: "vendor";
+        } | {
+            /** @constant */
+            kind: "housing";
+        } | {
+            /** @constant */
+            kind: "social";
+        } | {
+            /** @constant */
+            kind: "selection";
+        } | {
+            /** @constant */
+            kind: "waypoint";
+        } | {
+            /** @constant */
+            kind: "hud-markers";
+        } | {
+            /** @constant */
+            kind: "hud-status";
+        } | {
+            /** @constant */
+            kind: "hud-bars";
+        } | {
+            /** @constant */
+            kind: "hud-chat-rules";
+        } | {
+            /** @default null */
+            landblock: components["schemas"]["Guid"] | null;
+            /** @constant */
+            kind: "world-cells";
+        } | {
+            /** @description Case-insensitive spell name substring. */
+            search?: string | null;
+            /** @description Case-insensitive magic school substring. */
+            school?: string | null;
             /**
-             * @description Empty subscribes to all semantic topics.
-             * @default []
+             * @description Restrict results to spells known by the active character.
+             * @default false
              */
-            topics: components["schemas"]["ApiEventTopic"][];
+            known: boolean;
+            /**
+             * @description Restrict results to spells for which the active character currently carries all effective
+             *      formula components (accounting for foci, infused augmentations, and prismatic tapers).
+             * @default false
+             */
+            hasComponents: boolean;
+            /** @description Restrict results to these spell IDs. */
+            ids?: number[] | null;
+            /** @description Include the active character's effective formula. */
+            include?: components["schemas"]["SpellInclude"] | null;
+            /** @constant */
+            kind: "content-spells";
+        } | {
+            /** Format: uint32 */
+            id: number;
+            /** @default null */
+            include: components["schemas"]["SpellInclude"] | null;
+            /** @constant */
+            kind: "content-spell";
+        } | {
+            /** @default null */
+            search: string | null;
+            /** @constant */
+            kind: "content-spell-components";
+        } | {
+            /** @constant */
+            kind: "content-skills";
         };
         /** @description Server-to-client WebSocket message (`WS /v1/ws`). */
         WsServerFrame: {
             /** Format: uint64 */
             id: number;
+            result: unknown;
             /** @constant */
             kind: "response";
-            result: unknown;
         } | {
-            error: components["schemas"]["ApiError"];
             /** Format: uint64 */
             id: number;
+            error: components["schemas"]["ApiError"];
             /** @constant */
             kind: "error";
         } | {
@@ -6937,9 +6966,23 @@ export interface components {
             /** @constant */
             kind: "event";
         } | {
+            motion: components["schemas"]["MotionEventFrame"];
             /** @constant */
             kind: "motion";
-            motion: components["schemas"]["MotionEventFrame"];
+        };
+        /** @description Structured API error returned by `LiveApiEngine`, REST routes, WebSocket responses, and V8 ops. */
+        ApiError: {
+            code: components["schemas"]["ApiErrorCode"];
+            message: string;
+        };
+        /** @enum {string} */
+        ApiErrorCode: "forbidden_origin" | "forbidden_host" | "automation_paused" | "unsupported_capability" | "not_in_world" | "invalid_lifecycle_state" | "not_found" | "busy" | "invalid_request" | "timeout" | "runtime_unavailable" | "internal";
+        /** @description Opt-in live-only motion sample pushed over WebSocket when `includeMotionHz` is enabled. */
+        MotionEventFrame: {
+            guid: components["schemas"]["Guid"];
+            position: components["schemas"]["WorldPosition"];
+            /** Format: uint64 */
+            timestampMs: number;
         };
     };
     responses: never;

@@ -1,10 +1,5 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import {
-  buildIndoorCeilingProbeRay,
-  CHEST_RAY_Z_OFFSET_M,
-  computeCeilingOriginCapZ,
-  FEET_RAY_Z_OFFSET_M,
-} from "./combat-threats.js";
+import { CHEST_RAY_Z_OFFSET_M, FEET_RAY_Z_OFFSET_M } from "./combat-threats.js";
 import {
   IDENTITY_ROTATION,
   offsetOutdoorPosition,
@@ -17,6 +12,7 @@ import {
   isIndoorLandblock,
   landblockBlock,
   outdoorGlobalXY,
+  rayOriginPunchedOutOfCell,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -195,15 +191,18 @@ export async function findLoSCoverDestination(
 
   const stride = topAttackers.length;
   for (let i = 0; i < nearCandidates.length; i++) {
+    const candPos = nearCandidates[i]?.pos;
+    if (!candPos) continue;
     let allBlocked = true;
     for (let j = 0; j < stride; j++) {
-      if (!preview.results[i * stride + j]?.hit) {
+      const hit = preview.results[i * stride + j];
+      if (!hit?.hit || hit.uncovered || rayOriginPunchedOutOfCell(candPos, hit)) {
         allBlocked = false;
         break;
       }
     }
     if (allBlocked) {
-      return nearCandidates[i]?.pos ?? null;
+      return candPos;
     }
   }
   return null;
@@ -348,10 +347,14 @@ function buildStrafeBasis(
 }
 
 function raycastClearance(
-  hit: { hit?: boolean; distance?: number | null; uncovered?: boolean } | undefined,
+  hit:
+    | Pick<LiveApiSchemas["RaycastHitView"], "hit" | "distance" | "uncovered" | "resolvedOrigin">
+    | undefined,
   probeDist: number,
+  requestedFrom?: LiveApiSchemas["WorldPosition"],
 ): number {
   if (hit?.uncovered) return 0;
+  if (requestedFrom && rayOriginPunchedOutOfCell(requestedFrom, hit)) return 0;
   return hit?.hit ? (hit.distance ?? 0) : probeDist;
 }
 
@@ -397,14 +400,14 @@ export async function chooseClearStrafeDirection(
     };
   }
 
-  const rightClear = raycastClearance(preview.results[0], probeDist);
-  const leftClear = raycastClearance(preview.results[1], probeDist);
-  const backClear = raycastClearance(preview.results[2], probeDist);
+  const rightClear = raycastClearance(preview.results[0], probeDist, selfPos);
+  const leftClear = raycastClearance(preview.results[1], probeDist, selfPos);
+  const backClear = raycastClearance(preview.results[2], probeDist, selfPos);
   const backRightClear = preview.results[3]
-    ? raycastClearance(preview.results[3], probeDist)
+    ? raycastClearance(preview.results[3], probeDist, selfPos)
     : backClear;
   const backLeftClear = preview.results[4]
-    ? raycastClearance(preview.results[4], probeDist)
+    ? raycastClearance(preview.results[4], probeDist, selfPos)
     : backClear;
 
   const rightSafety = evaluateStrafeStepSafety(
@@ -543,27 +546,16 @@ export async function chooseSafeNoclipStrafeDestination(
     ),
   }));
 
-  const checkCeiling = isIndoorLandblock(selfPos.landblockId);
-  if (checkCeiling) {
-    wallRays.push(buildIndoorCeilingProbeRay(selfPos));
-  }
-
   const wallPreview = await ctx.client
     .preview({ kind: "raycast", includeDynamicDoors: true, rays: wallRays }, ctx.signal)
     .catch(() => null);
   if (wallPreview?.kind !== "raycast" || wallPreview.results.length < specs.length) {
     return { destination: null, nextSign: preferredSign, direction: null };
   }
-  if (checkCeiling) {
-    const ceilingCapZ = computeCeilingOriginCapZ(selfPos, wallPreview.results[specs.length]);
-    if (ceilingCapZ !== null && ceilingCapZ < selfPos.coords.z + CHEST_RAY_Z_OFFSET_M) {
-      return { destination: null, nextSign: preferredSign, direction: null };
-    }
-  }
 
   const surviving = specs
     .map((spec, idx) => {
-      const clearance = raycastClearance(wallPreview.results[idx], probeDist);
+      const clearance = raycastClearance(wallPreview.results[idx], probeDist, selfPos);
       const stepDist = Math.min(NOCLIP_MAX_STEP_M, clearance - NOCLIP_WALL_MARGIN_M);
       if (stepDist < NOCLIP_MIN_STEP_M) return null;
       const destination = offsetPosition(
@@ -635,11 +627,15 @@ export async function chooseSafeNoclipStrafeDestination(
   if (losPreview?.kind === "raycast" && losPreview.results.length >= ordered.length) {
     for (let i = 0; i < ordered.length; i++) {
       const losHit = losPreview.results[i];
-      if (losHit && !losHit.hit && !losHit.uncovered) {
-        const pick = ordered[i];
-        if (pick) {
-          return { destination: pick.destination, nextSign: pick.sign, direction: pick.direction };
-        }
+      const pick = ordered[i];
+      if (
+        pick &&
+        losHit &&
+        !losHit.hit &&
+        !losHit.uncovered &&
+        !rayOriginPunchedOutOfCell(pick.destination, losHit)
+      ) {
+        return { destination: pick.destination, nextSign: pick.sign, direction: pick.direction };
       }
     }
   }

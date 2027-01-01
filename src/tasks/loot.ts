@@ -25,11 +25,9 @@ import {
   navigateToEntity,
   PausedInterruptedError,
   parseNumberArg,
-  recordPack0Bypass,
   runSurvivalReflex,
   type SpellCatalogEntry,
   type SurvivalResources,
-  seedPack0Bypass,
   selectPickupContainerGuid,
   summarizeInventorySlots,
   type TaskContext,
@@ -651,23 +649,18 @@ async function pickupContainerItem(
     if (pickRes.accepted) {
       // Only sticky-exclude the rejected container once a fallback retry actually succeeds, so a
       // single bad item that fails everywhere never poisons Pack0.
-      if (retriedFallbackContainer && rejectedContainerGuid !== null) {
+      if (retriedFallbackContainer && rejectedContainerGuid !== null && excludedContainers) {
         const isPack0 =
           selfGuid !== null &&
           selfGuid !== undefined &&
           rejectedContainerGuid === toUint32(selfGuid);
-        if (isPack0 && latestFreshInv) {
-          recordPack0Bypass(ctx.state, latestFreshInv, selfGuid);
-        }
-        if (excludedContainers) {
-          const isFirstExclusion = !excludedContainers.has(rejectedContainerGuid);
-          excludedContainers.add(rejectedContainerGuid);
-          if (isFirstExclusion) {
-            ctx.beat?.(
-              "loot",
-              `Routing remaining pickups in this task around ${isPack0 ? "Pack0" : formatHexId(rejectedContainerGuid)} after save failure succeeded in side pack ${formatHexId(targetContainer ?? 0)}`,
-            );
-          }
+        const isFirstExclusion = !excludedContainers.has(rejectedContainerGuid);
+        excludedContainers.add(rejectedContainerGuid);
+        if (isFirstExclusion) {
+          ctx.beat?.(
+            "loot",
+            `Routing remaining pickups in this task around ${isPack0 ? "Pack0" : formatHexId(rejectedContainerGuid)} after save failure succeeded in side pack ${formatHexId(targetContainer ?? 0)}`,
+          );
         }
       }
       return {
@@ -797,13 +790,6 @@ export async function openAndLootWorldContainer(
   let remainingCount = 0;
   const questTimerSkipNames = new Set<string>();
   const excludedContainers = options?.excludedContainers ?? new Set<number>();
-  const seededBypass = seedPack0Bypass(ctx.state, inv, curSelf.guid, excludedContainers);
-  if (seededBypass) {
-    ctx.beat?.(
-      "loot",
-      `Bypassing Pack0 (using side packs) after prior save failure at ${seededBypass.failedAtUsed} (raw=${seededBypass.failedAtRaw})`,
-    );
-  }
   const attemptedGuids = new Set<number>();
   let latestPickupAt: number | undefined;
   let lastSelfCheckAt = Date.now();
@@ -1234,13 +1220,6 @@ async function runLootPass(
     initialInventory,
     self.guid,
   );
-  const seededBypass = seedPack0Bypass(ctx.state, initialInventory, self.guid, excludedContainers);
-  if (seededBypass) {
-    ctx.beat?.(
-      "loot",
-      `Bypassing Pack0 (using side packs) after prior save failure at ${seededBypass.failedAtUsed} (raw=${seededBypass.failedAtRaw})`,
-    );
-  }
   const initialSlotsWarning = formatInventorySlotsWarning(inventorySlots);
   if (initialSlotsWarning) {
     ctx.beat?.("loot", initialSlotsWarning);

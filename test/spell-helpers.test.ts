@@ -10,7 +10,13 @@ import {
   highestPowerPerCategory,
 } from "../src/sdk/spell-helpers.js";
 import buffTask, { selectCandidateBuffs } from "../src/tasks/buff.js";
-import { makeInventoryItem, makeSelfView, makeSpellDef, makeTaskContext } from "./helpers.js";
+import {
+  makeContainer,
+  makeInventoryItem,
+  makeSelfView,
+  makeSpellDef,
+  makeTaskContext,
+} from "./helpers.js";
 
 function makeSpell(
   id: number,
@@ -48,11 +54,10 @@ describe("spell-helpers", () => {
       openWorldContainer: 999,
       projectileSupply: { kind: "not-applicable" },
       containers: [
-        {
+        makeContainer({
           guid: 100,
           name: "Main Pack",
           itemCapacity: 102,
-          pendingItemCount: 0,
           items: [
             makeInventoryItem({
               guid: 1,
@@ -64,12 +69,11 @@ describe("spell-helpers", () => {
               useCapability: "unsupported",
             }),
           ],
-        },
-        {
+        }),
+        makeContainer({
           guid: 999,
           name: "Corpse",
           itemCapacity: 50,
-          pendingItemCount: 0,
           items: [
             makeInventoryItem({
               guid: 2,
@@ -81,7 +85,7 @@ describe("spell-helpers", () => {
               useCapability: "unsupported",
             }),
           ],
-        },
+        }),
       ],
     };
 

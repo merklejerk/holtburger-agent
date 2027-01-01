@@ -852,4 +852,75 @@ describe("session-log", () => {
     );
     expect(rec.getLastInboundBuffAt()).toBe(prevBuffAt);
   });
+
+  it("logs TUI navigationDetail (inVoid / unavailableOwner / candidatePosition) on navigation-finished stalls", () => {
+    const rootDir = createTempDir();
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "Netherclank",
+      now: () => 1_700_000_000_000,
+    });
+    const started = rec.startRecording({ label: "TUI Nav", keyframes: false });
+
+    rec.recordLiveApiEvent(
+      {
+        seq: 1,
+        timestampMs: 1_700_000_001_000,
+        topic: "movement",
+        event: {
+          kind: "navigation-finished",
+          finished: {
+            correlationId: 10,
+            outcome: "timed-out",
+            stuckDetail: null,
+            navigationDetail: {
+              inVoid: true,
+              unavailableOwner: null,
+              candidatePosition: {
+                landblockId: 0x8a0202d2,
+                coords: { x: 10.5, y: -2.5, z: -0.4 },
+                rotation: { w: 1, x: 0, y: 0, z: 0 },
+              },
+            },
+          },
+        },
+      },
+      null,
+    );
+    rec.recordLiveApiEvent(
+      {
+        seq: 2,
+        timestampMs: 1_700_000_002_000,
+        topic: "movement",
+        event: {
+          kind: "navigation-finished",
+          finished: {
+            correlationId: 11,
+            outcome: "stuck",
+            stuckDetail: null,
+            navigationDetail: {
+              inVoid: false,
+              unavailableOwner: 0x8a020288,
+              candidatePosition: null,
+            },
+          },
+        },
+      },
+      null,
+    );
+
+    rec.stopRecording();
+    const struggles = readJsonl(started.filePath).filter((e) => e.kind === "struggle");
+    expect(struggles).toHaveLength(2);
+    expect(struggles[0]?.summary).toContain("Navigation timed-out (in-void");
+    expect(struggles[0]?.details).toMatchObject({
+      reason: "in-void",
+      navigationDetail: { inVoid: true },
+    });
+    expect(struggles[1]?.summary).toContain("unavailable-owner 0x8A020288");
+    expect(struggles[1]?.details).toMatchObject({
+      reason: "unavailable-owner",
+      navigationDetail: { unavailableOwner: 0x8a020288 },
+    });
+  });
 });

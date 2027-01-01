@@ -15,6 +15,7 @@ import {
   findCrowdBlockers,
   findIndoorWalkableWaypoints,
   findReachableOutdoorGoalOffset,
+  formatNavigationStallDetail,
   jumpOffDropLip,
   makePathGoal,
   type NavWatchSpec,
@@ -719,7 +720,10 @@ async function handleDoorLeg(
           cellId: toUint32(afterPos?.landblockId ?? selfPos.landblockId),
           targetCellId: toUint32(doorEntity?.position?.landblockId ?? selfPos.landblockId),
           kind: approach.outcome === "timed-out" ? "timed-out" : "stuck",
-          detail: approach.stuckDetail?.reason ?? "door-approach-failed",
+          detail:
+            approach.stuckDetail?.reason ??
+            formatNavigationStallDetail(approach.navigationDetail) ??
+            "door-approach-failed",
           elapsedMs: Date.now() - approachStart,
         });
         if (++state.runtime.consecutiveStucks >= 2) {
@@ -1040,11 +1044,14 @@ async function handleSteerFailure(
   const isClosedDoor =
     steer.stuckDetail?.reason === "closed-door" && Boolean(steer.stuckDetail.blockingEntity);
   if (!isClosedDoor) {
+    const navDetailText = formatNavigationStallDetail(steer.navigationDetail);
     pushIncident(
       steer.outcome === "timed-out" ? "timed-out" : "stuck",
       steer.outcome === "timed-out"
-        ? `burst(${cursor.window.seg.length})`
-        : (steer.stuckDetail?.reason ?? "unknown"),
+        ? navDetailText
+          ? `burst(${cursor.window.seg.length}): ${navDetailText}`
+          : `burst(${cursor.window.seg.length})`
+        : (steer.stuckDetail?.reason ?? navDetailText ?? "unknown"),
       Date.now() - legStartMs,
     );
   }
@@ -1462,6 +1469,7 @@ async function executePathLeg(
       durationMs: steerElapsed,
       outcome: steer.outcome,
       ...(steer.stuckDetail?.reason ? { stuckReason: steer.stuckDetail.reason } : {}),
+      ...(steer.navigationDetail ? { navigationDetail: steer.navigationDetail } : {}),
       waypoints: cursor.window.seg.length,
     });
 
@@ -1871,6 +1879,14 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       }
       continue;
     }
+    const steerElapsed = Date.now() - segStartMs;
+    ctx.trace?.("steer-end", {
+      durationMs: steerElapsed,
+      outcome: steer.outcome,
+      ...(steer.stuckDetail?.reason ? { stuckReason: steer.stuckDetail.reason } : {}),
+      ...(steer.navigationDetail ? { navigationDetail: steer.navigationDetail } : {}),
+      waypoints: 1,
+    });
     if (steer.outcome === "teleported") {
       return teleportedResult(state);
     }
@@ -1933,7 +1949,10 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       cellId: toUint32(afterPos.landblockId),
       targetCellId: toUint32(activeTarget.landblockId),
       kind: steer.outcome === "timed-out" ? "timed-out" : "stuck",
-      detail: steer.stuckDetail?.reason ?? steer.outcome,
+      detail:
+        steer.stuckDetail?.reason ??
+        formatNavigationStallDetail(steer.navigationDetail) ??
+        steer.outcome,
       elapsedMs: Date.now() - segStartMs,
     });
     if (unbridgedVerticalHop || ++state.runtime.consecutiveStucks >= 2) {

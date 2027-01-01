@@ -35,16 +35,12 @@ export const HIGH_BURDEN_WARNING_THRESHOLD = 0.85;
 export const OVERBURDENED_THRESHOLD = 1.0;
 /** Vanilla EoR main pack (`Pack0`) item capacity excluding side container slots. */
 export const MAX_MAIN_PACK_SLOTS = 102;
-/** Maximum wearable/carried side pack count in Vanilla EoR (`Pack0` + 7 side packs). */
+/** Maximum wearable/carried side pack count in Vanilla EoR (`Pack0` + 7 side packs/foci). */
 export const MAX_SIDE_PACKS = 7;
-/** Spell Foci occupy a side-pack slot (RequiresBackpackSlot) in Vanilla EoR / ACE, while still counting toward Pack0's 102 non-container item cap empirically. */
-const SPELL_FOCUS_NAME_RE = /^Foci of (Shadow|Artifice|Enchantment|Strife|Verdancy)$/i;
 /** Free inventory slot count at or below which snapshot and loot warn about imminent bag full. */
 export const LOW_FREE_SLOTS_WARNING_THRESHOLD = 10;
 /** Loose `Pyreal` stack count at or above which snapshot and audits warn to compact into Trade Notes. */
 export const HIGH_PYREAL_STACKS_WARNING_THRESHOLD = 8;
-/** Character-scoped state namespace persisting confirmed `Pack0` bare save-failure bypass across tasks. */
-export const PACK0_BYPASS_STATE_NAMESPACE = "pack0-bypass";
 /** Minimum carried stack count for active spell components (scarabs / prismatic tapers) before warning. */
 export const LOW_SPELL_COMPONENT_THRESHOLD = 5;
 const TRACKED_SPELL_COMPONENT_RE = /\b(scarab|prismatic taper)$/i;
@@ -74,15 +70,13 @@ interface ContainerSlotUsage {
   used: number;
   capacity: number;
   free: number;
-  spellFocusCount: number;
+  usedPackSlots: number;
 }
 
 /**
- * Compute slot usage for a single carried container.
- * In `Pack0`, side containers (`category === "container"`) occupy pack slots rather than item
- * slots, whereas Spell Foci are counted both in `sidePackCount` (`RequiresBackpackSlot: true`)
- * and in `Pack0.used` to match live ACE / `holtburger-cli` enforcement (`100` regular + `2` Foci
- * = `102/102` full).
+ * Compute slot usage for a single carried container directly from server-classified v3.2.0
+ * `usedItemSlots` / `usedPackSlots` (which already include pending unmaterialized items and
+ * classify Spell Foci under `usedPackSlots` rather than `usedItemSlots`).
  */
 function containerSlotUsage(
   container: InventoryLike["containers"][number],
@@ -97,16 +91,9 @@ function containerSlotUsage(
         ? MAX_MAIN_PACK_SLOTS
         : null;
   if (capacity === null) return null;
-  const spellFocusCount = isMainPack
-    ? container.items.filter((i) => SPELL_FOCUS_NAME_RE.test(i.name)).length
-    : 0;
-  const usedItems = container.items.filter((i) => !isMainPack || i.category !== "container").length;
-  const pending =
-    typeof container.pendingItemCount === "number" && container.pendingItemCount > 0
-      ? container.pendingItemCount
-      : 0;
-  const used = usedItems + pending;
-  return { used, capacity, free: Math.max(0, capacity - used), spellFocusCount };
+  const used = Math.max(0, container.usedItemSlots);
+  const usedPackSlots = Math.max(0, container.usedPackSlots);
+  return { used, capacity, free: Math.max(0, capacity - used), usedPackSlots };
 }
 
 /**
@@ -128,7 +115,8 @@ export function summarizeInventorySlots(
   let totalUsed = 0;
   let totalCapacity = 0;
   let totalFree = 0;
-  let spellFocusCount = 0;
+  let mainPackUsedPackSlots: number | null = null;
+  let fallbackUsedPackSlots: number | null = null;
 
   for (const container of inventory.containers) {
     const cGuid = toUint32(container.guid);
@@ -136,7 +124,15 @@ export function summarizeInventorySlots(
     const isMainPack = selfU32 !== null && cGuid === selfU32;
     const usage = containerSlotUsage(container, isMainPack);
     if (!usage) continue;
-    spellFocusCount += usage.spellFocusCount;
+    if (isMainPack) {
+      mainPackUsedPackSlots = usage.usedPackSlots;
+    } else if (
+      fallbackUsedPackSlots === null &&
+      typeof container.packCapacity === "number" &&
+      container.packCapacity > 0
+    ) {
+      fallbackUsedPackSlots = usage.usedPackSlots;
+    }
     bags.push({
       guid: formatHexId(cGuid),
       name: isMainPack ? "Pack0" : container.name || formatHexId(cGuid),
@@ -150,7 +146,8 @@ export function summarizeInventorySlots(
   }
 
   if (bags.length === 0) return null;
-  const sidePackCount = Math.max(0, bags.length - 1) + spellFocusCount;
+  const sidePackCount =
+    mainPackUsedPackSlots ?? fallbackUsedPackSlots ?? Math.max(0, bags.length - 1);
   return { used: totalUsed, capacity: totalCapacity, free: totalFree, sidePackCount, bags };
 }
 
@@ -200,9 +197,9 @@ export function selectPickupContainerGuid(
 }
 
 /**
- * Shallow-clone an inventory view with `pendingItemCount + 1` on the target container (or `Pack0`
- * when `targetContainer === null`) so multi-item loot loops spill across side packs accurately
- * without adding extra `getInventory()` round-trips on the golden path.
+ * Shallow-clone an inventory view with `usedItemSlots + 1` and `pendingItemCount + 1` on the
+ * target container (or `Pack0` when `targetContainer === null`) so multi-item loot loops spill
+ * across side packs accurately without adding extra `getInventory()` round-trips on the golden path.
  */
 export function applyOptimisticPickup<T extends InventoryLike>(
   inventory: T,
@@ -224,89 +221,13 @@ export function applyOptimisticPickup<T extends InventoryLike>(
       typeof container.pendingItemCount === "number" && container.pendingItemCount > 0
         ? container.pendingItemCount
         : 0;
-    return { ...container, pendingItemCount: pending + 1 };
+    return {
+      ...container,
+      usedItemSlots: Math.max(0, container.usedItemSlots) + 1,
+      pendingItemCount: pending + 1,
+    };
   });
   return changed ? { ...inventory, containers } : inventory;
-}
-
-/** Character-scoped record marking that `Pack0` rejected `container: null` with a bare save failure while a side-pack retry succeeded. */
-export interface Pack0BypassRecord {
-  failedAtUsed: number;
-  failedAtRaw: number;
-  recordedAt: number;
-}
-
-/** Read `Pack0`'s counted non-container usage and raw `items.length` from an inventory view. */
-function readPack0Counts(
-  inventory: InventoryLike | null | undefined,
-  selfGuid?: number | null,
-): { used: number; raw: number } | null {
-  if (!inventory || selfGuid === null || selfGuid === undefined) return null;
-  const selfU32 = toUint32(selfGuid);
-  const pack0 = inventory.containers.find((c) => toUint32(c.guid) === selfU32);
-  if (!pack0) return null;
-  const usage = containerSlotUsage(pack0, true);
-  if (!usage) return null;
-  return { used: usage.used, raw: pack0.items.length };
-}
-
-/**
- * Persist a character-scoped `Pack0` save-failure bypass so subsequent tasks route pickups
- * straight to side packs until `Pack0` frees space below the failing counts.
- */
-export function recordPack0Bypass(
-  state: StateStore | null | undefined,
-  inventory: InventoryLike | null | undefined,
-  selfGuid?: number | null,
-  nowMs = Date.now(),
-): Pack0BypassRecord | null {
-  if (!state?.hasScope("character")) return null;
-  const counts = readPack0Counts(inventory, selfGuid);
-  if (!counts) return null;
-  const record: Pack0BypassRecord = {
-    failedAtUsed: counts.used,
-    failedAtRaw: counts.raw,
-    recordedAt: nowMs,
-  };
-  state.set<Pack0BypassRecord>("character", PACK0_BYPASS_STATE_NAMESPACE, record);
-  return record;
-}
-
-/**
- * Seed `excludedContainers` with `selfGuid` when a persisted `Pack0` save-failure bypass is
- * still valid at the current `Pack0` occupancy. Auto-clears the stored record once `Pack0`
- * drops below either `failedAtUsed` or `failedAtRaw`.
- */
-export function seedPack0Bypass(
-  state: StateStore | null | undefined,
-  inventory: InventoryLike | null | undefined,
-  selfGuid: number | null | undefined,
-  excludedContainers: Set<number>,
-): Pack0BypassRecord | null {
-  if (!state?.hasScope("character") || selfGuid === null || selfGuid === undefined) return null;
-  const selfU32 = toUint32(selfGuid);
-  if (excludedContainers.has(selfU32)) return null;
-  let record: Pack0BypassRecord | null = null;
-  try {
-    record = state.get<Pack0BypassRecord>("character", PACK0_BYPASS_STATE_NAMESPACE);
-  } catch {
-    return null;
-  }
-  if (
-    !record ||
-    typeof record.failedAtUsed !== "number" ||
-    typeof record.failedAtRaw !== "number"
-  ) {
-    return null;
-  }
-  const counts = readPack0Counts(inventory, selfGuid);
-  if (!counts) return null;
-  if (counts.used < record.failedAtUsed || counts.raw < record.failedAtRaw) {
-    state.delete("character", PACK0_BYPASS_STATE_NAMESPACE);
-    return null;
-  }
-  excludedContainers.add(selfU32);
-  return record;
 }
 
 /** Format a compact per-bag slot breakdown (e.g. `Pack0 104/102, Pack 1 24/24`). */

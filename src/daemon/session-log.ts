@@ -23,6 +23,10 @@ import {
   topTargetCounts,
   ZERO_OUTCOME_CAST_WINDOW_MS,
 } from "../sdk/combat-outcomes.js";
+import {
+  classifyNavigationFailureReason,
+  formatNavigationStallDetail,
+} from "../sdk/nav-primitives.js";
 import { formatHexId, landblockBlock } from "../sdk/spatial.js";
 
 /** Allowed categories for behind-the-scenes Brain notes logged to the session timeline. */
@@ -1237,15 +1241,25 @@ export class SessionRecorder {
       case "navigation-finished": {
         const fin = event.finished;
         if (fin.outcome === "stuck" || fin.outcome === "timed-out") {
-          const reason = fin.stuckDetail?.reason ?? fin.outcome;
+          const reason = classifyNavigationFailureReason(
+            fin.stuckDetail,
+            fin.navigationDetail,
+            fin.outcome,
+          );
+          const summaryDetail =
+            fin.stuckDetail?.reason ??
+            formatNavigationStallDetail(fin.navigationDetail) ??
+            fin.outcome;
           this.append({
             ...this.stamp(),
             kind: "struggle",
             category: "nav",
-            summary: `Navigation ${fin.outcome} (${reason})`,
+            summary: `Navigation ${fin.outcome} (${summaryDetail})`,
             details: {
               outcome: fin.outcome,
+              reason,
               stuckDetail: fin.stuckDetail ?? null,
+              navigationDetail: fin.navigationDetail ?? null,
               landblockId: self?.landblockId ?? null,
             },
           });

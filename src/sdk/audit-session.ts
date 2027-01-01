@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { type CombatOutcomesSummary, summarizeCombatOutcomes } from "./combat-outcomes.js";
 import { isSummonRejectNotice } from "./loadout.js";
+import { classifyNavigationFailureReason } from "./nav-primitives.js";
 
 /** Anomaly repeat count in a window that recommends waking SRE. */
 export const SRE_ANOMALY_SPIKE_THRESHOLD = 3;
@@ -486,8 +487,15 @@ export function buildSessionDigest(
         }
       } else if (category === "nav") {
         const stuckDetail = details?.stuckDetail as { reason?: unknown } | undefined;
-        const navReason =
-          typeof stuckDetail?.reason === "string" ? stuckDetail.reason : "nav-stuck";
+        const navigationDetail = details?.navigationDetail as
+          | { inVoid?: unknown; unavailableOwner?: unknown }
+          | undefined;
+        const navFallback = details?.outcome === "timed-out" ? "timed-out" : "nav-stuck";
+        const navReason = classifyNavigationFailureReason(
+          stuckDetail,
+          navigationDetail,
+          navFallback,
+        );
         // Normal unlocked doors terminate steer bursts with `closed-door` before `nav.ts` opens
         // them cleanly; real door failures escalate as `locked-door`/`lever-locked-door`.
         if (navReason !== "closed-door") {
@@ -612,16 +620,19 @@ export function buildSessionDigest(
                 kind?: unknown;
                 outcome?: unknown;
                 stuckDetail?: { reason?: unknown } | null;
+                navigationDetail?: { inVoid?: unknown; unavailableOwner?: unknown } | null;
               })
             : null;
         if (
           outcome?.kind === "navigation" &&
           (outcome.outcome === "stuck" || outcome.outcome === "timed-out")
         ) {
-          const cliReason =
-            typeof outcome.stuckDetail?.reason === "string"
-              ? outcome.stuckDetail.reason
-              : outcome.outcome;
+          const cliFallback = outcome.outcome === "timed-out" ? "timed-out" : "nav-stuck";
+          const cliReason = classifyNavigationFailureReason(
+            outcome.stuckDetail,
+            outcome.navigationDetail,
+            cliFallback,
+          );
           let matched = false;
           for (let i = pendingNavStruggles.length - 1; i >= 0; i--) {
             const cand = pendingNavStruggles[i];

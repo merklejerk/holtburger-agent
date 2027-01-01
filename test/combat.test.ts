@@ -1203,7 +1203,7 @@ describe("dynamic combat positioning", () => {
     const secondCall = preview.mock.calls[1]?.[0];
     expect(secondCall?.kind).toBe("raycast");
     expect(secondCall?.rays).toHaveLength(1);
-    expect(secondCall?.rays[0]?.from?.coords.z).toBeCloseTo(5.55, 2);
+    expect(secondCall?.rays[0]?.from).toBeNull();
     expect(secondCall?.rays[0]?.to?.coords.z).toBeCloseTo(1.95, 2);
   });
 });
@@ -6118,7 +6118,7 @@ describe("magic combat, noclip positioning, and recovery", () => {
     }
   });
 
-  it("re-verifies indoor LoS below penetrated ceilings (0xDA740102 z=19.74, ceiling=20.8) and blocks noclip strafe above slab", async () => {
+  it("trusts v3.2.0 from:null ceiling clamping in one raycast pass and rejects explicit rays whose resolvedOrigin punched out of cell", async () => {
     const floatingPos = makeWorldPos(0xda740102, 179.91, 59.7, 19.74);
     const upperFloorGlad = makeEntity({
       guid: 0x81155e16,
@@ -6131,42 +6131,27 @@ describe("magic combat, noclip positioning, and recovery", () => {
       position: makeWorldPos(0xda740102, 183.0, 59.7, 18.0),
     });
 
-    let call = 0;
-    const losPreview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
-      call += 1;
-      if (call === 1 && req.kind === "raycast") {
-        // Pass 1: both target rays falsely clear (from: null starts at 20.94 > 20.8 ceiling);
-        // appended upward probe hits ceiling slab at z=20.8 (normal.z = -1).
-        return {
-          kind: "raycast" as const,
-          results: [
-            { hit: false, distance: null, position: null, normal: null, uncovered: false },
-            { hit: false, distance: null, position: null, normal: null, uncovered: false },
-            {
-              hit: true,
-              distance: 0.96,
-              position: makeWorldPos(0xda740102, 179.91, 59.7, 20.8),
-              normal: { x: 0, y: 0, z: -1 },
-              uncovered: false,
-            },
-          ],
-        };
-      }
-      // Recheck from clamped origin (20.65): upper-floor mob hits ceiling, same-floor mob clears.
-      return {
-        kind: "raycast" as const,
-        results: [
-          {
-            hit: true,
-            distance: 0.26,
-            position: makeWorldPos(0xda740102, 179.8, 59.5, 20.8),
-            normal: { x: 0, y: 0, z: -1 },
-            uncovered: false,
-          },
-          { hit: false, distance: null, position: null, normal: null, uncovered: false },
-        ],
-      };
-    });
+    const losPreview = vi.fn(async () => ({
+      kind: "raycast" as const,
+      results: [
+        {
+          hit: true,
+          distance: 0.26,
+          position: makeWorldPos(0xda740102, 179.8, 59.5, 20.8),
+          normal: { x: 0, y: 0, z: -1 },
+          uncovered: false,
+          resolvedOrigin: makeWorldPos(0xda740102, 179.91, 59.7, 20.75),
+        },
+        {
+          hit: false,
+          distance: null,
+          position: null,
+          normal: null,
+          uncovered: false,
+          resolvedOrigin: makeWorldPos(0xda740102, 179.91, 59.7, 20.75),
+        },
+      ],
+    }));
     const losCtx = makeTaskContext({
       profile: DEFAULT_NOCLIP_PROFILE,
       client: { preview: losPreview },
@@ -6179,33 +6164,20 @@ describe("magic combat, noclip positioning, and recovery", () => {
     );
     expect(losMap.get(upperFloorGlad.guid)).toBe(false);
     expect(losMap.get(sameFloorMob.guid)).toBe(true);
-    expect(losPreview).toHaveBeenCalledTimes(2);
-    const recheckReq = (
-      losPreview.mock.calls[1] as unknown as [LiveApiSchemas["ApiPreviewRequest"]]
-    )[0];
-    expect(recheckReq.kind).toBe("raycast");
-    if (recheckReq.kind === "raycast") {
-      expect(recheckReq.rays[0]?.from?.coords.z).toBeCloseTo(20.65, 2);
-      expect(recheckReq.rays[1]?.from?.coords.z).toBeCloseTo(20.65, 2);
-    }
+    // Single pass: v3.2.0 auto-clamps `from: null` and confirmed ceiling hits (`normal.z < -0.5`) skip ramp fallback.
+    expect(losPreview).toHaveBeenCalledTimes(1);
 
-    // Noclip strafe must bail out (null) when ceiling probe shows chest rays start above slab.
+    // Noclip strafe wall feelers reject explicit chest rays when `resolvedOrigin` punched into another cell.
+    const punchedOrigin = makeWorldPos(0xda740104, 179.91, 59.7, 20.94);
     const strafeCtx = makeTaskContext({
       profile: DEFAULT_NOCLIP_PROFILE,
       client: {
         preview: vi.fn(async () => ({
           kind: "raycast" as const,
           results: [
-            { hit: false, uncovered: false },
-            { hit: false, uncovered: false },
-            { hit: false, uncovered: false },
-            {
-              hit: true,
-              distance: 0.96,
-              position: makeWorldPos(0xda740102, 179.91, 59.7, 20.8),
-              normal: { x: 0, y: 0, z: -1 },
-              uncovered: false,
-            },
+            { hit: false, uncovered: false, resolvedOrigin: punchedOrigin },
+            { hit: false, uncovered: false, resolvedOrigin: punchedOrigin },
+            { hit: false, uncovered: false, resolvedOrigin: punchedOrigin },
           ],
         })),
       },
@@ -6217,6 +6189,39 @@ describe("magic combat, noclip positioning, and recovery", () => {
       1,
     );
     expect(strafeRes.destination).toBeNull();
+
+    // Candidate LoS check rejects hypothetical spots whose explicit `+1.2m` origin punched into another cell.
+    const losPunchCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi
+          .fn()
+          .mockResolvedValueOnce({
+            kind: "raycast" as const,
+            results: [
+              { hit: false, uncovered: false },
+              { hit: false, uncovered: false },
+              { hit: false, uncovered: false },
+            ],
+          })
+          .mockResolvedValueOnce({
+            kind: "raycast" as const,
+            results: [
+              { hit: false, uncovered: false, resolvedOrigin: punchedOrigin },
+              { hit: false, uncovered: false },
+              { hit: false, uncovered: false },
+            ],
+          }),
+      },
+    });
+    const losPunchRes = await chooseSafeNoclipStrafeDestination(
+      losPunchCtx,
+      makeWorldPos(0xda740102, 180, 60, 18),
+      sameFloorMob.position,
+      1,
+    );
+    // Preferred right candidate punched out of cell -> selects left candidate instead.
+    expect(losPunchRes.direction).toBe("left");
   });
 
   it("recovers floating-grounded indoor poses (airborne=false, feet 1.74m above floor) via connected walkable neighbor", async () => {
@@ -6448,10 +6453,10 @@ describe("magic combat, noclip positioning, and recovery", () => {
               results: Array.from({ length: n }, () => ({ hit: true, distance: 0.2 })),
             };
           }
-          // Retry tick (after NO_PROGRESS_FAILED_RETRY_MS): walls are clear while target LoS rays
-          // (n=3 after the first wall probe on this tick) report blocked -> fallback `requireTargetLos: false` moves.
+          // Retry tick (after NO_PROGRESS_FAILED_RETRY_MS): walls are clear while candidate LoS
+          // rays (second 3-ray batch on the retry tick) report blocked -> `losPreference: "prefer"` moves.
           const isLoSCheck = n === 3 && steerAttempts.length > 0;
-          if (fakeNow > zeroOutcomeTickNow) {
+          if (fakeNow > zeroOutcomeTickNow && n === 3) {
             steerAttempts.push(fakeNow);
           }
           return {
