@@ -1,5 +1,10 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { CHEST_RAY_Z_OFFSET_M } from "./combat-threats.js";
+import {
+  buildIndoorCeilingProbeRay,
+  CHEST_RAY_Z_OFFSET_M,
+  computeCeilingOriginCapZ,
+  FEET_RAY_Z_OFFSET_M,
+} from "./combat-threats.js";
 import {
   IDENTITY_ROTATION,
   offsetOutdoorPosition,
@@ -10,6 +15,8 @@ import {
   distance2d,
   forwardUnit2d,
   isIndoorLandblock,
+  landblockBlock,
+  outdoorGlobalXY,
   toUint32,
   worldDistance,
 } from "./spatial.js";
@@ -19,6 +26,12 @@ import type { TaskContext } from "./task-runtime.js";
 const MIN_STRAFE_CLEARANCE_M = 4.0;
 const MIN_BACKPEDAL_CLEARANCE_M = 3.5;
 const STRAFE_PROBE_DIST_M = 5.5;
+/** Wall standoff margin (m) kept inside a raycast hit when computing a noclip-safe step point. */
+export const NOCLIP_WALL_MARGIN_M = 1.5;
+/** Maximum single step distance (m) for noclip combat repositioning. */
+export const NOCLIP_MAX_STEP_M = 4.0;
+/** Minimum useful step distance (m) before a noclip strafe/backpedal is treated as blocked. */
+export const NOCLIP_MIN_STEP_M = 1.0;
 /** Aggro buffer around unaggroed hostiles that kiting avoids stepping closer into. */
 export const UNAGGROED_ADD_BUFFER_M = 22;
 /** Distance from fight anchor beyond which kiting bends back toward cleared ground instead of drifting further out. */
@@ -196,6 +209,28 @@ export async function findLoSCoverDestination(
   return null;
 }
 
+/** Horizontal delta `(to - from)` handling outdoor sub-cells and 192m landblock borders cleanly. */
+function relativeDelta2d(
+  from: LiveApiSchemas["WorldPosition"],
+  to: LiveApiSchemas["WorldPosition"],
+): { dx: number; dy: number } | null {
+  const fromIndoor = isIndoorLandblock(from.landblockId);
+  const toIndoor = isIndoorLandblock(to.landblockId);
+  if (!fromIndoor && !toIndoor) {
+    const a = outdoorGlobalXY(from);
+    const b = outdoorGlobalXY(to);
+    return { dx: b.x - a.x, dy: b.y - a.y };
+  }
+  if (
+    fromIndoor &&
+    toIndoor &&
+    landblockBlock(from.landblockId) !== landblockBlock(to.landblockId)
+  ) {
+    return null;
+  }
+  return { dx: to.coords.x - from.coords.x, dy: to.coords.y - from.coords.y };
+}
+
 /**
  * Build a smooth `<= 25 deg`-per-step curved orbit polyline around `targetPos` so `h3d`'s
  * `follow-path` (`<= 35 deg` continuous-turn threshold) runs tight circles without pivoting.
@@ -207,8 +242,9 @@ export function buildCurvedOrbitArc(
   desiredRadius = 13.0,
   steps = 5,
 ): LiveApiSchemas["WorldPosition"][] {
-  const dx = selfPos.coords.x - targetPos.coords.x;
-  const dy = selfPos.coords.y - targetPos.coords.y;
+  const rel = relativeDelta2d(targetPos, selfPos);
+  const dx = rel ? rel.dx : selfPos.coords.x - targetPos.coords.x;
+  const dy = rel ? rel.dy : selfPos.coords.y - targetPos.coords.y;
   const startRadius = Math.max(3.0, Math.hypot(dx, dy));
   const startAngle = Math.atan2(dy, dx);
   const stepAngle = 0.38 * orbitSign; // ~21.8 deg per segment (well within h3d's 35 deg curve limit)
@@ -219,21 +255,18 @@ export function buildCurvedOrbitArc(
     const t = i / steps;
     const r = startRadius + (desiredRadius - startRadius) * t;
     const angle = startAngle + stepAngle * i;
-    const wx = targetPos.coords.x + Math.cos(angle) * r;
-    const wy = targetPos.coords.y + Math.sin(angle) * r;
+    const stepDx = Math.cos(angle) * r - dx;
+    const stepDy = Math.sin(angle) * r - dy;
     if (outdoor) {
-      waypoints.push(
-        offsetOutdoorPosition(
-          selfPos,
-          wx - selfPos.coords.x,
-          wy - selfPos.coords.y,
-          selfPos.coords.z,
-        ),
-      );
+      waypoints.push(offsetOutdoorPosition(selfPos, stepDx, stepDy, selfPos.coords.z));
     } else {
       waypoints.push({
         landblockId: toUint32(selfPos.landblockId),
-        coords: { x: wx, y: wy, z: selfPos.coords.z },
+        coords: {
+          x: selfPos.coords.x + stepDx,
+          y: selfPos.coords.y + stepDy,
+          z: selfPos.coords.z,
+        },
         rotation: IDENTITY_ROTATION,
       });
     }
@@ -288,6 +321,40 @@ function evaluateStrafeStepSafety(
   return { entersAddBubble, anchorDriftDelta, pastAnchorLeash };
 }
 
+/** Build right-handed Z-up strafe basis vectors relative to `selfPos -> targetPos`. */
+function buildStrafeBasis(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  targetPos: LiveApiSchemas["WorldPosition"],
+) {
+  const rel = relativeDelta2d(selfPos, targetPos);
+  let fx = rel ? rel.dx : targetPos.coords.x - selfPos.coords.x;
+  let fy = rel ? rel.dy : targetPos.coords.y - selfPos.coords.y;
+  const len = Math.hypot(fx, fy);
+  if (len < 0.05) {
+    fx = 1;
+    fy = 0;
+  } else {
+    fx /= len;
+    fy /= len;
+  }
+  const invSqrt2 = Math.SQRT1_2;
+  return {
+    right: { x: fy, y: -fx },
+    left: { x: -fy, y: fx },
+    back: { x: -fx, y: -fy },
+    backRight: { x: (fy - fx) * invSqrt2, y: (-fx - fy) * invSqrt2 },
+    backLeft: { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 },
+  };
+}
+
+function raycastClearance(
+  hit: { hit?: boolean; distance?: number | null; uncovered?: boolean } | undefined,
+  probeDist: number,
+): number {
+  if (hit?.uncovered) return 0;
+  return hit?.hit ? (hit.distance ?? 0) : probeDist;
+}
+
 /**
  * Probe lateral & backpedal clearance around `selfPos` via 5 horizontal raycasts, then choose
  * a safe circle-strafe direction that avoids walls, unaggroed add bubbles, and unbounded drift.
@@ -300,25 +367,8 @@ export async function chooseClearStrafeDirection(
   probeDist = STRAFE_PROBE_DIST_M,
   avoidance?: StrafeAvoidanceContext,
 ): Promise<{ lateral: "right" | "left" | null; canBackpedal: boolean; nextSign: 1 | -1 }> {
-  let fx = targetPos.coords.x - selfPos.coords.x;
-  let fy = targetPos.coords.y - selfPos.coords.y;
-  const len = Math.hypot(fx, fy);
-  if (len < 0.05) {
-    fx = 1;
-    fy = 0;
-  } else {
-    fx /= len;
-    fy /= len;
-  }
-
-  // Right-handed Z-up: right = (fy, -fx), left = (-fy, fx), back = (-fx, -fy), plus back diagonals.
-  const invSqrt2 = Math.SQRT1_2;
-  const dirRight = { x: fy, y: -fx };
-  const dirLeft = { x: -fy, y: fx };
-  const dirBack = { x: -fx, y: -fy };
-  const dirBackRight = { x: (fy - fx) * invSqrt2, y: (-fx - fy) * invSqrt2 };
-  const dirBackLeft = { x: (-fy - fx) * invSqrt2, y: (fx - fy) * invSqrt2 };
-  const dirs = [dirRight, dirLeft, dirBack, dirBackRight, dirBackLeft] as const;
+  const basis = buildStrafeBasis(selfPos, targetPos);
+  const dirs = [basis.right, basis.left, basis.back, basis.backRight, basis.backLeft] as const;
   const makeStepPos = (dx: number, dy: number, zOffset: number): LiveApiSchemas["WorldPosition"] =>
     offsetPosition(selfPos, dx * probeDist, dy * probeDist, selfPos.coords.z + zOffset);
 
@@ -347,38 +397,39 @@ export async function chooseClearStrafeDirection(
     };
   }
 
-  const clearance = (hit: { hit?: boolean; distance?: number | null } | undefined): number =>
-    hit?.hit ? (hit.distance ?? 0) : probeDist;
-
-  const rightClear = clearance(preview.results[0]);
-  const leftClear = clearance(preview.results[1]);
-  const backClear = clearance(preview.results[2]);
-  const backRightClear = preview.results[3] ? clearance(preview.results[3]) : backClear;
-  const backLeftClear = preview.results[4] ? clearance(preview.results[4]) : backClear;
+  const rightClear = raycastClearance(preview.results[0], probeDist);
+  const leftClear = raycastClearance(preview.results[1], probeDist);
+  const backClear = raycastClearance(preview.results[2], probeDist);
+  const backRightClear = preview.results[3]
+    ? raycastClearance(preview.results[3], probeDist)
+    : backClear;
+  const backLeftClear = preview.results[4]
+    ? raycastClearance(preview.results[4], probeDist)
+    : backClear;
 
   const rightSafety = evaluateStrafeStepSafety(
     selfPos,
-    makeStepPos(dirRight.x, dirRight.y, 0),
+    makeStepPos(basis.right.x, basis.right.y, 0),
     avoidance,
   );
   const leftSafety = evaluateStrafeStepSafety(
     selfPos,
-    makeStepPos(dirLeft.x, dirLeft.y, 0),
+    makeStepPos(basis.left.x, basis.left.y, 0),
     avoidance,
   );
   const backSafety = evaluateStrafeStepSafety(
     selfPos,
-    makeStepPos(dirBack.x, dirBack.y, 0),
+    makeStepPos(basis.back.x, basis.back.y, 0),
     avoidance,
   );
   const backRightSafety = evaluateStrafeStepSafety(
     selfPos,
-    makeStepPos(dirBackRight.x, dirBackRight.y, 0),
+    makeStepPos(basis.backRight.x, basis.backRight.y, 0),
     avoidance,
   );
   const backLeftSafety = evaluateStrafeStepSafety(
     selfPos,
-    makeStepPos(dirBackLeft.x, dirBackLeft.y, 0),
+    makeStepPos(basis.backLeft.x, basis.backLeft.y, 0),
     avoidance,
   );
 
@@ -429,6 +480,354 @@ export async function chooseClearStrafeDirection(
     canBackpedal: backBaseOk,
     nextSign: preferredSign,
   };
+}
+
+export interface SafeNoclipStrafeOptions {
+  probeDist?: number;
+  allowBackpedal?: boolean;
+  requireTargetLos?: boolean;
+  /** Target-LoS policy: `"require"` rejects blocked steps, `"prefer"` falls back to best wall-clear step without a second wall probe, `"ignore"` skips target-LoS rays. */
+  losPreference?: "require" | "prefer" | "ignore";
+  avoidance?: StrafeAvoidanceContext;
+}
+
+export interface SafeNoclipStrafeResult {
+  /** Bounded, raycast-clear `move-to` destination preserving target LoS, or `null` if blocked. */
+  destination: LiveApiSchemas["WorldPosition"] | null;
+  nextSign: 1 | -1;
+  direction: "right" | "left" | "back" | null;
+}
+
+/**
+ * Compute a wall-bounded, LoS-preserving `move-to` destination for noclip clients (`movement === "noclip"`).
+ * Only ever walks along an explicitly raycasted cardinal ray stopped `NOCLIP_WALL_MARGIN_M` short
+ * of any hit, and rejects destinations that break chest-height LoS to `targetPos`.
+ */
+export async function chooseSafeNoclipStrafeDestination(
+  ctx: TaskContext,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  targetPos: LiveApiSchemas["WorldPosition"],
+  preferredSign: 1 | -1,
+  options?: SafeNoclipStrafeOptions,
+): Promise<SafeNoclipStrafeResult> {
+  const probeDist = options?.probeDist ?? STRAFE_PROBE_DIST_M;
+  const allowBackpedal = options?.allowBackpedal !== false;
+  const losPreference =
+    options?.losPreference ?? (options?.requireTargetLos === false ? "ignore" : "require");
+  const avoidance = options?.avoidance;
+  const basis = buildStrafeBasis(selfPos, targetPos);
+
+  const specs = [
+    { direction: "right" as const, sign: 1 as 1 | -1, vec: basis.right },
+    { direction: "left" as const, sign: -1 as 1 | -1, vec: basis.left },
+    ...(allowBackpedal
+      ? [{ direction: "back" as const, sign: preferredSign, vec: basis.back }]
+      : []),
+  ];
+
+  const wallRays: LiveApiSchemas["RaycastSpec"][] = specs.map((s) => ({
+    from: {
+      landblockId: toUint32(selfPos.landblockId),
+      coords: {
+        x: selfPos.coords.x,
+        y: selfPos.coords.y,
+        z: selfPos.coords.z + CHEST_RAY_Z_OFFSET_M,
+      },
+      rotation: selfPos.rotation,
+    },
+    to: offsetPosition(
+      selfPos,
+      s.vec.x * probeDist,
+      s.vec.y * probeDist,
+      selfPos.coords.z + CHEST_RAY_Z_OFFSET_M,
+    ),
+  }));
+
+  const checkCeiling = isIndoorLandblock(selfPos.landblockId);
+  if (checkCeiling) {
+    wallRays.push(buildIndoorCeilingProbeRay(selfPos));
+  }
+
+  const wallPreview = await ctx.client
+    .preview({ kind: "raycast", includeDynamicDoors: true, rays: wallRays }, ctx.signal)
+    .catch(() => null);
+  if (wallPreview?.kind !== "raycast" || wallPreview.results.length < specs.length) {
+    return { destination: null, nextSign: preferredSign, direction: null };
+  }
+  if (checkCeiling) {
+    const ceilingCapZ = computeCeilingOriginCapZ(selfPos, wallPreview.results[specs.length]);
+    if (ceilingCapZ !== null && ceilingCapZ < selfPos.coords.z + CHEST_RAY_Z_OFFSET_M) {
+      return { destination: null, nextSign: preferredSign, direction: null };
+    }
+  }
+
+  const surviving = specs
+    .map((spec, idx) => {
+      const clearance = raycastClearance(wallPreview.results[idx], probeDist);
+      const stepDist = Math.min(NOCLIP_MAX_STEP_M, clearance - NOCLIP_WALL_MARGIN_M);
+      if (stepDist < NOCLIP_MIN_STEP_M) return null;
+      const destination = offsetPosition(
+        selfPos,
+        spec.vec.x * stepDist,
+        spec.vec.y * stepDist,
+        selfPos.coords.z,
+      );
+      const safety = evaluateStrafeStepSafety(selfPos, destination, avoidance);
+      if (safety.entersAddBubble) return null;
+      if (spec.direction === "back" && safety.pastAnchorLeash && safety.anchorDriftDelta > 0.5) {
+        return null;
+      }
+      return { ...spec, destination, safety };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+  if (surviving.length === 0) {
+    return { destination: null, nextSign: preferredSign, direction: null };
+  }
+
+  const pref = surviving.find((s) => s.direction === (preferredSign === 1 ? "right" : "left"));
+  const alt = surviving.find((s) => s.direction === (preferredSign === 1 ? "left" : "right"));
+  const back = surviving.find((s) => s.direction === "back");
+  const ordered: typeof surviving = [];
+  if (
+    pref &&
+    alt &&
+    pref.safety.pastAnchorLeash &&
+    alt.safety.anchorDriftDelta + 1.0 < pref.safety.anchorDriftDelta
+  ) {
+    ordered.push(alt, pref);
+  } else {
+    if (pref) ordered.push(pref);
+    if (alt) ordered.push(alt);
+  }
+  if (back) ordered.push(back);
+
+  if (losPreference === "ignore") {
+    const pick = ordered[0];
+    return pick
+      ? { destination: pick.destination, nextSign: pick.sign, direction: pick.direction }
+      : { destination: null, nextSign: preferredSign, direction: null };
+  }
+
+  const losRays: LiveApiSchemas["RaycastSpec"][] = ordered.map((cand) => ({
+    from: {
+      landblockId: toUint32(cand.destination.landblockId),
+      coords: {
+        x: cand.destination.coords.x,
+        y: cand.destination.coords.y,
+        z: cand.destination.coords.z + CHEST_RAY_Z_OFFSET_M,
+      },
+      rotation: cand.destination.rotation,
+    },
+    to: {
+      landblockId: toUint32(targetPos.landblockId),
+      coords: {
+        x: targetPos.coords.x,
+        y: targetPos.coords.y,
+        z: targetPos.coords.z + CHEST_RAY_Z_OFFSET_M,
+      },
+      rotation: targetPos.rotation,
+    },
+  }));
+  const losPreview = await ctx.client
+    .preview({ kind: "raycast", includeDynamicDoors: true, rays: losRays }, ctx.signal)
+    .catch(() => null);
+  if (losPreview?.kind === "raycast" && losPreview.results.length >= ordered.length) {
+    for (let i = 0; i < ordered.length; i++) {
+      const losHit = losPreview.results[i];
+      if (losHit && !losHit.hit && !losHit.uncovered) {
+        const pick = ordered[i];
+        if (pick) {
+          return { destination: pick.destination, nextSign: pick.sign, direction: pick.direction };
+        }
+      }
+    }
+  }
+  if (losPreference === "prefer") {
+    const fallback = ordered[0];
+    if (fallback) {
+      return {
+        destination: fallback.destination,
+        nextSign: fallback.sign,
+        direction: fallback.direction,
+      };
+    }
+  }
+  return { destination: null, nextSign: preferredSign, direction: null };
+}
+
+/** Minimum distance (m) from the valid floor center before void-floor recovery issues a step. */
+const VOID_FLOOR_RECOVERY_MIN_DIST_M = 0.5;
+/** Maximum distance (m) to a fallback indoor floor point so void recovery stays local. */
+const VOID_FLOOR_RECOVERY_MAX_DIST_M = 15.0;
+/** Maximum vertical band (m) when picking a fallback walkable indoor floor cell. */
+const VOID_FLOOR_RECOVERY_MAX_DZ_M = 3.5;
+/** Feet height (m) above an upward-normal indoor floor treated as floating even when `airborne: false`. */
+export const FLOAT_FLOOR_RECOVERY_MIN_HEIGHT_M = 1.0;
+/** Minimum 2D XY offset (m) required when escaping a floating pose so `move-to` does not arrive in place. */
+export const FLOAT_RECOVERY_MIN_XY_DIST_M = 1.0;
+
+export interface VoidFloorRecoveryOptions {
+  /** When true, also recover when perched airborne inside a non-walkable cell (`floorPoint == null`, no walkable portals). */
+  airborne?: boolean;
+}
+
+function pickNearestFloorPoint(
+  candidates: readonly LiveApiSchemas["CellTopologyView"][],
+  selfPos: LiveApiSchemas["WorldPosition"],
+  options?: { minXyDist?: number; maxFloorZ?: number },
+): LiveApiSchemas["WorldPosition"] | null {
+  let best: { pos: LiveApiSchemas["WorldPosition"]; dist: number } | null = null;
+  for (const cell of candidates) {
+    if (!cell.floorPoint) continue;
+    if (Math.abs(cell.floorPoint.z - selfPos.coords.z) > VOID_FLOOR_RECOVERY_MAX_DZ_M) continue;
+    if (options?.maxFloorZ !== undefined && cell.floorPoint.z > options.maxFloorZ) continue;
+    const floorPos = resolveCellFloorPosition(cell);
+    const dist = worldDistance(selfPos, floorPos);
+    if (
+      dist === null ||
+      dist < VOID_FLOOR_RECOVERY_MIN_DIST_M ||
+      dist > VOID_FLOOR_RECOVERY_MAX_DIST_M
+    ) {
+      continue;
+    }
+    if (
+      options?.minXyDist !== undefined &&
+      distance2d(selfPos.coords, floorPos.coords) < options.minXyDist
+    ) {
+      continue;
+    }
+    if (!best || dist < best.dist) {
+      best = { pos: floorPos, dist };
+    }
+  }
+  return best?.pos ?? null;
+}
+
+function pickConnectedNeighborFloor(
+  curCell: LiveApiSchemas["CellTopologyView"] | undefined,
+  topology: LiveApiSchemas["WorldCellsView"],
+  selfPos: LiveApiSchemas["WorldPosition"],
+  options?: { walkableOnly?: boolean; minXyDist?: number; maxFloorZ?: number },
+): LiveApiSchemas["WorldPosition"] | null {
+  if (!curCell || curCell.portals.length === 0) return null;
+  const neighborIds = new Set<number>();
+  for (const p of curCell.portals) {
+    if (p.isOutdoor || p.otherCellId == null) continue;
+    if (options?.walkableOnly && p.traversal !== "walk") continue;
+    neighborIds.add(toUint32(p.otherCellId));
+  }
+  if (neighborIds.size === 0) return null;
+  const connected = topology.cells.filter((c) => neighborIds.has(toUint32(c.cellId)));
+  return pickNearestFloorPoint(connected, selfPos, options);
+}
+
+/**
+ * Probe straight down from `selfPos` to detect when a noclip body has clipped past an indoor
+ * wall/corner into solid rock/void (`floor-down` ray returns `uncovered: true`), is floating
+ * well above an upward-normal floor (`feetHeight >= FLOAT_FLOOR_RECOVERY_MIN_HEIGHT_M`, even
+ * when the client reports `airborne: false`), or when `options.airborne` is true inside a
+ * non-walkable EnvCell (e.g. an outdoor-building window sill with `floorPoint == null`).
+ * Returns the current cell's verified `floorPoint` (or a connected walkable neighbor when
+ * floating directly over `floorPoint`), falling back to nearby same-floor cells within 15m.
+ */
+export async function findIndoorVoidFloorRecovery(
+  ctx: TaskContext,
+  selfPos: LiveApiSchemas["WorldPosition"],
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+  options?: VoidFloorRecoveryOptions,
+): Promise<LiveApiSchemas["WorldPosition"] | null> {
+  if (!isIndoorLandblock(selfPos.landblockId) || !topology) return null;
+  const selfCellId = toUint32(selfPos.landblockId);
+  const curCell = topology.cells.find((c) => toUint32(c.cellId) === selfCellId);
+
+  // Check for airborne placement inside a non-walkable window/alcove cell before raycasting
+  // (covered window cells return `uncovered: false` even while floating above the sill).
+  const isAirborneNonWalkableCell = Boolean(
+    options?.airborne &&
+      curCell &&
+      curCell.floorPoint == null &&
+      curCell.portals.length > 0 &&
+      curCell.portals.every((p) => !p.walkable),
+  );
+
+  let isFloatingAboveFloor = false;
+  if (!isAirborneNonWalkableCell) {
+    // Start just above feet (`+0.1m`, not `+1.0m`) so low 1.5m window lintels/door frames never
+    // place the ray origin above the cell ceiling and miss the floor/sill below.
+    const preview = await ctx.client
+      .preview(
+        {
+          kind: "raycast",
+          includeDynamicDoors: true,
+          rays: [
+            {
+              from: {
+                landblockId: selfCellId,
+                coords: {
+                  x: selfPos.coords.x,
+                  y: selfPos.coords.y,
+                  z: selfPos.coords.z + FEET_RAY_Z_OFFSET_M,
+                },
+                rotation: selfPos.rotation,
+              },
+              to: {
+                landblockId: selfCellId,
+                coords: { x: selfPos.coords.x, y: selfPos.coords.y, z: selfPos.coords.z - 2.0 },
+                rotation: selfPos.rotation,
+              },
+            },
+          ],
+        },
+        ctx.signal,
+      )
+      .catch(() => null);
+    const hit = preview?.kind === "raycast" ? preview.results[0] : undefined;
+    const hitDist = hit?.hit && typeof hit.distance === "number" ? hit.distance : null;
+    isFloatingAboveFloor = Boolean(
+      hitDist !== null &&
+        hitDist - FEET_RAY_Z_OFFSET_M >= FLOAT_FLOOR_RECOVERY_MIN_HEIGHT_M &&
+        (hit?.normal == null || hit.normal.z > 0.5) &&
+        !hit?.uncovered,
+    );
+    if (!hit?.uncovered && !isFloatingAboveFloor) {
+      return null;
+    }
+  }
+
+  const curFloorPos = curCell?.floorPoint ? resolveCellFloorPosition(curCell) : null;
+  const curFloorDist = curFloorPos ? worldDistance(selfPos, curFloorPos) : null;
+  const curFloorValid =
+    curFloorPos !== null &&
+    curFloorDist !== null &&
+    curFloorDist >= VOID_FLOOR_RECOVERY_MIN_DIST_M &&
+    curFloorDist <= VOID_FLOOR_RECOVERY_MAX_DIST_M;
+
+  // When floating directly above `curCell.floorPoint` (e.g. `0.31m` XY inside `arrivalDistance`),
+  // prefer a connected walkable same/lower-floor neighbor so `move-to` leaves the floating pose.
+  if (
+    isFloatingAboveFloor &&
+    curFloorPos !== null &&
+    distance2d(selfPos.coords, curFloorPos.coords) < FLOAT_RECOVERY_MIN_XY_DIST_M
+  ) {
+    const neighborFloor = pickConnectedNeighborFloor(curCell, topology, selfPos, {
+      walkableOnly: true,
+      minXyDist: FLOAT_RECOVERY_MIN_XY_DIST_M,
+      maxFloorZ: selfPos.coords.z + 0.5,
+    });
+    if (neighborFloor) return neighborFloor;
+  }
+
+  if (curFloorValid && curFloorPos) {
+    return curFloorPos;
+  }
+
+  // Prefer directly connected indoor portal neighbors (avoids stepping across window jambs/walls)
+  // before falling back to any nearby same-floor topology cell.
+  const neighborFloor = pickConnectedNeighborFloor(curCell, topology, selfPos);
+  if (neighborFloor) return neighborFloor;
+
+  return pickNearestFloorPoint(topology.cells, selfPos);
 }
 
 const MELEE_CORNER_SCAN_DIST_M = 12.0;
@@ -563,17 +962,10 @@ export function isFacingTarget(
   selfPos: LiveApiSchemas["WorldPosition"],
   targetPos: LiveApiSchemas["WorldPosition"],
 ): boolean {
-  if (
-    !isIndoorLandblock(selfPos.landblockId) &&
-    !isIndoorLandblock(targetPos.landblockId) &&
-    toUint32(selfPos.landblockId) !== toUint32(targetPos.landblockId)
-  ) {
-    return false;
-  }
-  const dx = targetPos.coords.x - selfPos.coords.x;
-  const dy = targetPos.coords.y - selfPos.coords.y;
-  const len = Math.hypot(dx, dy);
+  const rel = relativeDelta2d(selfPos, targetPos);
+  if (!rel) return false;
+  const len = Math.hypot(rel.dx, rel.dy);
   if (len < 1e-3) return true;
   const fwd = forwardUnit2d(selfPos.rotation);
-  return (fwd.x * dx + fwd.y * dy) / len >= MISSILE_FACING_MIN_COS;
+  return (fwd.x * rel.dx + fwd.y * rel.dy) / len >= MISSILE_FACING_MIN_COS;
 }

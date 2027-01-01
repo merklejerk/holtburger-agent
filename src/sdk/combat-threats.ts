@@ -286,17 +286,70 @@ export function pickHostileTarget(
 
 /** Minimum vertical delta (m) before a blocked chest ray triggers an angled head-to-upper-torso ramp fallback. */
 export const RAMP_LOS_MIN_DZ = 0.75;
+/** Vertical offset (m) just above entity feet so indoor probes start inside low lintels/ceilings. */
+export const FEET_RAY_Z_OFFSET_M = 0.1;
 /** Chest-height vertical raycast offset (m) above entity feet for combat LoS and wall probes. */
 export const CHEST_RAY_Z_OFFSET_M = 1.2;
 const HEAD_RAY_FROM_Z_OFFSET_M = 1.55;
 const HEAD_RAY_TO_Z_OFFSET_M = 1.45;
+/** Clearance margin (m) kept below an overhead ceiling hit when clamping indoor LoS ray origins. */
+export const CEILING_RAY_MARGIN_M = 0.15;
+
+/** Build an upward clearance ray from feet to head height to catch low or penetrated ceilings. */
+export function buildIndoorCeilingProbeRay(
+  selfPos: LiveApiSchemas["WorldPosition"],
+): LiveApiSchemas["RaycastSpec"] {
+  const lb = selfPos.landblockId >>> 0;
+  return {
+    from: {
+      landblockId: lb,
+      coords: {
+        x: selfPos.coords.x,
+        y: selfPos.coords.y,
+        z: selfPos.coords.z + FEET_RAY_Z_OFFSET_M,
+      },
+      rotation: selfPos.rotation,
+    },
+    to: {
+      landblockId: lb,
+      coords: {
+        x: selfPos.coords.x,
+        y: selfPos.coords.y,
+        z: selfPos.coords.z + HEAD_RAY_FROM_Z_OFFSET_M,
+      },
+      rotation: selfPos.rotation,
+    },
+  };
+}
+
+/**
+ * Given the result of `buildIndoorCeilingProbeRay`, return a clamped world-Z ray origin safely
+ * below the overhead ceiling slab, or `null` when headroom clears `HEAD_RAY_FROM_Z_OFFSET_M`.
+ */
+export function computeCeilingOriginCapZ(
+  selfPos: LiveApiSchemas["WorldPosition"],
+  ceilingHit: LiveApiSchemas["RaycastHitView"] | undefined,
+): number | null {
+  if (!ceilingHit?.hit || ceilingHit.uncovered) return null;
+  if (ceilingHit.normal != null && ceilingHit.normal.z >= -0.5) return null;
+  const hitZ =
+    ceilingHit.position?.coords.z ??
+    (typeof ceilingHit.distance === "number"
+      ? selfPos.coords.z + FEET_RAY_Z_OFFSET_M + ceilingHit.distance
+      : null);
+  if (hitZ === null || !Number.isFinite(hitZ)) return null;
+  const capZ = Math.max(selfPos.coords.z + FEET_RAY_Z_OFFSET_M, hitZ - CEILING_RAY_MARGIN_M);
+  return capZ < selfPos.coords.z + HEAD_RAY_FROM_Z_OFFSET_M ? capZ : null;
+}
 
 /**
  * Batch-verify line-of-sight to candidate targets via `POST /v1/preview` `raycast`.
- * Pass 1 casts chest-height rays (`z + 1.2m`). For any blocked target with a ramp/ledge elevation
- * offset (`RAMP_LOS_MIN_DZ < |dz| <= OPEN_AIR_LOS_MAX_DZ`), Pass 2 retries an angled head-to-upper-
- * torso ray (`self.z + 1.55m -> target.z + 1.45m`) so dungeon ramp lips do not cause false-negative
- * `"no targets"` drops. Returns a map of `guid -> hasClearLos`.
+ * Pass 1 casts chest-height rays (`z + 1.2m`) plus an indoor upward ceiling probe in the same
+ * batch. When a floating/low-ceiling pose places `from: null` above the ceiling slab, clear
+ * targets are re-verified from just below the slab so upper-floor mobs are never false-cleared.
+ * For blocked targets with a ramp/ledge elevation offset (`RAMP_LOS_MIN_DZ < |dz| <=
+ * OPEN_AIR_LOS_MAX_DZ`), Pass 2 retries an angled head-to-upper-torso ray (clamped below any
+ * ceiling hit). Returns a map of `guid -> hasClearLos`.
  */
 export async function checkTargetsLineOfSightWithClient(
   client: Pick<LiveApiClient, "preview">,
@@ -325,6 +378,10 @@ export async function checkTargetsLineOfSightWithClient(
       },
     };
   });
+  const checkCeiling = Boolean(selfPosition && isIndoorLandblock(selfPosition.landblockId));
+  if (checkCeiling && selfPosition) {
+    rays.push(buildIndoorCeilingProbeRay(selfPosition));
+  }
 
   const preview = await client.preview(
     {
@@ -335,16 +392,37 @@ export async function checkTargetsLineOfSightWithClient(
     signal,
   );
 
+  let ceilingOriginCapZ: number | null = null;
+  const ceilingRecheckTargets: LiveApiSchemas["EntitySummary"][] = [];
   const rampFallbackTargets: LiveApiSchemas["EntitySummary"][] = [];
   if (preview.kind === "raycast") {
+    if (checkCeiling && selfPosition) {
+      ceilingOriginCapZ = computeCeilingOriginCapZ(selfPosition, preview.results[batch.length]);
+    }
+    const chestAboveCeiling = Boolean(
+      selfPosition &&
+        ceilingOriginCapZ !== null &&
+        ceilingOriginCapZ < selfPosition.coords.z + CHEST_RAY_Z_OFFSET_M,
+    );
     const selfZ = selfPosition?.coords.z;
     for (let i = 0; i < batch.length; i++) {
       const target = batch[i];
       const hit = preview.results[i];
       if (!target) continue;
-      const clear = hit ? !hit.hit : true;
+      const clear = hit ? !hit.hit && !hit.uncovered : true;
       result.set(target.guid, clear);
-      if (!clear && selfPosition && selfZ !== undefined) {
+      if (chestAboveCeiling && !hit?.uncovered) {
+        // Pass 1 originated above the ceiling slab: re-cast both apparent hits (false negatives
+        // occluded by the ceiling going down to same-floor mobs) and apparent clears (false
+        // positives bypassing the ceiling to upper-floor mobs) from below the ceiling cap.
+        ceilingRecheckTargets.push(target);
+      } else if (
+        !clear &&
+        !hit?.uncovered &&
+        !chestAboveCeiling &&
+        selfPosition &&
+        selfZ !== undefined
+      ) {
         const pose = target.bodyPosition ?? target.position;
         const dz = Math.abs(pose.coords.z - selfZ);
         if (dz > RAMP_LOS_MIN_DZ && dz <= OPEN_AIR_LOS_MAX_DZ) {
@@ -354,13 +432,75 @@ export async function checkTargetsLineOfSightWithClient(
     }
   }
 
+  if (ceilingRecheckTargets.length > 0 && selfPosition && ceilingOriginCapZ !== null) {
+    const clampedFrom: LiveApiSchemas["WorldPosition"] = {
+      landblockId: selfPosition.landblockId >>> 0,
+      coords: {
+        x: selfPosition.coords.x,
+        y: selfPosition.coords.y,
+        z: ceilingOriginCapZ,
+      },
+      rotation: selfPosition.rotation,
+    };
+    const recheckRays: LiveApiSchemas["RaycastSpec"][] = ceilingRecheckTargets.map((target) => {
+      const pose = target.bodyPosition ?? target.position;
+      return {
+        from: clampedFrom,
+        to: {
+          landblockId: pose.landblockId >>> 0,
+          coords: {
+            x: pose.coords.x,
+            y: pose.coords.y,
+            z: pose.coords.z + CHEST_RAY_Z_OFFSET_M,
+          },
+          rotation: pose.rotation,
+        },
+      };
+    });
+    const recheckPreview = await client
+      .preview(
+        {
+          kind: "raycast",
+          includeDynamicDoors: true,
+          rays: recheckRays,
+        },
+        signal,
+      )
+      .catch(() => null);
+    if (recheckPreview?.kind === "raycast") {
+      const selfZ = selfPosition.coords.z;
+      for (let i = 0; i < ceilingRecheckTargets.length; i++) {
+        const target = ceilingRecheckTargets[i];
+        const hit = recheckPreview.results[i];
+        if (target && hit) {
+          const recheckClear = !hit.hit && !hit.uncovered;
+          result.set(target.guid, recheckClear);
+          // Only queue ramp fallback when blocked by something other than an overhead ceiling slab
+          // (ceiling hits already prove an upper-floor occlusion and would only re-cast from the same cap).
+          const hitOverheadCeiling = Boolean(hit.normal && hit.normal.z < -0.5);
+          if (!recheckClear && !hit.uncovered && !hitOverheadCeiling) {
+            const pose = target.bodyPosition ?? target.position;
+            const dz = Math.abs(pose.coords.z - selfZ);
+            if (dz > RAMP_LOS_MIN_DZ && dz <= OPEN_AIR_LOS_MAX_DZ) {
+              rampFallbackTargets.push(target);
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (rampFallbackTargets.length > 0 && selfPosition) {
+    const headFromZ =
+      ceilingOriginCapZ !== null
+        ? Math.min(selfPosition.coords.z + HEAD_RAY_FROM_Z_OFFSET_M, ceilingOriginCapZ)
+        : selfPosition.coords.z + HEAD_RAY_FROM_Z_OFFSET_M;
     const headFrom: LiveApiSchemas["WorldPosition"] = {
       landblockId: selfPosition.landblockId >>> 0,
       coords: {
         x: selfPosition.coords.x,
         y: selfPosition.coords.y,
-        z: selfPosition.coords.z + HEAD_RAY_FROM_Z_OFFSET_M,
+        z: headFromZ,
       },
       rotation: selfPosition.rotation,
     };
@@ -393,7 +533,7 @@ export async function checkTargetsLineOfSightWithClient(
       for (let i = 0; i < rampFallbackTargets.length; i++) {
         const target = rampFallbackTargets[i];
         const hit = angledPreview.results[i];
-        if (target && hit && !hit.hit) {
+        if (target && hit && !hit.hit && !hit.uncovered) {
           result.set(target.guid, true);
         }
       }

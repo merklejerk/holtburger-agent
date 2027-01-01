@@ -14,8 +14,10 @@ import {
   formatOutdoorCoords,
   hasAnyPortalTie,
   isIndoorLandblock,
+  LiveApiError,
   landblockBlock,
   loadPortalTies,
+  MARKETPLACE_BLOCK,
   matchPortalEntity,
   type NavIncident,
   type NavigateOptions,
@@ -25,12 +27,16 @@ import {
   type PortalTiesDocument,
   parseNumberArg,
   parseUint32Id,
+  recordPack0Bypass,
   resolveCellFloorPosition,
   resolveEntityArrivalPlan,
   resolveOutdoorCoords,
   runSteer,
   type SurvivalPosture,
+  seedPack0Bypass,
   selectMatchingPortalRecall,
+  selectPickupContainerGuid,
+  summarizeInventorySlots,
   type TaskContext,
   type TaskResult,
   TOWN_NETWORK_BLOCK,
@@ -41,13 +47,78 @@ import {
   toUint32,
   traverse,
   worldDistance,
+  worldDistance2d,
 } from "../sdk/index.js";
 import {
   formatLootRejectionSummary,
+  isBareInventorySaveFailedError,
+  isNoOpenSlotsError,
   lootOwnCorpsesNearby,
   lootValuableCorpsesNearby,
   openAndLootWorldContainer,
+  parseLootMatchTerms,
 } from "./loot.js";
+
+/** Maximum outdoor straight-line `--coords` run (m) allowed without `--allow-long-run` (10 clicks = 2.4km). */
+export const OUTDOOR_LONG_RUN_MAX_METERS = 2_400;
+/** Meters per AC map degree/click (1.0° = 240m; one 192m landblock = 0.8 clicks). */
+export const OUTDOOR_METERS_PER_CLICK = 240;
+/** Conservative outdoor run speed estimate (m/s) used for long-run ETA reporting. */
+export const OUTDOOR_ESTIMATED_RUN_SPEED_MPS = 10;
+
+export type OutdoorLongRunGateResult =
+  | { blocked: false }
+  | {
+      blocked: true;
+      distanceM: number;
+      clicks: number;
+      km: number;
+      etaSec: number;
+      warning: string;
+    };
+
+function formatEta(etaSec: number): string {
+  const mins = Math.floor(etaSec / 60);
+  const secs = etaSec % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
+
+/**
+ * Guard outdoor `travel --coords` runs exceeding `OUTDOOR_LONG_RUN_MAX_METERS` (2,400m / 10 clicks)
+ * so agents check Town Network, recalls, and portal ties before launching a multi-minute slog.
+ */
+export function evaluateOutdoorLongRunGate(
+  fromPos: LiveApiSchemas["WorldPosition"] | null | undefined,
+  toPos: LiveApiSchemas["WorldPosition"],
+  options?: { allowLongRun?: boolean; speedMps?: number },
+): OutdoorLongRunGateResult {
+  if (options?.allowLongRun || !fromPos) {
+    return { blocked: false };
+  }
+  if (isIndoorLandblock(fromPos.landblockId) || isIndoorLandblock(toPos.landblockId)) {
+    return { blocked: false };
+  }
+  const distM = worldDistance2d(fromPos, toPos);
+  if (distM === null || !Number.isFinite(distM) || distM <= OUTDOOR_LONG_RUN_MAX_METERS) {
+    return { blocked: false };
+  }
+  const speed =
+    options?.speedMps && Number.isFinite(options.speedMps) && options.speedMps > 0
+      ? options.speedMps
+      : OUTDOOR_ESTIMATED_RUN_SPEED_MPS;
+  const distanceM = Math.round(distM);
+  const clicks = Number((distM / OUTDOOR_METERS_PER_CLICK).toFixed(1));
+  const km = Number((distM / 1_000).toFixed(2));
+  const etaSec = Math.round(distM / speed);
+  return {
+    blocked: true,
+    distanceM,
+    clicks,
+    km,
+    etaSec,
+    warning: `Outdoor run is ${clicks} clicks (${km} km, ~${formatEta(etaSec)} at ${speed} m/s) — exceeds 10-click (${OUTDOOR_LONG_RUN_MAX_METERS}m) gate. Check Town Network, recalls, or wiki portals first, or pass --allow-long-run to proceed.`,
+  };
+}
 
 /**
  * Resolve an explicit `--cells` target to its walkable floor point, rejecting upper-air/ceiling
@@ -163,6 +234,7 @@ export function resolveIndoorCellDestination(
 export function selectTownNetworkWingAnchors(
   cells: readonly LiveApiSchemas["CellTopologyView"][],
   fromPos: LiveApiSchemas["WorldPosition"] | null | undefined,
+  avoidCellIds?: ReadonlySet<number>,
 ): LiveApiSchemas["WorldPosition"][] {
   const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
   for (const c of cells) {
@@ -189,12 +261,17 @@ export function selectTownNetworkWingAnchors(
       }
     }
   }
-  const walkable = cells.filter((c) => {
+  const walkableAll = cells.filter((c) => {
     if (c.floorPoint == null) return false;
     const id = toUint32(c.cellId);
     if (reachableSet !== null) return reachableSet.has(id);
     return !hasPortalGraph || c.portals.some((p) => p.traversal === "walk" || p.walkable === true);
   });
+  const portalFree =
+    avoidCellIds && avoidCellIds.size > 0
+      ? walkableAll.filter((c) => !avoidCellIds.has(toUint32(c.cellId)))
+      : walkableAll;
+  const walkable = portalFree.length > 0 ? portalFree : walkableAll;
   if (walkable.length === 0) return [];
 
   let north = walkable[0] as LiveApiSchemas["CellTopologyView"];
@@ -266,13 +343,16 @@ function parseSurvivalPosture(
   return combat === "clear" ? "safe" : combat === "defensive" ? "balanced" : "sprint";
 }
 
-function parseWatchPolicy(args: Record<string, string | boolean>): TraverseWatchPolicy | undefined {
+export function parseWatchPolicy(
+  args: Record<string, string | boolean>,
+): TraverseWatchPolicy | undefined {
   const seekPortal = typeof args["seek-portal"] === "string" ? args["seek-portal"].trim() : "";
   if (seekPortal) {
+    const rawOnSpot = typeof args["on-spot"] === "string" ? args["on-spot"].trim() : "";
     return {
       kind: "seek-portal",
       query: seekPortal,
-      enter: args["no-enter"] !== true,
+      enter: args["no-enter"] !== true && rawOnSpot !== "stop",
     };
   }
   const seekEntity = typeof args["seek-entity"] === "string" ? args["seek-entity"].trim() : "";
@@ -397,34 +477,130 @@ async function finalizeLootOwn(
   };
 }
 
-export type WorldPickupResult = { picked: true } | { picked: false; error: string };
+export type WorldPickupResult =
+  | { picked: true; container?: number | null }
+  | { picked: false; error: string; inventoryFull?: boolean };
 
 /**
- * Pick up a loose ground entity into inventory (`inventory` `pickup` with `container: null`).
- * Unlike `use-entity` (which maps 1:1 to AC wire `Use` and reads/activates objects in place),
- * this transfers the item directly and reports failure loudly rather than swallowing errors.
+ * Pick up a loose ground entity into inventory, routing to the roomiest carried side pack when
+ * `Pack0` is full and retrying once into a free side pack if `Pack0` rejects with a bare
+ * `Inventory save failed`. Unlike `use-entity` (which maps 1:1 to AC wire `Use`), this transfers
+ * the item directly and reports failure loudly rather than swallowing errors.
  */
 export async function pickupWorldEntity(
   ctx: TaskContext,
   target: Pick<LiveApiSchemas["EntitySummary"], "guid">,
+  options?: {
+    selfGuid?: number | null;
+    inventory?: Pick<LiveApiSchemas["InventoryView"], "containers" | "openWorldContainer"> | null;
+    excludedContainers?: Set<number>;
+  },
 ): Promise<WorldPickupResult> {
+  const catchNonPause = (err: unknown): null => {
+    if (
+      err instanceof PausedInterruptedError ||
+      err instanceof BotPausedError ||
+      ctx.signal.aborted
+    ) {
+      throw err;
+    }
+    return null;
+  };
   try {
-    const res = await ctx.client.command(
-      { kind: "inventory", item: target.guid, target: { kind: "pickup", container: null } },
-      { until: "settled", timeoutMs: 6_000 },
-      ctx.signal,
-    );
-    const invOutcome = res.outcome?.kind === "inventory" ? res.outcome : null;
-    if (invOutcome?.settledBy === "rejected") {
-      return { picked: false, error: invOutcome.error ?? "rejected" };
+    const selfGuid =
+      options?.selfGuid !== undefined
+        ? options.selfGuid
+        : ((await ctx.client.getSelf(ctx.signal).catch(catchNonPause))?.guid ?? null);
+    const inventory =
+      options?.inventory !== undefined
+        ? options.inventory
+        : await ctx.client.getInventory(ctx.signal).catch(catchNonPause);
+    const triedContainers = new Set<number>(options?.excludedContainers);
+    const seededBypass = seedPack0Bypass(ctx.state, inventory, selfGuid, triedContainers);
+    if (seededBypass) {
+      if (options?.excludedContainers && selfGuid !== null) {
+        options.excludedContainers.add(toUint32(selfGuid));
+      }
+      ctx.beat?.(
+        "loot",
+        `Bypassing Pack0 (using side packs) after prior save failure at ${seededBypass.failedAtUsed} (raw=${seededBypass.failedAtRaw})`,
+      );
     }
-    if (res.timedOut) {
-      return { picked: false, error: "timed out" };
+    let targetContainer = selectPickupContainerGuid(inventory, selfGuid, triedContainers);
+    if (targetContainer !== null) {
+      ctx.beat?.(
+        "loot",
+        `Routing pickup of ${formatHexId(target.guid)} to side pack ${formatHexId(targetContainer)} (Pack0 full or excluded)`,
+      );
     }
-    if (!res.accepted) {
-      return { picked: false, error: "command not accepted" };
+
+    let rejectedContainerGuid: number | null = null;
+    let retriedFallback = false;
+    let latestFreshInv: LiveApiSchemas["InventoryView"] | null = null;
+    for (;;) {
+      const res = await ctx.client.command(
+        {
+          kind: "inventory",
+          item: target.guid,
+          target: { kind: "pickup", container: targetContainer },
+        },
+        { until: "settled", timeoutMs: 6_000 },
+        ctx.signal,
+      );
+      const invOutcome = res.outcome?.kind === "inventory" ? res.outcome : null;
+      if (invOutcome?.settledBy === "rejected") {
+        const errText = invOutcome.error ?? "rejected";
+        if (isNoOpenSlotsError(errText)) {
+          return { picked: false, error: errText, inventoryFull: true };
+        }
+        if (isBareInventorySaveFailedError(errText)) {
+          const freshInv = await ctx.client.getInventory(ctx.signal).catch(catchNonPause);
+          if (freshInv) latestFreshInv = freshInv;
+          const failedGuid =
+            targetContainer !== null
+              ? toUint32(targetContainer)
+              : selfGuid !== null
+                ? toUint32(selfGuid)
+                : null;
+          if (failedGuid !== null) {
+            triedContainers.add(failedGuid);
+          }
+          const fallbackContainer = selectPickupContainerGuid(freshInv, selfGuid, triedContainers);
+          if (fallbackContainer !== null && !retriedFallback) {
+            retriedFallback = true;
+            rejectedContainerGuid = failedGuid;
+            targetContainer = fallbackContainer;
+            ctx.beat?.(
+              "loot",
+              `Retrying pickup of ${formatHexId(target.guid)} into side pack ${formatHexId(fallbackContainer)} after Inventory save failed`,
+            );
+            continue;
+          }
+          const slotSummary = summarizeInventorySlots(freshInv, selfGuid);
+          if (slotSummary && slotSummary.free === 0) {
+            return { picked: false, error: "No open inventory slots", inventoryFull: true };
+          }
+        }
+        return { picked: false, error: errText };
+      }
+      if (res.timedOut) {
+        return { picked: false, error: "timed out" };
+      }
+      if (!res.accepted) {
+        return { picked: false, error: "command not accepted" };
+      }
+      if (retriedFallback && rejectedContainerGuid !== null) {
+        if (options?.excludedContainers) {
+          options.excludedContainers.add(rejectedContainerGuid);
+        }
+        if (selfGuid !== null && rejectedContainerGuid === toUint32(selfGuid) && latestFreshInv) {
+          recordPack0Bypass(ctx.state, latestFreshInv, selfGuid);
+        }
+      }
+      return targetContainer !== null
+        ? { picked: true, container: targetContainer }
+        : { picked: true };
     }
-    return { picked: true };
   } catch (err) {
     if (
       err instanceof PausedInterruptedError ||
@@ -445,8 +621,15 @@ function buildAutoLootHook(
 ): TraverseOptions["onCombatCleared"] | undefined {
   if (!enabled) return undefined;
   const visitedCorpseGuids = new Set<number>();
+  const excludedContainers = new Set<number>();
   return async () => {
-    await lootValuableCorpsesNearby(ctx, AUTO_LOOT_RADIUS_M, visitedCorpseGuids).catch(() => {});
+    await lootValuableCorpsesNearby(
+      ctx,
+      AUTO_LOOT_RADIUS_M,
+      visitedCorpseGuids,
+      undefined,
+      excludedContainers,
+    ).catch(() => {});
   };
 }
 
@@ -547,6 +730,39 @@ export type ResolvedTravelEntity =
  * numeric GUIDs check `GET /v1/entities/{guid}` directly (distinguishing inventory/equipped items
  * from out-of-PVS/stale GUIDs), while name queries use server-side `name` filtering.
  */
+/**
+ * Load collision-scene cell topology for an indoor landblock, escalating cleanly instead of
+ * crashing with `task-failed` when the requested landblock is not currently resident (e.g. after a
+ * failed/on-cooldown portal gem recall).
+ */
+export async function loadIndoorCellTopology(
+  ctx: TaskContext,
+  block: number,
+  targetCellId: number,
+): Promise<LiveApiSchemas["WorldCellsView"] | null> {
+  try {
+    return await ctx.client.getWorldCells({ landblock: block }, ctx.signal);
+  } catch (err) {
+    if (
+      err instanceof LiveApiError &&
+      !(err instanceof BotPausedError) &&
+      (/not currently resident|collision scene/i.test(err.message) ||
+        err.status === 404 ||
+        err.status === 409)
+    ) {
+      const curSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
+      const curBlockNote = curSelf?.position
+        ? ` (currently in ${formatHexId(landblockBlock(curSelf.position.landblockId))})`
+        : "";
+      ctx.escalate(
+        `Landblock ${formatHexId(block)} is not currently loaded${curBlockNote} — portal or recall there before traveling to indoor cell ${formatHexId(targetCellId)}.`,
+      );
+      return null;
+    }
+    throw err;
+  }
+}
+
 export async function resolveTravelEntityTarget(
   ctx: TaskContext,
   entityArg: string,
@@ -698,7 +914,7 @@ export async function enforceTravelBurdenGuard(
 export default defineTask({
   name: "travel",
   description:
-    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--then use|open|pickup|loot|loot-own] [--allow-jump] [--allow-overburdened] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> | --seek-entity <name> [--seek-exclude <guid1,guid2>] --on-spot divert|stop|kill|interact])',
+    'Navigate with streaming horizon splicing and autonomous policy (--to <town> | --coords "33.2N, 56.5E" [--allow-long-run] | --portal <name> | --entity <name|guid> | --cells <id1,id2> [--use-first <guid>] [--key <guid>] [--match <a,b>] [--then use|open|pickup|loot|loot-own] [--allow-jump] [--allow-overburdened] [--combat rush|defensive|clear] [--no-loot] [--doors open-only|open-and-pick|avoid] [--seek-portal <name> [--no-enter | --on-spot stop] | --seek-entity <name> [--seek-exclude <guid1,guid2>] --on-spot divert|stop|kill|interact])',
   async run(ctx, args) {
     const fleeMode = args.flee === true;
     const toTown = typeof args.to === "string" ? args.to.trim() : "";
@@ -721,6 +937,7 @@ export default defineTask({
     const useFirstGuid = useFirstArg ? parseUint32Id(useFirstArg) : null;
     const keyArg = typeof args.key === "string" ? args.key.trim() : "";
     const keyGuid = keyArg ? parseUint32Id(keyArg) : null;
+    const matchTerms = parseLootMatchTerms(args.match);
     const thenArg = typeof args.then === "string" ? args.then.trim().toLowerCase() : "";
 
     const combat = fleeMode ? "flee" : parseCombatPosture(args.combat);
@@ -752,6 +969,22 @@ export default defineTask({
         'Missing destination. Pass --flee, --to <town>, --coords "33.2N, 56.5E", --portal <name>, --entity <name|guid>, or --cells <cellId[,cellId2,...]>.',
       );
       return { summary: "Aborted: no travel destination provided" };
+    }
+    if (toTown && parseUint32Id(toTown) !== null) {
+      ctx.escalate(
+        `--to expects a town or portal name, not numeric ID "${toTown}". Use --cells ${toTown} for EnvCells or --entity ${toTown} for world entities.`,
+      );
+      return {
+        summary: `Aborted: numeric ID "${toTown}" passed to --to (use --cells or --entity)`,
+      };
+    }
+    if (toTown && /^\d+(?:\.\d+)?\s*[NS][,\s]+\d+(?:\.\d+)?\s*[EW]$/i.test(toTown)) {
+      ctx.escalate(
+        `--to expects a town or portal name, not coordinates "${toTown}". Use --coords "${toTown}".`,
+      );
+      return {
+        summary: `Aborted: coordinates "${toTown}" passed to --to (use --coords)`,
+      };
     }
 
     const burdenAbort = await enforceTravelBurdenGuard(ctx, {
@@ -863,7 +1096,11 @@ export default defineTask({
             const block = landblockBlock(id);
             let topology = topologyByBlock.get(block);
             if (!topology) {
-              topology = await ctx.client.getWorldCells({ landblock: block }, ctx.signal);
+              const loaded = await loadIndoorCellTopology(ctx, block, id);
+              if (!loaded) {
+                return { summary: `Landblock ${formatHexId(block)} not currently loaded` };
+              }
+              topology = loaded;
               topologyByBlock.set(block, topology);
             }
             const cell = topology.cells.find((c) => toUint32(c.cellId) === id);
@@ -909,7 +1146,34 @@ export default defineTask({
         // 1. Travel to printed outdoor AC coordinates (with optional --seek-portal / --seek-entity).
         if (coordsArg) {
           ctx.hud.setProgress([`- [ ] Resolving outdoor coords **${coordsArg}**...`]);
-          const resolved = await resolveOutdoorCoords(ctx, coordsArg);
+          const [resolved, curSelf] = await Promise.all([
+            resolveOutdoorCoords(ctx, coordsArg),
+            ctx.client.getSelf(ctx.signal).catch(() => null),
+          ]);
+          const longRun = evaluateOutdoorLongRunGate(curSelf?.position, resolved.position, {
+            allowLongRun: args["allow-long-run"] === true,
+          });
+          if (longRun.blocked) {
+            ctx.hud.setProgress([`- [ ] Blocked: ${longRun.warning}`]);
+            await ctx.sayLocal(longRun.warning, "warn").catch(() => {});
+            ctx.escalate(longRun.warning, {
+              distanceM: longRun.distanceM,
+              clicks: longRun.clicks,
+              km: longRun.km,
+              etaSec: longRun.etaSec,
+              overrideFlag: "--allow-long-run",
+            });
+            return {
+              summary: `Aborted: outdoor run ${longRun.clicks} clicks (${longRun.km} km, ~${formatEta(longRun.etaSec)}) exceeds 2,400m gate`,
+              data: {
+                distanceM: longRun.distanceM,
+                clicks: longRun.clicks,
+                km: longRun.km,
+                etaSec: longRun.etaSec,
+                longRunBlocked: true,
+              },
+            };
+          }
           const coordLabel = formatOutdoorCoords(resolved.outdoorCoords);
           const waypointLabel =
             typeof args.label === "string" && args.label.trim().length > 0
@@ -980,6 +1244,9 @@ export default defineTask({
             gait,
             maxSteps,
             maxDropHeight,
+            ...(target.category === "portal" && (thenArg === "use" || thenArg === "open")
+              ? { excludePortalGuid: target.guid }
+              : {}),
             ...(target.isHostile ? { focusTargetGuid: target.guid } : {}),
             ...(autoLootHook ? { onCombatCleared: autoLootHook } : {}),
           });
@@ -1017,9 +1284,30 @@ export default defineTask({
                 : ` (pickup failed: ${pickupRes.error})`;
               extraData = pickupRes.picked
                 ? { pickedUp: true }
-                : { pickedUp: false, pickupError: pickupRes.error };
+                : {
+                    pickedUp: false,
+                    pickupError: pickupRes.error,
+                    ...(pickupRes.inventoryFull ? { inventoryFull: true } : {}),
+                  };
+              if (!pickupRes.picked && pickupRes.inventoryFull) {
+                ctx.escalate(
+                  `Inventory full while picking up ${target.name} (${pickupRes.error})`,
+                  { entityGuid: target.guid, inventoryFull: true },
+                );
+              }
             } else if (thenArg === "loot") {
-              const lootRes = await openAndLootWorldContainer(ctx, target.guid, target.name);
+              const lootRes = await openAndLootWorldContainer(
+                ctx,
+                target.guid,
+                target.name,
+                null,
+                keyGuid !== null || matchTerms.length > 0
+                  ? {
+                      ...(keyGuid !== null ? { keyGuid } : {}),
+                      ...(matchTerms.length > 0 ? { matchTerms } : {}),
+                    }
+                  : undefined,
+              );
               if (!lootRes.opened) {
                 actionNote = lootRes.locked
                   ? " (locked)"
@@ -1174,9 +1462,22 @@ export default defineTask({
                 landblockBlock(tnRecall.landblockId) === TOWN_NETWORK_BLOCK
               ) {
                 inTownNetwork = true;
-              } else {
+              } else if (tnRecall.recalled) {
                 ctx.escalate(
-                  `No direct portal to "${toTown}" and no nearby Portal to Town Network found.`,
+                  `Portal recall "${tnRecall.label ?? "lastRecallablePortal"}" landed at ${tnRecall.where ?? "an unexpected location"} instead of Town Network.`,
+                );
+                return {
+                  summary: `Portal recall missed Town Network (landed at ${tnRecall.where ?? "unknown"})`,
+                };
+              } else {
+                const inMarketplace =
+                  curSelf.position != null &&
+                  landblockBlock(curSelf.position.landblockId) === MARKETPLACE_BLOCK;
+                const hint = inMarketplace
+                  ? `Marketplace (${formatHexId(MARKETPLACE_BLOCK)}) has no nearby Portal to Town Network; out of combat, recall to "lifestone" ({"kind":"recall","destination":"lifestone"}) or use a town/hub portal gem.`
+                  : `Out of combat, recall to "lifestone" ({"kind":"recall","destination":"lifestone"}) for Town Network access — avoid "marketplace" (no Town Network portal) and note "portal" is not a valid recall destination.`;
+                ctx.escalate(
+                  `No direct portal to "${toTown}" and no nearby Portal to Town Network found. ${hint}`,
                 );
                 return { summary: `No route to "${toTown}" from here` };
               }
@@ -1198,11 +1499,25 @@ export default defineTask({
             // sweep the wing tips with `seek-portal` so out-of-PVS town portals (e.g. Sanamar in
             // Annex wing) spawn and are entered automatically.
             const tnSelf = startedInTownNetwork ? curSelf : await ctx.client.getSelf(ctx.signal);
-            const tnCells = await ctx.client
-              .getWorldCells({ landblock: TOWN_NETWORK_BLOCK }, ctx.signal)
-              .catch(() => null);
+            const [tnCells, tnPortals] = await Promise.all([
+              ctx.client
+                .getWorldCells({ landblock: TOWN_NETWORK_BLOCK }, ctx.signal)
+                .catch(() => null),
+              ctx.client
+                .getEntities(
+                  { category: "portal", maxDistance: 200, limit: 200, worldOnly: true },
+                  ctx.signal,
+                )
+                .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+            ]);
+            const knownPortalCells = new Set<number>();
+            for (const p of tnPortals) {
+              if (p.position && landblockBlock(p.position.landblockId) === TOWN_NETWORK_BLOCK) {
+                knownPortalCells.add(toUint32(p.position.landblockId));
+              }
+            }
             const wingAnchors = tnCells
-              ? selectTownNetworkWingAnchors(tnCells.cells, tnSelf.position)
+              ? selectTownNetworkWingAnchors(tnCells.cells, tnSelf.position, knownPortalCells)
               : [];
             if (wingAnchors.length > 0) {
               ctx.hud.setProgress([
@@ -1230,6 +1545,19 @@ export default defineTask({
                 ctx.hud.setProgress([`- [x] Arrived in **${toTown}** (${where})`]);
                 return {
                   summary: `Arrived in ${toTown} (${where}) via ${sweep.spottedEntity?.name ?? `${toTown} portal`}.`,
+                };
+              }
+              if (!sweep.reached) {
+                // `traverse` already emitted a structured escalation (e.g. unexpected-teleport);
+                // stop immediately instead of scanning the new location or double-escalating.
+                const code = sweep.escalation?.code ?? sweep.reason;
+                const summary =
+                  code === "unexpected-teleport"
+                    ? `Town Network sweep aborted by unexpected teleport while searching for "${toTown}"`
+                    : `Town Network sweep stopped before finding "${toTown}" portal (${code})`;
+                return {
+                  summary,
+                  ...(sweep.escalation ? { data: { escalation: sweep.escalation } } : {}),
                 };
               }
               destPortal = await findNearbyPortal(ctx, toTown);

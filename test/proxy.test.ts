@@ -507,4 +507,195 @@ describe("daemon gated /v1/* proxy", () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("guards /daemon/idle against live hostiles, warns in dungeons, and auto-clears on gameplay commands", async () => {
+    let selfLandblock = 0xa9b4_0019; // Outdoor Holtburg
+    let recentAttackers: number[] = [];
+    let nearbyMonsters: Array<Record<string, unknown>> = [];
+
+    const mockH3d = http.createServer(async (req, res) => {
+      if (req.url === "/v1/self") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            guid: 0x5006d71c,
+            name: "Netherclank",
+            health: 219,
+            healthMax: 219,
+            stamina: 298,
+            staminaMax: 298,
+            mana: 367,
+            manaMax: 367,
+            combatMode: "peace",
+            position: { landblockId: selfLandblock, coords: { x: 10, y: 10, z: 0 } },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/combat") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ recentAttackers }));
+        return;
+      }
+      if (req.url?.startsWith("/v1/entities")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(nearbyMonsters));
+        return;
+      }
+      if (req.url === "/v1/command" && req.method === "POST") {
+        for await (const _chunk of req) {
+          // drain body
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true, settled: true, timedOut: false }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(mockH3d);
+    await new Promise<void>((resolve) => mockH3d.listen(0, "127.0.0.1", resolve));
+    const h3dPort = (mockH3d.address() as { port: number }).port;
+    const apiUrl = `http://127.0.0.1:${h3dPort}`;
+
+    let idleState: { reason: string; quiet: boolean; enteredAt: number } | null = null;
+    const inbox = new InboxQueue();
+    const hud = makeFakeHud();
+    const supervisor = new TaskSupervisor({
+      rootDir: process.cwd(),
+      inbox,
+      hud,
+      stopInGame: async () => {},
+    });
+    const daemon = createDaemonServer({
+      apiUrl,
+      startedAt: Date.now(),
+      client: new LiveApiClient({ baseUrl: apiUrl }),
+      bridge: {
+        connected: true,
+        info: {
+          accountName: "test",
+          apiVersion: "1.0",
+          client: "holtburger-cli",
+          capabilities: [],
+          lifecycle: "in-world",
+          lifecycleDetail: { kind: "in-world" },
+          movementPolicy: "navigation",
+          worldGeneration: 1,
+          automationPaused: false,
+          entityCollisionEnabled: false,
+          latestEventSeq: 1,
+        },
+        latestEventSeq: 1,
+        getSelfSummary: () => null,
+        refreshSelf: async () => {},
+      },
+      inbox,
+      supervisor,
+      hud,
+      getIdleState: () => idleState,
+      setIdleState: (next) => {
+        idleState = next;
+      },
+      onActivityDetected: () => {
+        idleState = null;
+      },
+      onShutdown: async () => {},
+    });
+    servers.push(daemon.server);
+    const daemonPort = await daemon.listen(0);
+    const base = `http://127.0.0.1:${daemonPort}`;
+
+    // Nearby hostile within 30m -> hard-rejected with 409.
+    nearbyMonsters = [
+      {
+        guid: 0x80000001,
+        name: "Copper Legion Castle Guard",
+        isHostile: true,
+        isDead: false,
+        distanceToSelf: 12,
+        position: { landblockId: selfLandblock, coords: { x: 22, y: 10, z: 0 } },
+      },
+    ];
+    const unsafeRes = await fetch(`${base}/daemon/idle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: "Goal complete" }),
+    });
+    expect(unsafeRes.status).toBe(409);
+    expect(idleState).toBeNull();
+
+    // Recent attacker even with no nearby entity -> hard-rejected with 409.
+    nearbyMonsters = [];
+    recentAttackers = [0x80000001];
+    const attackerRes = await fetch(`${base}/daemon/idle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: "Goal complete" }),
+    });
+    expect(attackerRes.status).toBe(409);
+    expect(idleState).toBeNull();
+
+    // Clear outdoor town -> succeeds cleanly without warnings and shows in /daemon/status.
+    recentAttackers = [];
+    const okRes = await fetch(`${base}/daemon/idle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: "Goal complete: Lv 60" }),
+    });
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      idle: { reason: string; quiet: boolean };
+      warnings?: string[];
+    };
+    expect(okBody.idle.reason).toBe("Goal complete: Lv 60");
+    expect(okBody.idle.quiet).toBe(false);
+    expect(okBody.warnings).toBeUndefined();
+
+    const statusBody = (await (await fetch(`${base}/daemon/status`)).json()) as {
+      idle: { reason: string } | null;
+    };
+    expect(statusBody.idle?.reason).toBe("Goal complete: Lv 60");
+
+    // Chat (`./bot say`) must NOT clear idle mode, while a real gameplay command DOES clear it.
+    await fetch(`${base}/v1/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-holtburger-agent-caller": "cli" },
+      body: JSON.stringify({
+        command: { kind: "chat", action: { kind: "say", message: "Chilling at Lv 60!" } },
+      }),
+    });
+    expect(idleState).not.toBeNull();
+
+    await fetch(`${base}/v1/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-holtburger-agent-caller": "cli" },
+      body: JSON.stringify({ command: { kind: "recall", destination: "lifestone" } }),
+    });
+    expect(idleState).toBeNull();
+
+    // Non-hub indoor dungeon cell succeeds with a respawn soft-warning and supports quiet + clear.
+    selfLandblock = 0x5d47_016b;
+    const dungeonRes = await fetch(`${base}/daemon/idle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: "Waiting on owner", quiet: true }),
+    });
+    expect(dungeonRes.status).toBe(200);
+    const dungeonBody = (await dungeonRes.json()) as {
+      idle: { quiet: boolean };
+      warnings?: string[];
+    };
+    expect(dungeonBody.idle.quiet).toBe(true);
+    expect(dungeonBody.warnings?.[0]).toMatch(/indoor dungeon cell/i);
+
+    const clearRes = await fetch(`${base}/daemon/idle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ clear: true }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(idleState).toBeNull();
+  });
 });

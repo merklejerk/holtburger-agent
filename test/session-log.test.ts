@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { extractHudGoals, formatHudStatus } from "../src/daemon/hud.js";
 import {
+  BUFFBOT_CAST_REFRESH_MS,
   computeCompactFileDiff,
   type SessionEvent,
   SessionRecorder,
@@ -722,5 +723,133 @@ describe("session-log", () => {
     );
     expect(deaths).toHaveLength(1);
     expect(deaths[0]?.kind === "struggle" ? deaths[0].summary : "").toBe("You died!");
+  });
+
+  it("tracks lastBrainActivityAt only for Brain-driven actions and ignores ambient chatter or worker commands", () => {
+    const rootDir = createTempDir();
+    let clock = 1_798_755_000_000;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "Netherclank",
+      now: () => clock,
+    });
+    expect(rec.getLastBrainActivityAt()).toBe(0);
+
+    clock += 1_000;
+    rec.recordCliAction("inventory", "Inventory give");
+    expect(rec.getLastBrainActivityAt()).toBe(clock);
+    const afterCli = clock;
+
+    // Worker command result and ambient dialog must not advance Brain activity timestamp.
+    clock += 5_000;
+    rec.recordCommandResult({ caller: "worker", commandKind: "steer", status: 200 });
+    expect(rec.getLastBrainActivityAt()).toBe(afterCli);
+
+    clock += 5_000;
+    rec.recordCommandResult({ caller: "cli", commandKind: "inventory", status: 200 });
+    expect(rec.getLastBrainActivityAt()).toBe(clock);
+
+    clock += 5_000;
+    rec.recordTaskFinish("travel", "Reached Warden");
+    expect(rec.getLastBrainActivityAt()).toBe(clock);
+
+    clock += 5_000;
+    rec.recordTaskFail("combat", "boom");
+    expect(rec.getLastBrainActivityAt()).toBe(clock);
+  });
+
+  it("tracks inbound magic casts from a recently messaged player/buffbot without bumping brain activity or matching hostile debuffs", () => {
+    const rootDir = createTempDir();
+    let clock = 1_798_796_229_885;
+    const rec = new SessionRecorder({
+      rootDir,
+      characterName: () => "Netherclank",
+      now: () => clock,
+    });
+    rec.recordCommandResult({
+      caller: "cli",
+      commandKind: "chat",
+      status: 200,
+      command: {
+        kind: "chat",
+        action: {
+          kind: "tell",
+          target: { kind: "player", name: "The Buffing Cow" },
+          message: "void",
+        },
+      },
+    });
+    const afterTell = clock;
+    expect(rec.getLastBrainActivityAt()).toBe(afterTell);
+    expect(rec.getLastInboundBuffAt()).toBe(0);
+
+    // Hostile mob debuff must NOT advance inbound buff liveness.
+    clock += 20_000;
+    rec.recordLiveApiEvent(
+      {
+        seq: 1,
+        topic: "chat",
+        timestampMs: clock,
+        event: {
+          kind: "chat",
+          channel: "magic",
+          message: "Demented Zharalim cast Vulnerability Other IV on you",
+        },
+      },
+      null,
+    );
+    expect(rec.getLastInboundBuffAt()).toBe(0);
+
+    // Matching buffbot cast advances inbound buff liveness and refreshes window across 160s sequence.
+    clock += 42_000;
+    rec.recordLiveApiEvent(
+      {
+        seq: 2,
+        topic: "chat",
+        timestampMs: clock,
+        event: {
+          kind: "chat",
+          channel: "magic",
+          message: "The Buffing Cow cast Web of Deflection on you, refreshing Web of Deflection",
+        },
+      },
+      null,
+    );
+    expect(rec.getLastInboundBuffAt()).toBe(clock);
+    expect(rec.getLastBrainActivityAt()).toBe(afterTell);
+
+    clock += 50_000;
+    rec.recordLiveApiEvent(
+      {
+        seq: 3,
+        topic: "chat",
+        timestampMs: clock,
+        event: {
+          kind: "chat",
+          channel: "magic",
+          message: "The Buffing Cow cast Web of Defense on you, refreshing Web of Defense",
+        },
+      },
+      null,
+    );
+    expect(rec.getLastInboundBuffAt()).toBe(clock);
+
+    // After BUFFBOT_CAST_REFRESH_MS of silence the refresh window expires.
+    clock += BUFFBOT_CAST_REFRESH_MS + 1_000;
+    const prevBuffAt = rec.getLastInboundBuffAt();
+    rec.recordLiveApiEvent(
+      {
+        seq: 4,
+        topic: "chat",
+        timestampMs: clock,
+        event: {
+          kind: "chat",
+          channel: "magic",
+          message: "The Buffing Cow cast Web of Resistance on you, refreshing Web of Resistance",
+        },
+      },
+      null,
+    );
+    expect(rec.getLastInboundBuffAt()).toBe(prevBuffAt);
   });
 });

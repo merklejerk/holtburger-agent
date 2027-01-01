@@ -138,7 +138,28 @@ export type InboxEvent =
       sinceTs: number;
       sessionFile: string | null;
       prompt: string;
+    }
+  | {
+      id: number;
+      ts: number;
+      kind: "idle-check-due";
+      source: { kind: "system" };
+      /** Milliseconds elapsed since the last active task or Brain action. */
+      idleMs: number;
+      /** 1-based nudge count during this idle stretch (backs off and caps to avoid infinite loops). */
+      attempt: number;
+      detail: string;
     };
+
+/** Explicit idle-park state entered by the Brain (`./bot idle`) when a goal is complete or blocked on the owner. */
+export interface IdleState {
+  /** Human-readable reason the Brain parked (e.g. "Goal complete: Lv 60" or "Waiting on owner"). */
+  reason: string;
+  /** When true, mutes all passive cadence timers immediately; when false, allows one-shot activity-gated Critic/SRE wrap-up to drain. */
+  quiet: boolean;
+  /** Wall-clock UTC epoch ms when idle mode was entered. */
+  enteredAt: number;
+}
 
 /** Compact summary of the currently supervised task worker. */
 export interface ActiveTaskSummary {
@@ -184,6 +205,8 @@ export interface DaemonStatus {
   startedAt: number;
   mode: BotMode;
   pauseReasons: PauseReason[];
+  /** Non-null when the Brain explicitly parked via `./bot idle` (auto-clears on user prompt, task, command, or attack). */
+  idle?: IdleState | null;
   multiplayer: boolean;
   lifecycle: string;
   characterName: string | null;
@@ -203,6 +226,7 @@ export interface WaitResponse {
   timedOut: boolean;
   mode: BotMode;
   pauseReasons: PauseReason[];
+  idle?: IdleState | null;
   activeTask: ActiveTaskSummary | null;
   multiplayer: boolean;
   events: InboxEvent[];

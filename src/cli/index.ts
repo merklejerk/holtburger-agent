@@ -588,6 +588,7 @@ function printHelp(): void {
       "  stop                                                    Stop active task and halt movement/combat",
       "  pause                                                   Pause automation and wait",
       "  resume                                                  Resume after user pause/takeover",
+      '  idle "<reason>" [--quiet] | idle --clear                Park cleanly (keeps standby-defense; --quiet mutes wrap-up audits)',
       "  multiplayer <on|off>                                    Toggle fellowship 'bot, ...' listener",
       "",
       "Communication & HUD:",
@@ -1509,6 +1510,21 @@ async function main(): Promise<void> {
     case "resume":
       await callDaemonAndPrint(rootDir, "POST", `/daemon/${subcommand}`);
       return;
+
+    case "idle": {
+      const clear = flags.clear === true || positional[0]?.toLowerCase() === "off";
+      if (clear) {
+        await callDaemonAndPrint(rootDir, "POST", "/daemon/idle", { clear: true });
+        return;
+      }
+      const reason = positional.join(" ").trim();
+      const quiet = flags.quiet === true;
+      await callDaemonAndPrint(rootDir, "POST", "/daemon/idle", {
+        ...(reason ? { reason } : {}),
+        ...(quiet ? { quiet: true } : {}),
+      });
+      return;
+    }
 
     case "multiplayer":
     case "mp": {

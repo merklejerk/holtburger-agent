@@ -1,32 +1,57 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
+  ARMOR_BUFF_TIMESTAMPS_NAMESPACE,
+  type ArmorBuffTimestamps,
+  applyOptimisticPickup,
   BURDEN_UNITS_PER_STRENGTH,
+  buildEquippedItemNameSet,
   buildLoadoutDigest,
   buildProgressionDigest,
+  collectArmorBuffTimerWarnings,
   collectLaunchWarnings,
   DEFAULT_AMMO_BURDEN_UNITS,
   EXPIRING_BUFF_THRESHOLD_SEC,
   evaluateBurdenGuard,
   formatInventorySlotsWarning,
+  formatLoosePyrealsWarning,
   HIGH_BURDEN_WARNING_THRESHOLD,
+  HIGH_PYREAL_STACKS_WARNING_THRESHOLD,
+  LOW_ESSENCE_CHARGES_THRESHOLD,
   LOW_FREE_SLOTS_WARNING_THRESHOLD,
   MAX_CHEAPEST_NEXT_RANKS,
   MAX_MAIN_PACK_SLOTS,
   MAX_SIDE_PACKS,
-  MIN_ARMOR_PIECES_FOR_IMPEN_WARNING,
+  MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING,
   OVERBURDENED_THRESHOLD,
+  PACK0_BYPASS_STATE_NAMESPACE,
+  parseArmorBuffCastOutcomeMessage,
+  parseArmorBuffExpiryMessage,
+  recordArmorBuffCast,
+  recordArmorBuffExpiry,
+  recordPack0Bypass,
   SPECIALIZATION_CREDITS_CAP,
+  seedPack0Bypass,
+  selectPickupContainerGuid,
   summarizeInventorySlots,
+  summarizeSummonSupply,
 } from "../src/sdk/audit-loadout.js";
 import {
+  BRAIN_STALL_WATCHDOG_MS,
   buildSessionDigest,
   CLI_STEER_CORRELATION_MS,
   DEATH_DEDUPE_MS,
+  DEFAULT_IDLE_CHECK_MAX_ATTEMPTS,
+  DEFAULT_IDLE_CHECK_MS,
+  DEFAULT_IDLE_CHECK_REPEAT_MS,
   FLEE_PING_PONG_WINDOW_MS,
+  RECALL_UNDER_FIRE_WINDOW_MS,
   SRE_ANOMALY_SPIKE_THRESHOLD,
+  SRE_SUMMON_SPAWN_FAIL_THRESHOLD,
   SRE_TARGET_THRASH_MIN_KILLS,
   SRE_TARGET_THRASH_RATIO,
+  stepBrainStallWatchdog,
+  stepIdleCheckWatchdog,
   YOURE_TOO_BUSY_DEDUPE_MS,
 } from "../src/sdk/audit-session.js";
 import {
@@ -34,7 +59,12 @@ import {
   MAX_TIMELINE_LINES,
   TIMELINE_IDLE_GAP_MS,
 } from "../src/sdk/audit-timeline.js";
-import type { StrategistGearDetail } from "../src/sdk/strategy.js";
+import {
+  resolveIdleCheckMs,
+  type StrategistGearDetail,
+  shouldRunStrategistCadenceCheckin,
+} from "../src/sdk/strategy.js";
+import { createMemoryStateStore } from "./helpers.js";
 
 function makeGear(
   overrides: Partial<StrategistGearDetail> & { guid: number; name: string },
@@ -221,6 +251,9 @@ describe("buildLoadoutDigest", () => {
         unbuffedAl: null,
         effectiveAl: 315,
         hasImpenetrability: true,
+        activeImpenTier: 4,
+        latentImpenTier: null,
+        activeBanes: {},
       },
     ]);
     expect(digest.missingCoverage).toContain("feet");
@@ -771,6 +804,52 @@ describe("buildSessionDigest", () => {
     expect(digest.anomalies.counts.YoureTooBusy ?? 0).toBe(0);
   });
 
+  it("suppresses full-container dialog and wrong-item NPC inventory rejections without masking server errors", () => {
+    const t0 = 1_798_775_762_721;
+    const events: Record<string, unknown>[] = [
+      {
+        ts: t0,
+        kind: "dialog",
+        channel: "system",
+        message: "Unable to put Large Kite Shield into container",
+      },
+      {
+        ts: t0,
+        kind: "struggle",
+        category: "error-notice",
+        summary: "wire: Inventory save failed for 0x819A0D1E",
+        details: { source: "wire", message: "Inventory save failed for 0x819A0D1E" },
+      },
+      {
+        ts: t0 + 10_000,
+        kind: "struggle",
+        category: "error-notice",
+        summary:
+          "wire: Inventory save failed for 0x80127042: Warden doesn't know what to do with that.",
+        details: {
+          source: "wire",
+          message:
+            "Inventory save failed for 0x80127042: Warden doesn't know what to do with that.",
+        },
+      },
+      {
+        ts: t0 + 20_000,
+        kind: "struggle",
+        category: "error-notice",
+        summary: "wire: Inventory save failed for 0x80000099: Database write timeout.",
+        details: {
+          source: "wire",
+          message: "Inventory save failed for 0x80000099: Database write timeout.",
+        },
+      },
+    ];
+    const digest = buildSessionDigest(events, t0);
+    expect(digest.anomalies.counts["inventory-save-failed"]).toBe(1);
+    expect(digest.anomalies.repros["inventory-save-failed"]?.[0]?.summary).toContain(
+      "Database write timeout",
+    );
+  });
+
   it("tracks silent quality-of-play signals: overwhelmed aborts, summon failures, flee incomplete, and flee ping-pong", () => {
     const t0 = 1_798_673_200_000;
     const events: Record<string, unknown>[] = [
@@ -837,6 +916,32 @@ describe("buildSessionDigest", () => {
     expect(digest.anomalies.counts["summon-rejected"]).toBe(1);
     expect(digest.anomalies.counts["flee-ping-pong"]).toBe(1);
     expect(digest.anomalies.counts["flee-incomplete"]).toBe(1);
+  });
+
+  it("uses the higher threshold for transient summon-spawn-failed notices before waking SRE", () => {
+    const t0 = 1_700_150_000_000;
+    const makeFailEvents = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        ts: t0 + idx * 45_000,
+        kind: "dialog",
+        channel: "system",
+        message: "Couldn't spawn Netherclank's Golem",
+      }));
+
+    const belowThreshold = buildSessionDigest(makeFailEvents(SRE_ANOMALY_SPIKE_THRESHOLD), t0);
+    expect(belowThreshold.anomalies.counts["summon-spawn-failed"]).toBe(
+      SRE_ANOMALY_SPIKE_THRESHOLD,
+    );
+    expect(belowThreshold.shouldTriggerSre).toBe(false);
+
+    const atThreshold = buildSessionDigest(makeFailEvents(SRE_SUMMON_SPAWN_FAIL_THRESHOLD), t0);
+    expect(atThreshold.anomalies.counts["summon-spawn-failed"]).toBe(
+      SRE_SUMMON_SPAWN_FAIL_THRESHOLD,
+    );
+    expect(atThreshold.shouldTriggerSre).toBe(true);
+    expect(atThreshold.sreReasons).toEqual([
+      `${SRE_SUMMON_SPAWN_FAIL_THRESHOLD}x summon-spawn-failed`,
+    ]);
   });
 
   it("flags cross-flee A->B then B->A ping-pong within 2m while ignoring forward flees, expired history, and post-teleport flees", () => {
@@ -1167,6 +1272,437 @@ describe("summarizeInventorySlots & formatInventorySlotsWarning", () => {
       `Only 2/${MAX_SIDE_PACKS} side packs — buy 65p vendor Packs`,
     );
   });
+
+  it("counts Vanilla EoR spell foci toward both sidePackCount and Pack0 item usage", () => {
+    const selfGuid = 0x5006d71c;
+    const sixBags = Array.from({ length: MAX_SIDE_PACKS - 1 }, (_, i) => ({
+      guid: 0x80002000 + i,
+      name: i === 1 ? "Sack" : "Pack",
+      itemCapacity: 24,
+      items: [],
+      pendingItemCount: 0,
+    }));
+    const summary = summarizeInventorySlots(
+      {
+        openWorldContainer: null,
+        containers: [
+          {
+            guid: selfGuid,
+            name: "Player",
+            itemCapacity: MAX_MAIN_PACK_SLOTS,
+            items: [
+              ...sixBags.map((b) => ({
+                guid: b.guid,
+                name: b.name,
+                category: "container" as const,
+                container: selfGuid,
+                isRare: false,
+                useCapability: "unavailable" as const,
+              })),
+              {
+                guid: 0x80003001,
+                name: "Foci of Shadow",
+                category: "item" as const,
+                container: selfGuid,
+                isRare: false,
+                useCapability: "unavailable" as const,
+              },
+              {
+                guid: 0x80003002,
+                name: "Lead Scarab",
+                category: "item" as const,
+                container: selfGuid,
+                isRare: false,
+                useCapability: "unavailable" as const,
+              },
+            ],
+            pendingItemCount: 0,
+          },
+          ...sixBags,
+        ],
+      },
+      selfGuid,
+    );
+    expect(summary?.sidePackCount).toBe(MAX_SIDE_PACKS);
+    expect(summary?.capacity).toBe(MAX_MAIN_PACK_SLOTS + (MAX_SIDE_PACKS - 1) * 24);
+    expect(summary?.used).toBe(2);
+    expect(summary?.bags[0]?.used).toBe(2);
+    expect(formatInventorySlotsWarning(summary)).toBeNull();
+  });
+
+  it("routes pickup to the roomiest side pack when Pack0 is full (including Spell Foci) or excluded", () => {
+    const selfGuid = 0x5006d71c;
+    const sackGuid = 0x816eda93;
+    const partialPackGuid = 0x801ebc12;
+    const corpseGuid = 0x80999999;
+    const fullWithFoci = {
+      openWorldContainer: corpseGuid,
+      containers: [
+        {
+          guid: selfGuid,
+          name: "Player",
+          itemCapacity: MAX_MAIN_PACK_SLOTS,
+          pendingItemCount: 0,
+          items: [
+            ...Array.from({ length: MAX_MAIN_PACK_SLOTS - 2 }, (_, i) => ({
+              guid: 1000 + i,
+              name: `Item ${i}`,
+              category: "item" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            })),
+            {
+              guid: 0x80b03877,
+              name: "Foci of Artifice",
+              category: "item" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            },
+            {
+              guid: 0x8170c551,
+              name: "Foci of Shadow",
+              category: "item" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            },
+            {
+              guid: sackGuid,
+              name: "Sack",
+              category: "container" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            },
+            {
+              guid: partialPackGuid,
+              name: "Pack",
+              category: "container" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            },
+          ],
+        },
+        {
+          guid: partialPackGuid,
+          name: "Pack",
+          itemCapacity: 24,
+          pendingItemCount: 0,
+          items: Array.from({ length: 10 }, (_, i) => ({
+            guid: 5000 + i,
+            name: `Stored ${i}`,
+            category: "item" as const,
+            container: partialPackGuid,
+            isRare: false,
+            useCapability: "unavailable" as const,
+          })),
+        },
+        {
+          guid: sackGuid,
+          name: "Sack",
+          itemCapacity: 24,
+          pendingItemCount: 0,
+          items: [],
+        },
+        {
+          guid: corpseGuid,
+          name: "Corpse",
+          itemCapacity: 40,
+          pendingItemCount: 0,
+          items: [],
+        },
+      ],
+    };
+
+    const summary = summarizeInventorySlots(fullWithFoci, selfGuid);
+    expect(summary?.bags[0]).toMatchObject({
+      name: "Pack0",
+      used: MAX_MAIN_PACK_SLOTS,
+      capacity: MAX_MAIN_PACK_SLOTS,
+      free: 0,
+    });
+    expect(formatInventorySlotsWarning(summary)).toContain("Pack0 full");
+    expect(selectPickupContainerGuid(fullWithFoci, selfGuid)).toBe(sackGuid);
+    expect(selectPickupContainerGuid(fullWithFoci, selfGuid, new Set([sackGuid]))).toBe(
+      partialPackGuid,
+    );
+
+    const afterPickup = applyOptimisticPickup(fullWithFoci, sackGuid, selfGuid);
+    expect(afterPickup.containers.find((c) => c.guid === sackGuid)?.pendingItemCount).toBe(1);
+    expect(fullWithFoci.containers.find((c) => c.guid === sackGuid)?.pendingItemCount).toBe(0);
+
+    // Pack0 with space returns null (default allocation), unless Pack0 itself is excluded.
+    const pack0WithSpace = {
+      ...fullWithFoci,
+      containers: fullWithFoci.containers.map((c) =>
+        c.guid === selfGuid ? { ...c, items: c.items.slice(1) } : c,
+      ),
+    };
+    expect(selectPickupContainerGuid(pack0WithSpace, selfGuid)).toBeNull();
+    expect(selectPickupContainerGuid(pack0WithSpace, selfGuid, new Set([selfGuid]))).toBe(sackGuid);
+  });
+
+  it("warns when Pack0 is nearly full while side packs remain roomy", () => {
+    const selfGuid = 0x5006d71c;
+    const makeSummary = (pack0Used: number) =>
+      summarizeInventorySlots(
+        {
+          openWorldContainer: null,
+          containers: [
+            {
+              guid: selfGuid,
+              name: "Player",
+              itemCapacity: MAX_MAIN_PACK_SLOTS,
+              pendingItemCount: 0,
+              items: Array.from({ length: pack0Used }, (_, i) => ({
+                guid: 1000 + i,
+                name: `Item ${i}`,
+                category: "item" as const,
+                container: selfGuid,
+                isRare: false,
+                useCapability: "unsupported" as const,
+              })),
+            },
+            ...Array.from({ length: MAX_SIDE_PACKS }, (_, i) => ({
+              guid: 0x80000200 + i,
+              name: `Pack ${i + 1}`,
+              itemCapacity: 24,
+              pendingItemCount: 0,
+              items: [],
+            })),
+          ],
+        },
+        selfGuid,
+      );
+
+    expect(
+      formatInventorySlotsWarning(
+        makeSummary(MAX_MAIN_PACK_SLOTS - LOW_FREE_SLOTS_WARNING_THRESHOLD - 1),
+      ),
+    ).toBeNull();
+    const nearlyFull = formatInventorySlotsWarning(
+      makeSummary(MAX_MAIN_PACK_SLOTS - LOW_FREE_SLOTS_WARNING_THRESHOLD),
+    );
+    expect(nearlyFull).toContain("Pack0 nearly full");
+    expect(nearlyFull).toContain("compact Pyreals");
+  });
+
+  it("warns on uncompacted loose Pyreal stacks and ignores Trade Notes, Pyreal Scarabs, and open world containers", () => {
+    const selfGuid = 0x5006d71c;
+    const corpseGuid = 0x80999999;
+    const makeMoney = (guid: number, name: string, stackCount: number, container = selfGuid) => ({
+      guid,
+      name,
+      category: "money" as const,
+      container,
+      stackCount,
+      isRare: false,
+      useCapability: "unsupported" as const,
+    });
+    const playerBag = {
+      guid: selfGuid,
+      name: "Player",
+      itemCapacity: MAX_MAIN_PACK_SLOTS,
+      pendingItemCount: 0,
+      items: [
+        ...Array.from({ length: HIGH_PYREAL_STACKS_WARNING_THRESHOLD - 1 }, (_, i) =>
+          makeMoney(2000 + i, "Pyreal", 25_000),
+        ),
+        makeMoney(2901, "Trade Note (250,000)", 1),
+        {
+          guid: 2902,
+          name: "Pyreal Scarab",
+          category: "consumable" as const,
+          container: selfGuid,
+          stackCount: 50,
+          isRare: false,
+          useCapability: "unsupported" as const,
+        },
+      ],
+    };
+    const corpseBag = {
+      guid: corpseGuid,
+      name: "Corpse",
+      itemCapacity: 40,
+      pendingItemCount: 0,
+      items: [makeMoney(3000, "Pyreal", 5_000, corpseGuid)],
+    };
+    const belowThreshold = {
+      openWorldContainer: corpseGuid,
+      containers: [playerBag, corpseBag],
+    };
+    expect(formatLoosePyrealsWarning(belowThreshold)).toBeNull();
+
+    const bloated = {
+      openWorldContainer: corpseGuid,
+      containers: [
+        { ...playerBag, items: [...playerBag.items, makeMoney(2500, "Pyreal", 12_500)] },
+        corpseBag,
+      ],
+    };
+    const msg = formatLoosePyrealsWarning(bloated);
+    expect(msg).toContain(`Uncompacted Pyreals: ${HIGH_PYREAL_STACKS_WARNING_THRESHOLD} stack(s)`);
+    expect(msg).toContain("Trade Notes");
+    expect(
+      collectLaunchWarnings({ self: { guid: selfGuid, burden: 0.5 }, inventory: bloated }).warnings,
+    ).toContain(msg);
+    expect(buildLoadoutDigest({ inventory: bloated }).warnings).toContain(msg);
+  });
+
+  it("persists Pack0 save-failure bypass across tasks and auto-clears when Pack0 frees space", () => {
+    const selfGuid = 0x5006d71c;
+    const store = new Map<string, unknown>();
+    const fakeState = {
+      rootDir: "/tmp/fake",
+      identity: { worldName: "Coldeve", characterName: "Test", characterGuid: selfGuid },
+      hasScope: () => true,
+      resolvePath: (_s: string, ns: string) => ns,
+      get: <T>(_s: string, ns: string) => (store.get(ns) as T | undefined) ?? null,
+      set: (_s: string, ns: string, v: unknown) => {
+        store.set(ns, v);
+      },
+      update: <T>(_s: string, ns: string, fn: (c: T | null) => T) => {
+        const next = fn((store.get(ns) as T | undefined) ?? null);
+        store.set(ns, next);
+        return next;
+      },
+      delete: (_s: string, ns: string) => store.delete(ns),
+      list: () => [...store.keys()],
+    };
+    const makeInv = (regularCount: number, sidePackCount = 1) => ({
+      openWorldContainer: null,
+      containers: [
+        {
+          guid: selfGuid,
+          name: "Player",
+          itemCapacity: MAX_MAIN_PACK_SLOTS,
+          pendingItemCount: 0,
+          items: [
+            ...Array.from({ length: regularCount }, (_, i) => ({
+              guid: 1000 + i,
+              name: `Item ${i}`,
+              category: "item" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unsupported" as const,
+            })),
+            ...Array.from({ length: sidePackCount }, (_, i) => ({
+              guid: 0x80000200 + i,
+              name: "Pack",
+              category: "container" as const,
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+            })),
+          ],
+        },
+      ],
+    });
+
+    const inv100 = makeInv(100, 5);
+    expect(recordPack0Bypass(fakeState, inv100, selfGuid, 1234)).toEqual({
+      failedAtUsed: 100,
+      failedAtRaw: 105,
+      recordedAt: 1234,
+    });
+    expect(store.has(PACK0_BYPASS_STATE_NAMESPACE)).toBe(true);
+
+    // Same occupancy -> seeds Pack0 exclusion.
+    const excluded1 = new Set<number>();
+    expect(seedPack0Bypass(fakeState, makeInv(100, 5), selfGuid, excluded1)).not.toBeNull();
+    expect(excluded1.has(selfGuid)).toBe(true);
+
+    // Fewer items in Pack0 -> auto-clears stored bypass.
+    const excluded2 = new Set<number>();
+    expect(seedPack0Bypass(fakeState, makeInv(99, 5), selfGuid, excluded2)).toBeNull();
+    expect(excluded2.has(selfGuid)).toBe(false);
+    expect(store.has(PACK0_BYPASS_STATE_NAMESPACE)).toBe(false);
+  });
+
+  it("warns on low carried scarabs or prismatic tapers without false-warning non-casters", () => {
+    const selfGuid = 0x5006d71c;
+    const baseInv = {
+      openWorldContainer: null,
+      containers: [
+        {
+          guid: selfGuid,
+          name: "Player",
+          itemCapacity: MAX_MAIN_PACK_SLOTS,
+          items: [
+            {
+              guid: 1,
+              name: "Silver Scarab",
+              category: "consumable",
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+              stackCount: 2,
+            },
+            {
+              guid: 2,
+              name: "Lead Scarab",
+              category: "consumable",
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+              stackCount: 25,
+            },
+            {
+              guid: 3,
+              name: "Prismatic Taper",
+              category: "spell_component",
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+              stackCount: 1,
+            },
+            {
+              guid: 4,
+              name: "Mechanical Scarab",
+              category: "jewelry",
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+              stackCount: 1,
+            },
+            {
+              guid: 5,
+              name: "Decorative Scarab",
+              category: "item",
+              container: selfGuid,
+              isRare: false,
+              useCapability: "unavailable" as const,
+              stackCount: 1,
+            },
+          ],
+          pendingItemCount: 0,
+        },
+      ],
+    };
+    const digest = buildLoadoutDigest({ inventory: baseInv });
+    expect(
+      digest.warnings.some((w) =>
+        w.includes("Low spell components: Prismatic Taper (1), Silver Scarab (2)"),
+      ),
+    ).toBe(true);
+    expect(digest.warnings.some((w) => w.includes("Lead Scarab"))).toBe(false);
+    expect(digest.warnings.some((w) => w.includes("Mechanical Scarab"))).toBe(false);
+    expect(digest.warnings.some((w) => w.includes("Decorative Scarab"))).toBe(false);
+
+    // Non-caster with 0 scarabs/tapers gets zero false warnings.
+    const meleeDigest = buildLoadoutDigest({
+      inventory: {
+        openWorldContainer: null,
+        containers: [
+          { guid: selfGuid, name: "Player", itemCapacity: 102, items: [], pendingItemCount: 0 },
+        ],
+      },
+    });
+    expect(meleeDigest.warnings.some((w) => w.includes("Low spell components"))).toBe(false);
+  });
 });
 
 describe("buildSessionDigest combat efficiency telemetry", () => {
@@ -1414,30 +1950,481 @@ describe("buildLoadoutDigest armor Impenetrability warning & buildProgressionDig
     });
   }
 
-  it("warns when >= MIN_ARMOR_PIECES_FOR_IMPEN_WARNING pieces lack Impenetrability, and clears once buffed", () => {
+  it("warns when >= MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING slots lack Impenetrability, and clears once buffed", () => {
     const unbuffedArmor = [
       makeArmor(1, "Helmet", "Head", false),
       makeArmor(2, "Breastplate", "Chest", false),
       makeArmor(3, "Gauntlets", "Hands", false),
       makeArmor(4, "Boots", "Feet", false),
     ];
-    expect(unbuffedArmor).toHaveLength(MIN_ARMOR_PIECES_FOR_IMPEN_WARNING);
+    expect(unbuffedArmor).toHaveLength(MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING);
     const unbuffedDigest = buildLoadoutDigest({ equipmentDetails: unbuffedArmor });
     expect(
       unbuffedDigest.warnings.some((w) =>
         w.includes(
-          `0/${MIN_ARMOR_PIECES_FOR_IMPEN_WARNING} worn armor pieces have Impenetrability`,
+          `0/${MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING} worn armor pieces (${MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING} slots) have active Impenetrability`,
         ),
       ),
     ).toBe(true);
 
     const partialBuffed = [...unbuffedArmor.slice(0, 3), makeArmor(4, "Boots", "Feet", true)];
     const buffedDigest = buildLoadoutDigest({ equipmentDetails: partialBuffed });
-    expect(buffedDigest.warnings.some((w) => w.includes("have Impenetrability"))).toBe(false);
+    expect(buffedDigest.warnings.some((w) => w.includes("have active Impenetrability"))).toBe(
+      false,
+    );
 
-    // Fewer than MIN_ARMOR_PIECES_FOR_IMPEN_WARNING pieces should not warn.
+    // Fewer than MIN_ARMOR_SLOTS_FOR_IMPEN_WARNING slots should not warn.
     const starterDigest = buildLoadoutDigest({ equipmentDetails: unbuffedArmor.slice(0, 3) });
-    expect(starterDigest.warnings.some((w) => w.includes("have Impenetrability"))).toBe(false);
+    expect(starterDigest.warnings.some((w) => w.includes("have active Impenetrability"))).toBe(
+      false,
+    );
+  });
+
+  it("catches 2-piece Robe+Gloves latent Impen II when Impen V is known, and tracks Bane tiers without false positives", () => {
+    const makeMultiSlotArmor = (
+      guid: number,
+      name: string,
+      coverage: string[],
+      spells: Array<{ id: number; role: string }>,
+      enchantment?: string,
+    ) =>
+      makeGear({
+        guid,
+        name,
+        slots: coverage,
+        inspection: {
+          guid,
+          name,
+          kind: "item",
+          details: {
+            armor: {
+              effective: 200,
+              unbuffed: 100,
+              ...(enchantment ? { enchantment } : {}),
+            },
+            coverage,
+            spells,
+          },
+        } as unknown as LiveApiSchemas["ObjectInspectionView"],
+      });
+
+    const knownSpells = [
+      { id: 1485, name: "Impenetrability V" },
+      { id: 1561, name: "Blade Bane V" },
+      { id: 51, name: "Impenetrability I" },
+    ];
+    const robe = makeMultiSlotArmor(
+      10,
+      "Pathwarden Robe",
+      ["chest", "abdomen", "upperarms", "lowerarms", "upperlegs", "lowerlegs", "feet", "head"],
+      [{ id: 1482, role: "item" }],
+    );
+    const gloves = makeMultiSlotArmor(11, "Gloves", ["hands"], [{ id: 1482, role: "item" }]);
+
+    const latentDigest = buildLoadoutDigest({
+      equipmentDetails: [robe, gloves],
+      knownSpells,
+    });
+    expect(latentDigest.warnings.some((w) => w.includes("latent item spell only"))).toBe(true);
+    expect(latentDigest.warnings.some((w) => w.includes("Impenetrability V"))).toBe(true);
+    expect(latentDigest.warnings.some((w) => w.includes("Blade Bane V (missing)"))).toBe(true);
+
+    // Active Bane alone with opaque `enchantment: "beneficial"` must NOT count as active Impen.
+    const baneOnlyRobe = makeMultiSlotArmor(
+      10,
+      "Pathwarden Robe",
+      ["chest", "abdomen", "upperarms", "lowerarms", "upperlegs", "lowerlegs", "feet", "head"],
+      [{ id: 1561, role: "active-enchantment" }],
+      "beneficial",
+    );
+    const baneOnlyGloves = makeMultiSlotArmor(
+      11,
+      "Gloves",
+      ["hands"],
+      [{ id: 1561, role: "active-enchantment" }],
+      "beneficial",
+    );
+    const baneOnlyDigest = buildLoadoutDigest({
+      equipmentDetails: [baneOnlyRobe, baneOnlyGloves],
+      knownSpells,
+    });
+    expect(baneOnlyDigest.armorCoverage.every((a) => !a.hasImpenetrability)).toBe(true);
+    expect(baneOnlyDigest.warnings.some((w) => w.includes("Blade Bane V"))).toBe(false);
+
+    // Matching active Impen V + Blade Bane V across all pieces clears both warnings.
+    const fullBuffedRobe = makeMultiSlotArmor(
+      10,
+      "Pathwarden Robe",
+      ["chest", "abdomen", "upperarms", "lowerarms", "upperlegs", "lowerlegs", "feet", "head"],
+      [
+        { id: 1485, role: "active-enchantment" },
+        { id: 1561, role: "active-enchantment" },
+      ],
+    );
+    const fullBuffedGloves = makeMultiSlotArmor(
+      11,
+      "Gloves",
+      ["hands"],
+      [
+        { id: 1485, role: "active-enchantment" },
+        { id: 1561, role: "active-enchantment" },
+      ],
+    );
+    const fullDigest = buildLoadoutDigest({
+      equipmentDetails: [fullBuffedRobe, fullBuffedGloves],
+      knownSpells,
+    });
+    expect(fullDigest.warnings.some((w) => w.includes("Impenetrability"))).toBe(false);
+    expect(fullDigest.warnings.some((w) => w.includes("Bane"))).toBe(false);
+
+    const fullProg = buildProgressionDigest({
+      loadoutDigest: fullDigest,
+      knownSpells,
+    });
+    expect(fullProg.selfOnlyCoverage).toMatchObject({
+      coveredSlotsCount: 9,
+      armorWithImpenCount: 2,
+      activeImpenMinTier: 5,
+      bestKnownImpenTier: 5,
+      activeBanes: { blade_bane: 5 },
+      knownBaneFamilies: { blade_bane: 5 },
+    });
+
+    // Trained Item Enchantment with 0 Bane spells learned emits an explicit warning,
+    // whereas untrained Item Enchantment stays silent.
+    const impenOnlySpells = [
+      { id: 1485, name: "Impenetrability V", school: "ItemEnchantment", power: 5 },
+    ] as unknown as LiveApiSchemas["SpellDefinitionView"][];
+    const makeItemEnchSheet = (training: string) =>
+      ({
+        skills: [
+          {
+            stat: {
+              skillType: "ItemEnchantment",
+              training,
+              base: 220,
+              current: 260,
+            },
+          },
+        ],
+      }) as unknown as LiveApiSchemas["CharacterSheetView"];
+    const trainedNoBanes = buildLoadoutDigest({
+      equipmentDetails: [fullBuffedRobe, fullBuffedGloves],
+      knownSpells: impenOnlySpells,
+      sheet: makeItemEnchSheet("Trained"),
+    });
+    expect(trainedNoBanes.warnings.some((w) => w.includes("0/7 armor Bane spells learned"))).toBe(
+      true,
+    );
+
+    const untrainedNoBanes = buildLoadoutDigest({
+      equipmentDetails: [fullBuffedRobe, fullBuffedGloves],
+      knownSpells: impenOnlySpells,
+      sheet: makeItemEnchSheet("Untrained"),
+    });
+    expect(untrainedNoBanes.warnings.some((w) => w.includes("Bane"))).toBe(false);
+  });
+
+  it("emits expired and <10m armor-buff timer warnings and skips untrained/unarmored characters", () => {
+    const now = 1_798_785_500_000;
+    const trainedSheet = {
+      skills: [
+        { stat: { skillType: "ItemEnchantment", training: "Trained", base: 200, current: 260 } },
+      ],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const untrainedSheet = {
+      skills: [
+        { stat: { skillType: "ItemEnchantment", training: "Untrained", base: 0, current: 0 } },
+      ],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const wornRobe = makeGear({
+      guid: 10,
+      name: "Pathwarden Robe",
+      slots: ["chest"],
+      inspection: {
+        guid: 10,
+        name: "Pathwarden Robe",
+        kind: "item",
+        details: {
+          armor: { effective: 200, unbuffed: 100 },
+          coverage: ["chest", "abdomen", "upperarms", "lowerarms", "upperlegs", "lowerlegs"],
+          spells: [
+            { id: 1486, role: "active-enchantment" },
+            { id: 1497, role: "active-enchantment" },
+          ],
+        },
+      } as unknown as LiveApiSchemas["ObjectInspectionView"],
+    });
+
+    const timestamps: ArmorBuffTimestamps = {
+      impenetrability: { tier: 6, castAtMs: now - 2_200_000, durationSeconds: 2700 }, // 500s left (<10m)
+      acid_bane: { tier: 5, castAtMs: now - 2_400_000, durationSeconds: 1800 }, // expired by time
+      blade_bane: {
+        tier: 5,
+        castAtMs: now - 300_000,
+        durationSeconds: 1800,
+        expiredAtMs: now - 10_000,
+        expiredItem: "Leather Sleeves",
+      }, // expired via ACE chat
+      flame_bane: { tier: 5, castAtMs: now - 100_000, durationSeconds: 1800 }, // fresh (>10m)
+    };
+
+    const digest = buildLoadoutDigest({
+      sheet: trainedSheet,
+      equipmentDetails: [wornRobe],
+      armorBuffTimestamps: timestamps,
+      nowMs: now,
+    });
+    expect(
+      digest.warnings.some(
+        (w) =>
+          w.includes("Expired self armor buff(s)") &&
+          w.includes("Acid Bane V") &&
+          w.includes("Blade Bane V (on Leather Sleeves)"),
+      ),
+    ).toBe(true);
+    expect(
+      digest.warnings.some(
+        (w) =>
+          w.includes("Self armor buff(s) expiring <10m") &&
+          w.includes("Impenetrability VI") &&
+          !w.includes("Flame Bane"),
+      ),
+    ).toBe(true);
+
+    // Compact summary when all 7 Banes expire together.
+    const allBanesExpired: ArmorBuffTimestamps = {
+      acid_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      blade_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      bludgeon_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      flame_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      frost_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      lightning_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+      piercing_bane: { tier: 5, castAtMs: now - 2_000_000, durationSeconds: 1800 },
+    };
+    const compactWarnings = collectArmorBuffTimerWarnings(allBanesExpired, {
+      sheet: trainedSheet,
+      equipmentDetails: [wornRobe],
+      nowMs: now,
+    });
+    expect(compactWarnings).toHaveLength(1);
+    expect(compactWarnings[0]).toContain("7 Bane(s) T5");
+
+    // Untrained Item Enchantment or no armor worn stays silent.
+    expect(
+      collectArmorBuffTimerWarnings(timestamps, {
+        sheet: untrainedSheet,
+        equipmentDetails: [wornRobe],
+        nowMs: now,
+      }),
+    ).toEqual([]);
+    expect(
+      collectArmorBuffTimerWarnings(timestamps, {
+        sheet: trainedSheet,
+        equipmentDetails: [makeGear({ guid: 2, name: "Ring", slots: ["finger-wear-left"] })],
+        nowMs: now,
+      }),
+    ).toEqual([]);
+  });
+
+  it("parses exact ACE item-enchantment expiry & surpassed chat strings and guards tier downgrades", () => {
+    // Verified ACE `EnchantmentManager.cs:345` + Coldeve session JSONL lines.
+    expect(
+      parseArmorBuffExpiryMessage("The spell Impenetrability V on Baggy Tunic has expired."),
+    ).toEqual({
+      family: "impenetrability",
+      tier: 5,
+      spellName: "Impenetrability V",
+      itemName: "Baggy Tunic",
+    });
+    expect(
+      parseArmorBuffExpiryMessage("The spell Acid Bane V on Pathwarden Robe has expired."),
+    ).toEqual({
+      family: "acid_bane",
+      tier: 5,
+      spellName: "Acid Bane V",
+      itemName: "Pathwarden Robe",
+    });
+    expect(
+      parseArmorBuffExpiryMessage("The spell Strength Self VI on Netherclank has expired."),
+    ).toBeNull();
+
+    // Verified live Coldeve cast outcome lines (no trailing period).
+    expect(
+      parseArmorBuffCastOutcomeMessage(
+        "You cast Impenetrability I on Baggy Tunic, but it is surpassed by Impenetrability VI",
+      ),
+    ).toEqual({
+      kind: "surpassed",
+      family: "impenetrability",
+      tier: 1,
+      spellName: "Impenetrability I",
+      itemName: "Baggy Tunic",
+      surpassedByTier: 6,
+      surpassedByName: "Impenetrability VI",
+    });
+    expect(
+      parseArmorBuffCastOutcomeMessage(
+        "You cast Impenetrability VI on Baggy Tunic, refreshing Impenetrability VI",
+      ),
+    ).toMatchObject({ kind: "applied", family: "impenetrability", tier: 6 });
+    expect(parseArmorBuffCastOutcomeMessage("You cast Acid Bane V on Baggy Tunic")).toMatchObject({
+      kind: "applied",
+      family: "acid_bane",
+      tier: 5,
+    });
+
+    // Stateful expiry recording ignores lower-tier expiry and avoids redundant writes.
+    const store = createMemoryStateStore();
+    const setSpy = vi.spyOn(store, "set");
+
+    recordArmorBuffCast(store, "impenetrability", 6, 2700, 1_000_000);
+    setSpy.mockClear();
+
+    // Lower-tier expiry on a swapped piece does NOT invalidate active tier 6 or write to disk.
+    expect(
+      recordArmorBuffExpiry(
+        store,
+        { family: "impenetrability", tier: 1, itemName: "Old Boots" },
+        1_010_000,
+      ),
+    ).toBe(false);
+    expect(setSpy).toHaveBeenCalledTimes(0);
+    expect(
+      store.get<ArmorBuffTimestamps>("character", ARMOR_BUFF_TIMESTAMPS_NAMESPACE)?.impenetrability
+        ?.expiredAtMs,
+    ).toBeUndefined();
+
+    // Matching tier expiry marks expired once and suppresses duplicate writes across other armor pieces.
+    expect(
+      recordArmorBuffExpiry(
+        store,
+        { family: "impenetrability", tier: 6, itemName: "Leather Sleeves" },
+        1_020_000,
+      ),
+    ).toBe(true);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(
+      recordArmorBuffExpiry(
+        store,
+        { family: "impenetrability", tier: 6, itemName: "Baggy Tunic" },
+        1_020_001,
+      ),
+    ).toBe(false);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(
+      store.get<ArmorBuffTimestamps>("character", ARMOR_BUFF_TIMESTAMPS_NAMESPACE)?.impenetrability,
+    ).toMatchObject({ tier: 6, expiredAtMs: 1_020_000, expiredItem: "Leather Sleeves" });
+
+    // Fresh cast clears previous expiry metadata.
+    recordArmorBuffCast(store, "impenetrability", 6, 2700, 1_050_000);
+    expect(
+      store.get<ArmorBuffTimestamps>("character", ARMOR_BUFF_TIMESTAMPS_NAMESPACE)?.impenetrability,
+    ).toEqual({ tier: 6, castAtMs: 1_050_000, durationSeconds: 2700 });
+
+    // Unequipped pack items (e.g. swapped-out Baggy Tunic) do NOT expire fresh worn armor buffs.
+    const wornSet = buildEquippedItemNameSet({
+      items: [{ guid: 1, equipMask: 0, name: "Amuli Coat", slots: ["chest-armor"] }],
+    });
+    expect(
+      recordArmorBuffExpiry(
+        store,
+        { family: "impenetrability", tier: 6, itemName: "Baggy Tunic" },
+        1_060_000,
+        wornSet,
+      ),
+    ).toBe(false);
+    expect(
+      store.get<ArmorBuffTimestamps>("character", ARMOR_BUFF_TIMESTAMPS_NAMESPACE)?.impenetrability
+        ?.expiredAtMs,
+    ).toBeUndefined();
+
+    // Currently equipped items DO mark expired as usual (case-insensitive).
+    expect(
+      recordArmorBuffExpiry(
+        store,
+        { family: "impenetrability", tier: 6, itemName: "amuli coat" },
+        1_065_000,
+        wornSet,
+      ),
+    ).toBe(true);
+    expect(
+      store.get<ArmorBuffTimestamps>("character", ARMOR_BUFF_TIMESTAMPS_NAMESPACE)?.impenetrability,
+    ).toMatchObject({ tier: 6, expiredAtMs: 1_065_000, expiredItem: "amuli coat" });
+
+    // Missing/unnamed equipped items fail safe to `undefined` so real expiries aren't dropped.
+    expect(
+      buildEquippedItemNameSet({
+        items: [{ guid: 1, equipMask: 0, name: null, slots: ["chest-armor"] }],
+      }),
+    ).toBeUndefined();
+    expect(buildEquippedItemNameSet(null)).toBeUndefined();
+  });
+
+  it("separates unfiltered known armor buffs from Vitae/unbuffed castable tiers in selfOnlyCoverage", () => {
+    const knownSpells = [
+      { id: 51, name: "Impenetrability I", school: "ItemEnchantment", power: 1 },
+      { id: 1486, name: "Impenetrability VI", school: "ItemEnchantment", power: 250 },
+      { id: 1497, name: "Acid Bane V", school: "ItemEnchantment", power: 200 },
+    ] as unknown as LiveApiSchemas["SpellDefinitionView"][];
+    const vitaeSheet = {
+      skills: [
+        {
+          stat: {
+            skillType: "ItemEnchantment",
+            training: "Trained",
+            base: 220,
+            current: 210, // under -5% Vitae unbuffed: only power <= 190 passes +20 margin
+          },
+        },
+      ],
+    } as unknown as LiveApiSchemas["CharacterSheetView"];
+    const bareRobe = makeGear({
+      guid: 10,
+      name: "Pathwarden Robe",
+      slots: ["chest"],
+      inspection: {
+        guid: 10,
+        name: "Pathwarden Robe",
+        kind: "item",
+        details: {
+          armor: { effective: 100, unbuffed: 100 },
+          coverage: ["chest", "abdomen", "upperarms", "lowerarms", "upperlegs", "lowerlegs"],
+          spells: [],
+        },
+      } as unknown as LiveApiSchemas["ObjectInspectionView"],
+    });
+
+    const digest = buildLoadoutDigest({
+      equipmentDetails: [bareRobe],
+      knownSpells,
+      sheet: vitaeSheet,
+    });
+    const prog = buildProgressionDigest({
+      loadoutDigest: digest,
+      knownSpells,
+      sheet: vitaeSheet,
+    });
+    expect(prog.selfOnlyCoverage).toMatchObject({
+      bestKnownImpenTier: 6,
+      bestCastableImpenTier: 1,
+      knownBaneFamilies: { acid_bane: 5 },
+      castableBaneFamilies: {},
+    });
+    expect(digest.warnings.some((w) => w.includes("0/7 armor Bane spells learned"))).toBe(false);
+    expect(
+      digest.warnings.some(
+        (w) =>
+          w.includes("Impenetrability VI known") &&
+          w.includes("castable now: Impenetrability I") &&
+          w.includes("buffbot VIIs"),
+      ),
+    ).toBe(true);
+    expect(
+      digest.warnings.some(
+        (w) => w.includes("Acid Bane V (missing, uncastable now)") && w.includes("buffbot VIIs"),
+      ),
+    ).toBe(true);
   });
 
   it("computes cheapestNextRanks, spec credit usage, selfOnlyCoverage, travelTimeShare, and ammoBurden", () => {
@@ -1454,7 +2441,7 @@ describe("buildLoadoutDigest armor Impenetrability warning & buildProgressionDig
           kind: "task-finish",
           task: "travel",
           summary: "Arrived",
-          data: { timing: { totalMs: 60_000, steerMs: 55_000 } },
+          data: { timing: { totalMs: 90_000, steerMs: 55_000, combatMs: 30_000 } },
         },
       ],
       t0,
@@ -1667,7 +2654,14 @@ describe("buildLoadoutDigest armor Impenetrability warning & buildProgressionDig
       hasManaConversion: false,
       hasPortalTieSpell: false,
       armorPieceCount: 1,
+      coveredSlotsCount: 1,
       armorWithImpenCount: 0,
+      activeImpenMinTier: null,
+      bestKnownImpenTier: null,
+      bestCastableImpenTier: null,
+      activeBanes: {},
+      knownBaneFamilies: {},
+      castableBaneFamilies: {},
       travelTimeShare: 0.5,
     });
     // Arrows: 284 AP (estimated) + 350 Lightning (estimated) + 168 Fire (appraised 840 BU) = 802 arrows
@@ -1730,7 +2724,13 @@ describe("brain-stall anomaly & buildSessionTimeline", () => {
         commandKind: "use-item",
         outcome: { completion: { errorMessage: "You must be in peace mode to trade." } },
       },
-      // Idle gap exceeding TIMELINE_IDLE_GAP_MS
+      {
+        ts: t0 + 7_000,
+        kind: "task-finish",
+        task: "travel",
+        summary: "Arrived at Danby's Outpost",
+      },
+      // Idle gap exceeding TIMELINE_IDLE_GAP_MS (after travel finished)
       {
         ts: t0 + 6_000 + TIMELINE_IDLE_GAP_MS + 10_000,
         kind: "task-beat",
@@ -1799,5 +2799,481 @@ describe("brain-stall anomaly & buildSessionTimeline", () => {
     expect(bounded.length).toBeLessThanOrEqual(20);
     expect(bounded[0]).toContain("omitted");
     expect(bounded.some((l) => l.includes("death: You have been slain!"))).toBe(true);
+  });
+
+  it("suppresses brain-stall watchdog when CLI or task activity advances between polls", () => {
+    const t0 = 1_798_755_284_000;
+    // First unwatched tick arms baseline.
+    const s1 = stepBrainStallWatchdog({
+      active: true,
+      nowMs: t0,
+      unwatchedIdleSinceMs: null,
+      lastBrainActivityMs: t0 - 5_000,
+      alerted: false,
+    });
+    expect(s1.shouldAlert).toBe(false);
+    expect(s1.unwatchedIdleSinceMs).toBe(t0);
+
+    // 60s later, but Brain ran a CLI command / finished a task 1.4s ago -> no alert.
+    const s2 = stepBrainStallWatchdog({
+      active: true,
+      nowMs: t0 + BRAIN_STALL_WATCHDOG_MS,
+      unwatchedIdleSinceMs: s1.unwatchedIdleSinceMs,
+      lastBrainActivityMs: t0 + BRAIN_STALL_WATCHDOG_MS - 1_400,
+      alerted: s1.alerted,
+    });
+    expect(s2.shouldAlert).toBe(false);
+    expect(s2.unwatchedIdleSinceMs).toBe(t0 + BRAIN_STALL_WATCHDOG_MS - 1_400);
+
+    // True silence past BRAIN_STALL_WATCHDOG_MS -> alerts once.
+    const s3 = stepBrainStallWatchdog({
+      active: true,
+      nowMs: (s2.unwatchedIdleSinceMs ?? 0) + BRAIN_STALL_WATCHDOG_MS,
+      unwatchedIdleSinceMs: s2.unwatchedIdleSinceMs,
+      lastBrainActivityMs: s2.unwatchedIdleSinceMs ?? 0,
+      alerted: s2.alerted,
+    });
+    expect(s3.shouldAlert).toBe(true);
+    expect(s3.alerted).toBe(true);
+
+    // Subsequent poll without new activity does not spam.
+    const s4 = stepBrainStallWatchdog({
+      active: true,
+      nowMs: (s2.unwatchedIdleSinceMs ?? 0) + BRAIN_STALL_WATCHDOG_MS + 15_000,
+      unwatchedIdleSinceMs: s3.unwatchedIdleSinceMs,
+      lastBrainActivityMs: s2.unwatchedIdleSinceMs ?? 0,
+      alerted: s3.alerted,
+    });
+    expect(s4.shouldAlert).toBe(false);
+
+    // New Brain activity resets alerted flag so a future stall alerts again.
+    const wakeAt = (s2.unwatchedIdleSinceMs ?? 0) + BRAIN_STALL_WATCHDOG_MS + 20_000;
+    const s5 = stepBrainStallWatchdog({
+      active: true,
+      nowMs: wakeAt + 5_000,
+      unwatchedIdleSinceMs: s4.unwatchedIdleSinceMs,
+      lastBrainActivityMs: wakeAt,
+      alerted: s4.alerted,
+    });
+    expect(s5.shouldAlert).toBe(false);
+    expect(s5.alerted).toBe(false);
+    expect(s5.unwatchedIdleSinceMs).toBe(wakeAt);
+  });
+
+  it("does not emit idle-gap lines while a task is actively running between task-start and task-finish", () => {
+    const t0 = 1_798_756_037_317;
+    const timeline = buildSessionTimeline(
+      [
+        { ts: t0, kind: "task-start", task: "travel", args: { cells: "0x1E303C6" } },
+        {
+          ts: t0 + 72_000,
+          kind: "task-finish",
+          task: "travel",
+          summary: "Reached indoor cell 0x01E303C6 in 9 legs.",
+        },
+        // Genuine unwatched idle gap AFTER task finished -> still emitted.
+        {
+          ts: t0 + 132_000,
+          kind: "task-start",
+          task: "travel",
+          args: { cells: "0x1E30111" },
+        },
+      ],
+      t0,
+    );
+    const gaps = timeline.filter((l) => l.includes("idle-gap:"));
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toContain("60s with no logged activity");
+  });
+});
+
+describe("resourcePressure & summonSupply digests", () => {
+  it("summarizes resourcePressure across empty windows, reflex beats, low-hp struggles, and combat-outcomes", () => {
+    const empty = buildSessionDigest([]);
+    expect(empty.gameplay.resourcePressure).toEqual({
+      minHpPct: null,
+      minManaPct: null,
+      reflexHeals: 0,
+      reflexMana: 0,
+      reflexStamina: 0,
+    });
+
+    const t0 = 1_798_764_700_000;
+    const digest = buildSessionDigest([
+      {
+        ts: t0,
+        kind: "task-beat",
+        task: "combat",
+        category: "reflex",
+        summary: "heal",
+        data: { reason: "heal", hpPct: 37, manaPct: 90, stamPct: 93 },
+      },
+      {
+        ts: t0 + 1_000,
+        kind: "task-beat",
+        task: "combat",
+        category: "reflex",
+        summary: "mana",
+        data: { reason: "mana", hpPct: 60, manaPct: 67, stamPct: 95 },
+      },
+      {
+        ts: t0 + 2_000,
+        kind: "task-beat",
+        task: "combat",
+        category: "reflex",
+        summary: "stamina",
+        data: { reason: "stamina", hpPct: 80, manaPct: 88, stamPct: 40 },
+      },
+      {
+        ts: t0 + 3_000,
+        kind: "struggle",
+        category: "low-hp",
+        summary: "Clutch low HP: 49/150 (33%)",
+        details: { health: 49, healthMax: 150 },
+      },
+      {
+        ts: t0 + 4_000,
+        kind: "combat-outcomes",
+        reason: "task-finish",
+        evadedOut: 0,
+        evadedIn: 2,
+        resistedOut: 0,
+        resistedIn: 0,
+        fizzled: 0,
+        envHit: 0,
+        landedOut: 2,
+        landedIn: 1,
+        zeroOutcomeCasts: 0,
+        minHpPct: 4.7,
+        minManaPct: 72.5,
+      },
+    ]);
+
+    expect(digest.gameplay.resourcePressure).toEqual({
+      minHpPct: 4.7,
+      minManaPct: 67,
+      reflexHeals: 1,
+      reflexMana: 1,
+      reflexStamina: 1,
+    });
+  });
+
+  it("tracks summonSupply usable vs locked essences, threshold boundary, Encapsulated Spirit, and untrained Summoning", () => {
+    const makeSheet = (level: number, training: string, current: number) =>
+      ({
+        level: { level },
+        skills: [
+          {
+            stat: { skillType: "Summoning", training, current },
+          },
+        ],
+      }) as unknown as LiveApiSchemas["CharacterSheetView"];
+
+    const inv = {
+      openWorldContainer: 999,
+      containers: [
+        {
+          guid: 100,
+          items: [
+            { guid: 0x81920001, name: "Mud Golem Essence", stackCount: null },
+            { guid: 0x81920002, name: "Lightning Phyntos Wasp Essence (50)", stackCount: null },
+            { guid: 0x81920003, name: "Encapsulated Spirit", stackCount: 3 },
+            { guid: 0x81920004, name: "Unappraised Fire Essence", stackCount: null },
+          ],
+        },
+        {
+          // Open world container must be ignored.
+          guid: 999,
+          items: [{ guid: 0x81920005, name: "Encapsulated Spirit", stackCount: 99 }],
+        },
+      ],
+    } as unknown as LiveApiSchemas["InventoryView"];
+
+    const makeEssenceDetail = (
+      guid: number,
+      name: string,
+      current: number,
+      max: number,
+      reqLevel: number | null,
+      reqSummoning: number,
+    ) => ({
+      guid,
+      name,
+      inspection: {
+        guid,
+        kind: "item" as const,
+        name,
+        details: {
+          uses: { current, max },
+          useRequirements: [
+            {
+              type: "skill",
+              data: { skill: "Summoning", requirement: { minimum: reqSummoning } },
+            },
+            ...(reqLevel !== null ? [{ type: "level", data: { level: reqLevel } }] : []),
+          ],
+        },
+      },
+    });
+
+    const lowSupply = summarizeSummonSupply({
+      sheet: makeSheet(33, "Trained", 248),
+      inventory: inv,
+      essenceDetails: [
+        makeEssenceDetail(
+          0x81920001,
+          "Mud Golem Essence",
+          LOW_ESSENCE_CHARGES_THRESHOLD,
+          50,
+          null,
+          50,
+        ),
+        makeEssenceDetail(0x81920002, "Lightning Phyntos Wasp Essence (50)", 50, 50, 40, 310),
+      ],
+    });
+    expect(lowSupply.totalUsableCharges).toBe(LOW_ESSENCE_CHARGES_THRESHOLD);
+    expect(lowSupply.encapsulatedSpiritCount).toBe(3);
+    expect(lowSupply.lowChargeWarning).toBe(true);
+    expect(lowSupply.unappraisedEssenceGuids).toEqual(["0x81920004"]);
+    expect(lowSupply.essences.find((e) => e.name === "Mud Golem Essence")?.usableNow).toBe(true);
+    expect(
+      lowSupply.essences.find((e) => e.name === "Lightning Phyntos Wasp Essence (50)")?.usableNow,
+    ).toBe(false);
+
+    // buildLoadoutDigest surfaces the warning mentioning Encapsulated Spirit.
+    const loadout = buildLoadoutDigest({
+      sheet: makeSheet(33, "Trained", 248),
+      inventory: inv,
+      essenceDetails: [
+        makeEssenceDetail(
+          0x81920001,
+          "Mud Golem Essence",
+          LOW_ESSENCE_CHARGES_THRESHOLD,
+          50,
+          null,
+          50,
+        ),
+      ],
+    });
+    expect(
+      loadout.warnings.some(
+        (w) => w.includes("Low summon essence charges") && w.includes("Encapsulated Spirit"),
+      ),
+    ).toBe(true);
+
+    // Threshold + 1 clears warning.
+    const healthySupply = summarizeSummonSupply({
+      sheet: makeSheet(33, "Trained", 248),
+      inventory: inv,
+      essenceDetails: [
+        makeEssenceDetail(
+          0x81920001,
+          "Mud Golem Essence",
+          LOW_ESSENCE_CHARGES_THRESHOLD + 1,
+          50,
+          null,
+          50,
+        ),
+      ],
+    });
+    expect(healthySupply.lowChargeWarning).toBe(false);
+
+    // Untrained Summoning never emits a false warning.
+    const untrained = summarizeSummonSupply({
+      sheet: makeSheet(33, "Untrained", 0),
+      inventory: inv,
+      essenceDetails: [makeEssenceDetail(0x81920001, "Mud Golem Essence", 2, 50, null, 50)],
+    });
+    expect(untrained.totalUsableCharges).toBeNull();
+    expect(untrained.lowChargeWarning).toBe(false);
+
+    // Unappraised only -> totalUsableCharges is null and no false warning.
+    const unappraisedOnly = summarizeSummonSupply({
+      sheet: makeSheet(33, "Trained", 248),
+      inventory: inv,
+      essenceDetails: [],
+    });
+    expect(unappraisedOnly.totalUsableCharges).toBeNull();
+    expect(unappraisedOnly.lowChargeWarning).toBe(false);
+    expect(unappraisedOnly.unappraisedEssenceGuids).toHaveLength(3);
+  });
+});
+
+describe("buildSessionDigest recall-under-fire", () => {
+  it("flags slow CLI recall during active combat or post-disengage pressure, not peaceful town recalls", () => {
+    const base = 1_700_000_000_000;
+    const events: Record<string, unknown>[] = [
+      // Peaceful recall in town -> must NOT flag.
+      {
+        ts: base,
+        kind: "command-result",
+        caller: "cli",
+        commandKind: "recall",
+        status: 200,
+        command: { kind: "recall", destination: "lifestone" },
+      },
+      // Recall while combat task is active -> MUST flag.
+      { ts: base + 20_000, kind: "task-start", task: "combat" },
+      {
+        ts: base + 21_000,
+        kind: "command-result",
+        caller: "cli",
+        commandKind: "recall",
+        status: 200,
+        command: { kind: "recall", destination: "lifestone" },
+      },
+      {
+        ts: base + 22_000,
+        kind: "task-beat",
+        category: "combat",
+        summary: "Disengaging (overwhelmed: 5 attackers)",
+      },
+      { ts: base + 25_000, kind: "task-finish", task: "combat" },
+      // Recall shortly after combat disengage -> MUST flag.
+      {
+        ts: base + 22_000 + RECALL_UNDER_FIRE_WINDOW_MS,
+        kind: "command-result",
+        caller: "cli",
+        commandKind: "recall",
+        status: 200,
+        command: { kind: "recall", destination: "marketplace" },
+      },
+      // New task replacing combat without a combat task-finish clears combatTaskActive -> must NOT flag.
+      { ts: base + 60_000, kind: "task-start", task: "combat" },
+      { ts: base + 63_000, kind: "task-start", task: "travel" },
+      { ts: base + 90_000, kind: "task-finish", task: "travel" },
+      {
+        ts: base + 120_000,
+        kind: "command-result",
+        caller: "cli",
+        commandKind: "recall",
+        status: 200,
+        command: { kind: "recall", destination: "lifestone" },
+      },
+    ];
+
+    const digest = buildSessionDigest(events, base);
+    expect(digest.anomalies.counts["recall-under-fire"]).toBe(2);
+    expect(digest.anomalies.repros["recall-under-fire"]?.[0]?.summary).toContain("lifestone");
+    expect(digest.anomalies.repros["recall-under-fire"]?.[1]?.summary).toContain("marketplace");
+  });
+});
+
+describe("stepIdleCheckWatchdog & strategist cadence gate", () => {
+  it("anchors fresh entry to nowMs (preventing false-fire on login/unpause), backs off, caps attempts, and resets on activity or park", () => {
+    const t0 = 1_700_000_000_000;
+    // Fresh entry with stale pre-entry `lastActivityMs` (e.g. login or `./bot idle --clear`)
+    // must anchor to `nowMs` instead of immediately firing `idle-check-due`.
+    const tEnter = t0 + DEFAULT_IDLE_CHECK_MS * 2;
+    const s1 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: tEnter,
+      idleSinceMs: null,
+      lastActivityMs: t0,
+      attempts: 0,
+      lastNotifiedAtMs: 0,
+    });
+    expect(s1.shouldNotify).toBe(false);
+    expect(s1.attempts).toBe(0);
+    expect(s1.idleSinceMs).toBe(tEnter);
+
+    // At initial threshold after entry -> attempt 1 fires.
+    const s2 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: tEnter + DEFAULT_IDLE_CHECK_MS,
+      idleSinceMs: s1.idleSinceMs,
+      lastActivityMs: t0,
+      attempts: s1.attempts,
+      lastNotifiedAtMs: s1.lastNotifiedAtMs,
+    });
+    expect(s2.shouldNotify).toBe(true);
+    expect(s2.attempts).toBe(1);
+
+    // Before repeat backoff -> suppressed.
+    const s3 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: s2.lastNotifiedAtMs + DEFAULT_IDLE_CHECK_REPEAT_MS - 1,
+      idleSinceMs: s2.idleSinceMs,
+      lastActivityMs: t0,
+      attempts: s2.attempts,
+      lastNotifiedAtMs: s2.lastNotifiedAtMs,
+    });
+    expect(s3.shouldNotify).toBe(false);
+    expect(s3.attempts).toBe(1);
+
+    // At repeat backoff -> attempt 2 fires (reaches DEFAULT_IDLE_CHECK_MAX_ATTEMPTS).
+    const s4 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: s2.lastNotifiedAtMs + DEFAULT_IDLE_CHECK_REPEAT_MS,
+      idleSinceMs: s3.idleSinceMs,
+      lastActivityMs: t0,
+      attempts: s3.attempts,
+      lastNotifiedAtMs: s3.lastNotifiedAtMs,
+    });
+    expect(s4.shouldNotify).toBe(true);
+    expect(s4.attempts).toBe(DEFAULT_IDLE_CHECK_MAX_ATTEMPTS);
+
+    // Further ticks after cap never fire again.
+    const s5 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: s4.lastNotifiedAtMs + DEFAULT_IDLE_CHECK_REPEAT_MS * 10,
+      idleSinceMs: s4.idleSinceMs,
+      lastActivityMs: t0,
+      attempts: s4.attempts,
+      lastNotifiedAtMs: s4.lastNotifiedAtMs,
+    });
+    expect(s5.shouldNotify).toBe(false);
+
+    // New Brain activity resets the idle baseline and attempt counter.
+    const tActivity = s5.lastNotifiedAtMs + 1_000;
+    const s6 = stepIdleCheckWatchdog({
+      active: true,
+      nowMs: tActivity + 10_000,
+      idleSinceMs: s5.idleSinceMs,
+      lastActivityMs: tActivity,
+      attempts: s5.attempts,
+      lastNotifiedAtMs: s5.lastNotifiedAtMs,
+    });
+    expect(s6.attempts).toBe(0);
+    expect(s6.shouldNotify).toBe(false);
+
+    // Entering idle mode or launching a task (`active: false`) clears all state.
+    const s7 = stepIdleCheckWatchdog({
+      active: false,
+      nowMs: tActivity + DEFAULT_IDLE_CHECK_MS * 2,
+      idleSinceMs: s6.idleSinceMs,
+      lastActivityMs: tActivity,
+      attempts: 1,
+      lastNotifiedAtMs: tActivity,
+    });
+    expect(s7).toEqual({
+      idleSinceMs: null,
+      attempts: 0,
+      lastNotifiedAtMs: 0,
+      shouldNotify: false,
+      elapsedMs: 0,
+    });
+  });
+
+  it("gates Strategist cadence on open findings or non-passive activity and parses env cadence", () => {
+    const base = 1_700_000_000_000;
+    const passiveEvents: Record<string, unknown>[] = [
+      { ts: base + 1_000, kind: "session-start" },
+      { ts: base + 2_000, kind: "dialog", channel: "magic", message: "Your Bane VI has expired." },
+    ];
+    const passiveDigest = buildSessionDigest(passiveEvents, base);
+    expect(shouldRunStrategistCadenceCheckin(passiveDigest, 0, passiveEvents)).toBe(false);
+    expect(shouldRunStrategistCadenceCheckin(passiveDigest, 1, passiveEvents)).toBe(true);
+
+    const activeEvents: Record<string, unknown>[] = [
+      ...passiveEvents,
+      { ts: base + 5_000, kind: "progression", category: "xp", message: "Earned 100,000 XP" },
+    ];
+    const activeDigest = buildSessionDigest(activeEvents, base);
+    expect(shouldRunStrategistCadenceCheckin(activeDigest, 0, activeEvents)).toBe(true);
+
+    expect(resolveIdleCheckMs(undefined)).toBe(DEFAULT_IDLE_CHECK_MS);
+    expect(resolveIdleCheckMs("0")).toBe(0);
+    expect(resolveIdleCheckMs("120000")).toBe(120_000);
   });
 });

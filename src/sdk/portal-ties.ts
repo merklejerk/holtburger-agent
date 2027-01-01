@@ -1,5 +1,16 @@
+import type { LiveApiSchemas } from "../protocol/types.js";
 import { formatHexId, formatOutdoorCoords } from "./spatial.js";
 import type { StateStore } from "./state.js";
+
+/** Return `true` when an appraised entity explicitly forbids Portal Recall / Tie. */
+export function hasNoRecallOrTieRestriction(
+  detail: Pick<LiveApiSchemas["EntityDetail"], "inspection"> | null | undefined,
+): boolean {
+  const details = detail?.inspection?.details;
+  if (!details || typeof details !== "object") return false;
+  const restrictions = (details as { portalRestrictions?: unknown }).portalRestrictions;
+  return Array.isArray(restrictions) && restrictions.includes("no-recall-or-tie");
+}
 
 export const PORTAL_TIES_NAMESPACE = "portal-ties";
 

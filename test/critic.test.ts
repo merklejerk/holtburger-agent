@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildSessionDigest } from "../src/sdk/audit-session.js";
 import {
   buildCriticBrief,
   CRITIC_DISMISSED_COOLDOWN_MS,
@@ -178,22 +179,8 @@ describe("critic findings ledger & gating", () => {
     expect(resolveCriticCadenceMs("0")).toBe(0);
 
     const idleDigest = {
+      ...buildSessionDigest([]),
       window: { sinceTs: 0, latestTs: 60_000, durationMin: 1, eventCount: 5 },
-      gameplay: {
-        deaths: 0,
-        overwhelmedAborts: 0,
-        kills: 0,
-        killsPerHour: null,
-        avgTtkSec: null,
-        ttkByCreature: {},
-        targetSwitches: 0,
-        targetSwitchesPerKill: null,
-        unlootedKills: 0,
-        arrowsPerKill: null,
-        travelMs: 0,
-        travelTimeShare: null,
-      },
-      anomalies: { counts: {}, repros: {} },
     };
     expect(shouldRunCriticCheckin(idleDigest)).toBe(false);
 

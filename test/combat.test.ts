@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
+import { LiveApiError } from "../src/sdk/client.js";
+import { DEFAULT_NOCLIP_PROFILE } from "../src/sdk/client-profile.js";
 import {
   ACTION_CANCELLED_FAILED_MIN_COUNT,
   ACTION_CANCELLED_STALL_COUNT,
+  AIRBORNE_MAGIC_NO_PROGRESS_MS,
   CASTER_THREAT_MEMORY_MS,
   computeAmmoDelta,
   countMissileEnvironmentHits,
+  countOutOfManaEvents,
   DEFAULT_FLEE_ATTACKER_THRESHOLD,
   ENGAGED_LOS_MISS_STREAK_LIMIT,
   engageCombat,
@@ -19,6 +23,11 @@ import {
   LOW_HP_LOS_MISS_STREAK_LIMIT,
   MISSILE_ENV_HIT_ABORT_THRESHOLD,
   MISSILE_ENV_HIT_REPOSITION_THRESHOLD,
+  NO_PROGRESS_FAILED_RETRY_MS,
+  NO_PROGRESS_REPOSITION_COOLDOWN_MS,
+  OUT_OF_MANA_MAX_FRAC,
+  OUT_OF_MANA_RETRY_BACKOFF_MS,
+  OUT_OF_MANA_STALL_COUNT,
   OUTLEVELED_LEVEL_GAP,
   OVERWHELMED_HP_THRESHOLD,
   readCarriedAmmoCount,
@@ -29,19 +38,28 @@ import {
   shouldCastVulnAfterOpeningHit,
   shouldFleeCombat,
   shouldStrafeRangedTarget,
+  UNLOOTED_CORPSE_WARN_KILLS,
+  updateMagicOutcomeWatch,
   updateMissileMissStreak,
   VULN_MIN_HP_FRACTION,
+  ZERO_OUTCOME_REPOSITION_STREAK,
 } from "../src/sdk/combat.js";
+import { ZERO_OUTCOME_CAST_WINDOW_MS } from "../src/sdk/combat-outcomes.js";
 import {
   buildCurvedOrbitArc,
   chooseClearStrafeDirection,
+  chooseSafeNoclipStrafeDestination,
   collectIndoorSafeCandidates,
   computeAttackerCentroid,
   evaluateMeleeCornerRays,
+  findIndoorVoidFloorRecovery,
   findLoSCoverDestination,
   isFacingTarget,
   KITE_ANCHOR_SOFT_LEASH_M,
   MELEE_CORNER_MAX_WALL_DIST_M,
+  NOCLIP_MAX_STEP_M,
+  NOCLIP_MIN_STEP_M,
+  NOCLIP_WALL_MARGIN_M,
   UNAGGROED_ADD_BUFFER_M,
 } from "../src/sdk/combat-positioning.js";
 import {
@@ -228,6 +246,8 @@ describe("dynamic combat positioning", () => {
         ),
         getEquipment: vi.fn(async () => ({ items: [] })),
         getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
         getSpells: vi.fn(async () => [
           makeSpellDef({
             id: 200,
@@ -237,7 +257,6 @@ describe("dynamic combat positioning", () => {
             isBeneficial: false,
           }),
         ]),
-        getSelfSheet: vi.fn(async () => null),
         getSelection: vi.fn(async () => ({ guid: null })),
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(async () => (++scanCount === 1 ? [aliveTarget] : [])),
@@ -349,6 +368,8 @@ describe("dynamic combat positioning", () => {
         ),
         getEquipment: vi.fn(async () => ({ items: [] })),
         getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
         getSpells: vi.fn(async () => [
           makeSpellDef({
             id: 301,
@@ -367,7 +388,6 @@ describe("dynamic combat positioning", () => {
             isBeneficial: false,
           }),
         ]),
-        getSelfSheet: vi.fn(async () => null),
         getSelection: vi.fn(async () => ({ guid: null })),
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(async () => {
@@ -1816,9 +1836,15 @@ describe("melee-vs-caster auto-strafe gate", () => {
     expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 12, 20, 0))).toBe(true);
     expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 20, 10, 0))).toBe(false);
     expect(isFacingTarget(selfPos, makeWorldPos(0x01550106, 10, 0, 0))).toBe(false);
-    // Cross-landblock outdoor shot forces snap-facing instead of comparing wrapped local coords.
+    // Outdoor shots across adjacent sub-cells and 192m landblock borders use continuous global XY.
+    expect(
+      isFacingTarget(makeWorldPos(0x977b0010, 10, 10, 0), makeWorldPos(0x977b0011, 10, 20, 0)),
+    ).toBe(true);
     expect(
       isFacingTarget(makeWorldPos(0x977b0010, 10, 10, 0), makeWorldPos(0x977c0010, 10, 20, 0)),
+    ).toBe(true);
+    expect(
+      isFacingTarget(makeWorldPos(0x977b0010, 10, 10, 0), makeWorldPos(0x977a0010, 10, 20, 0)),
     ).toBe(false);
   });
 
@@ -3055,5 +3081,3496 @@ describe("missile ammo telemetry", () => {
       targetName: "Drudge Slinker",
       arrowsUsed: 5,
     });
+  });
+});
+
+describe("magic combat, noclip positioning, and recovery", () => {
+  it("keeps close sticky magic target across transient rejected casts and resets streak on accepted cast", async () => {
+    const closeRobber = makeEntity({
+      guid: 0x802779cd,
+      name: "Drudge Robber",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 1.4,
+      healthFraction: 1,
+      position: makeWorldPos(0x019e012e, 11.4, 0, 0),
+    });
+    const farSlinker = makeEntity({
+      guid: 0x818d46e2,
+      name: "Drudge Slinker",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 4.6,
+      healthFraction: 1,
+      position: makeWorldPos(0x019e012e, 14.6, 0, 0),
+    });
+    let castAttempts = 0;
+    let robberDead = false;
+    let robberHp = 1;
+    const castTargets: number[] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x019e012e, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 42,
+            name: "Nether Bolt I",
+            school: "Void Magic",
+            power: 100,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          { ...closeRobber, healthFraction: robberHp, isDead: robberDead },
+          farSlinker,
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: closeRobber.guid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [closeRobber.guid] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: (req.rays ?? []).map(() => ({
+                hit: false,
+                distance: 1.4,
+                position: null,
+                normal: null,
+              })),
+            };
+          }
+          return { kind: "raycast" as const, results: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {
+            castAttempts++;
+            castTargets.push(cmd.aim.selection);
+            // Reject the first ENGAGED_LOS_MISS_STREAK_LIMIT (3) casts, then accept cast #4 and
+            // reject #5..#6; a sticky close target must never switch to farSlinker.
+            if (castAttempts <= ENGAGED_LOS_MISS_STREAK_LIMIT) {
+              return { accepted: false };
+            }
+            if (castAttempts === ENGAGED_LOS_MISS_STREAK_LIMIT + 1) {
+              robberHp = 0.5;
+              return { accepted: true };
+            }
+            if (castAttempts >= ENGAGED_LOS_MISS_STREAK_LIMIT + 3) {
+              robberHp = 0;
+              robberDead = true;
+            }
+            return { accepted: false };
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      singleOnly: true,
+      maxDurationMs: 2_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.kills).toBe(1);
+    expect(res.lastTargetGuid).toBe(closeRobber.guid);
+    expect(castTargets.every((g) => g === closeRobber.guid)).toBe(true);
+    expect(castTargets.length).toBeGreaterThan(ENGAGED_LOS_MISS_STREAK_LIMIT);
+  });
+
+  it("throttles long-range magic steer(approach), skips strafing while closing, and refreshes watchdog progress", async () => {
+    let dist = 83.1;
+    let muckerDead = false;
+    let steerCalls = 0;
+    let strafePulses = 0;
+    let castCalls = 0;
+    const muckerGuid = 0x81a3028d;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x8a0201dd, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 42,
+            name: "Nether Bolt I",
+            school: "Void Magic",
+            power: 100,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: muckerGuid,
+            name: "Mosswart Mucker",
+            isHostile: true,
+            isTargetingSelf: false,
+            isDead: muckerDead,
+            distanceToSelf: dist,
+            healthFraction: 1,
+            position: makeWorldPos(0x8a0201dd, 10 + dist, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: muckerGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: dist,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer" && cmd.goal.kind === "approach") {
+            steerCalls++;
+          } else if (cmd.kind === "drive-pulse") {
+            strafePulses++;
+          } else if (cmd.kind === "cast-spell") {
+            castCalls++;
+            muckerDead = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      if (dist > 20) {
+        dist = Math.max(19, dist - 16);
+      }
+    });
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "kite",
+      targetGuid: muckerGuid,
+      singleOnly: true,
+      maxDurationMs: 2_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(res.kills).toBe(1);
+    expect(castCalls).toBe(1);
+    // Closing 83.1m -> 19m across 4 immediate ticks must only issue 1 throttled steer(approach).
+    expect(steerCalls).toBe(1);
+    expect(strafePulses).toBe(0);
+  });
+
+  it("refreshes castable spells mid-fight on missing-component error and falls back to lower tier", async () => {
+    const targetGuid = 0x809731d5;
+    const netherBolt4 = makeSpellDef({
+      id: 4004,
+      name: "Nether Bolt IV",
+      school: "Void Magic",
+      power: 150,
+      castingRoute: "selected-target",
+      isBeneficial: false,
+      baseMana: 20,
+    });
+    const netherBolt1 = makeSpellDef({
+      id: 4001,
+      name: "Nether Bolt I",
+      school: "Void Magic",
+      power: 1,
+      castingRoute: "selected-target",
+      isBeneficial: false,
+      baseMana: 10,
+    });
+    let spellReads = 0;
+    let castCount = 0;
+    let targetDead = false;
+    let targetHp = 1;
+    let eventPoll = 0;
+    const castSpellIds: number[] = [];
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x01ae0250, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => {
+          spellReads++;
+          // After running out of Silver Scarabs, only Nether Bolt I remains castable.
+          return castCount === 0 ? [netherBolt4, netherBolt1] : [netherBolt1];
+        }),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Baron of Colier",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: targetDead,
+            distanceToSelf: 3.5,
+            healthFraction: targetHp,
+            position: makeWorldPos(0x01ae0250, 13.5, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPoll++;
+          // Poll 1 initializes head cursor; poll 3 delivers wire error-notice after cast #1 fails.
+          if (eventPoll === 3) {
+            return {
+              events: [
+                {
+                  seq: 10,
+                  timestampMs: Date.now() + 1,
+                  topic: "errors" as const,
+                  event: {
+                    kind: "error-notice" as const,
+                    source: "wire",
+                    message: "You don't have all the components.",
+                  },
+                },
+              ],
+              nextSeq: 11,
+              droppedBefore: null,
+            };
+          }
+          return { events: [], nextSeq: eventPoll === 1 ? 5 : 11, droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 3.5,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.spellId !== undefined) {
+            castCount++;
+            castSpellIds.push(cmd.spellId);
+            if (cmd.spellId === netherBolt4.id) {
+              targetHp = 0.8;
+            }
+            if (cmd.spellId === netherBolt1.id) {
+              targetHp = 0;
+              targetDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      targetGuid,
+      singleOnly: true,
+      maxDurationMs: 2_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(res.kills).toBe(1);
+    expect(spellReads).toBeGreaterThanOrEqual(2);
+    expect(castSpellIds).toContain(netherBolt4.id);
+    expect(castSpellIds).toContain(netherBolt1.id);
+    expect(beats.some((b) => b.includes("Out of spell components"))).toBe(true);
+  });
+
+  it("keeps casting a mage's sole damage kind instead of poisoning the WCID and thrashing targets on resists", async () => {
+    const sharedWcid = 0x1234;
+    const mobA = 0x818630e8;
+    const mobB = 0x8185f671;
+    const netherBolt5 = makeSpellDef({
+      id: 4005,
+      name: "Nether Bolt V",
+      school: "Void Magic",
+      power: 200,
+      castingRoute: "selected-target",
+      isBeneficial: false,
+      baseMana: 25,
+    });
+    const castTargets: number[] = [];
+    const beats: string[] = [];
+    const controller = new AbortController();
+
+    const ctx = makeTaskContext({
+      signal: controller.signal,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 200,
+            manaMax: 200,
+            position: makeWorldPos(0x0282012b, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [netherBolt5]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: mobA,
+            wcid: sharedWcid,
+            name: "Olthoi Soldier",
+            isHostile: true,
+            isTargetingSelf: true,
+            distanceToSelf: 2.0,
+            healthFraction: 1.0,
+            position: makeWorldPos(0x0282012b, 2.0, 0, 0),
+          }),
+          makeEntity({
+            guid: mobB,
+            wcid: sharedWcid,
+            name: "Olthoi Soldier",
+            isHostile: true,
+            isTargetingSelf: true,
+            distanceToSelf: 2.5,
+            healthFraction: 1.0,
+            position: makeWorldPos(0x0282012b, 2.5, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: mobA })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [mobA, mobB] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 1, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 2.0,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim?.kind === "normal") {
+            castTargets.push(cmd.aim.selection ?? -1);
+            if (castTargets.length >= 4) {
+              controller.abort();
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      maxDurationMs: 2_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    // All 4 casts stay locked on mobA rather than rotating to mobB after zeroDamageStreak === 2.
+    expect(castTargets).toEqual([mobA, mobA, mobA, mobA]);
+    expect(beats.filter((b) => b.startsWith("Engaged "))).toHaveLength(1);
+  });
+
+  it("never drops close same-floor active attackers into No hostiles in range on clipped LoS and yields off-floor targets", async () => {
+    const closeTuskers = [0, 1, 2, 3, 4].map((i) =>
+      makeEntity({
+        guid: 0x80ceb100 + i,
+        name: "Male Tusker",
+        isHostile: true,
+        isTargetingSelf: true,
+        distanceToSelf: 1.8 + i * 0.6,
+        healthFraction: 1,
+        position: makeWorldPos(0x574901dd, 10 + 1.8 + i * 0.6, 0, 18.01),
+      }),
+    );
+    const farOffFloor = makeEntity({
+      guid: 0x80ceb0d1,
+      name: "Male Tusker",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 15.1,
+      healthFraction: 1,
+      position: makeWorldPos(0x574901dd, 25.1, 0, 12.01),
+    });
+    let firstDead = false;
+    const castTargets: number[] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x574901dd, 10, 0, 18.0315),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4001,
+            name: "Nether Bolt I",
+            school: "Void Magic",
+            power: 1,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          farOffFloor,
+          ...closeTuskers.map((t, idx) => ({ ...t, isDead: idx === 0 ? firstDead : false })),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        // Simulate selection starting on far off-floor target while 5 Tuskers hit player in melee.
+        getSelection: vi.fn(async () => ({ guid: farOffFloor.guid })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          recentAttackers: [farOffFloor.guid, ...closeTuskers.map((t) => t.guid)],
+        })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        // Simulate clipped chest-height LoS (hit: true) for every entity due to airborne jitter.
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: true,
+            distance: 0.5,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {
+            castTargets.push(cmd.aim.selection);
+            if (cmd.aim.selection === closeTuskers[0]?.guid) {
+              firstDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      maxKills: 1,
+      maxDurationMs: 2_000,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(res.kills).toBe(1);
+    expect(res.lastTargetGuid).toBe(closeTuskers[0]?.guid);
+    expect(castTargets).toContain(closeTuskers[0]?.guid);
+    expect(castTargets).not.toContain(farOffFloor.guid);
+  });
+
+  it("repositions off an airborne stuck magic-cast tile only after AIRBORNE_MAGIC_NO_PROGRESS_MS", async () => {
+    const targetGuid = 0x80ee81d5;
+    let airborne = true;
+    let nudged = false;
+    let castsWhileAirborne = 0;
+    let targetDead = false;
+    let fakeNow = 1_798_764_700_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    const beats: string[] = [];
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            airborne,
+            contact: airborne ? "airborne" : "grounded",
+            position: makeWorldPos(airborne ? 0x57490193 : 0x57490194, 10, 0, 12.005),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4001,
+            name: "Nether Bolt I",
+            school: "Void Magic",
+            power: 1,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Male Tusker",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: targetDead,
+            distanceToSelf: 3.4,
+            healthFraction: 1,
+            position: makeWorldPos(0x57490194, 13.4, 0, 12.01),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 3.4,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "drive-pulse") {
+            nudged = true;
+            airborne = false;
+          } else if (cmd.kind === "cast-spell") {
+            if (airborne) {
+              castsWhileAirborne += 1;
+              fakeNow += AIRBORNE_MAGIC_NO_PROGRESS_MS + 100;
+            } else {
+              targetDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        maxDurationMs: AIRBORNE_MAGIC_NO_PROGRESS_MS * 3,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(res.kills).toBe(1);
+      // Must allow at least one cast attempt before interrupting an airborne tile.
+      expect(castsWhileAirborne).toBeGreaterThanOrEqual(1);
+      expect(nudged).toBe(true);
+      expect(beats.some((b) => b.includes("repositioning to clear stuck cast tile"))).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("resets no-progress watchdog when switching to a brand-new target so prior stall time does not carry over", async () => {
+    const mobA = 0x812234ee;
+    const mobB = 0x813bcc6a;
+    let fakeNow = 1_798_766_600_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let activeTarget = mobA;
+    let mobBDead = false;
+    let castCountB = 0;
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x5b47016a, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4001,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: mobA,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isDead: false,
+            distanceToSelf: activeTarget === mobB ? 60 : 10,
+            healthFraction: 1,
+            position: makeWorldPos(0x5b47016a, 10, 0, 0),
+          }),
+          makeEntity({
+            guid: mobB,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isDead: mobBDead,
+            distanceToSelf: 5,
+            healthFraction: 1,
+            position: makeWorldPos(0x5b47016a, 5, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: activeTarget })),
+        getCombat: vi.fn(async () => ({
+          state: "idle",
+          recentAttackers: activeTarget === mobA ? [mobA] : [mobB],
+        })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 5,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal") {
+            if (cmd.aim.selection === mobA) {
+              // Simulate 19s of no progress on mobA, then switch to fresh mobB (mobA moves out of range).
+              fakeNow += 19_000;
+              activeTarget = mobB;
+            } else if (cmd.aim.selection === mobB) {
+              castCountB += 1;
+              fakeNow += 1_500;
+              mobBDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        maxKills: 1,
+        noProgressTimeoutMs: 20_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(res.reason).toBe("max-kills");
+      expect(res.kills).toBe(1);
+      expect(castCountB).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("honors maxRange for explicit target name filters instead of expanding to 90m PVS range", async () => {
+    const nearMob = 0x8142c9b8;
+    const farMob = 0x81177b96;
+    let nearDead = false;
+    const castTargets: number[] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x5c450118, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: farMob,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: false,
+            distanceToSelf: 32.3,
+            healthFraction: 0.5,
+            position: makeWorldPos(0x5c450118, 32.3, 0, 0),
+          }),
+          makeEntity({
+            guid: nearMob,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: false,
+            isDead: nearDead,
+            distanceToSelf: 10,
+            healthFraction: 1,
+            position: makeWorldPos(0x5c450118, 10, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [farMob] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 10,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {
+            castTargets.push(cmd.aim.selection);
+            if (cmd.aim.selection === nearMob) {
+              nearDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      targetName: "Tusker Redeemer",
+      maxRange: 22,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    // Must kill the in-range nearMob and clear cleanly without chasing the 32.3m farMob.
+    expect(res.reason).toBe("cleared");
+    expect(res.kills).toBe(1);
+    expect(castTargets).toEqual([nearMob]);
+  });
+
+  it("rotates a non-sticky magic target after rejected casts even when raycast LoS is clear", async () => {
+    const blockedMob = 0x8123eba5;
+    const clearMob = 0x81569e2b;
+    let clearDead = false;
+    const castTargets: number[] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x5c450118, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: blockedMob,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: false,
+            isDead: false,
+            distanceToSelf: 10,
+            healthFraction: 1,
+            position: makeWorldPos(0x5c450118, 10, 0, 0),
+          }),
+          makeEntity({
+            guid: clearMob,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: false,
+            isDead: clearDead,
+            distanceToSelf: 12,
+            healthFraction: 1,
+            position: makeWorldPos(0x5c450118, 12, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 10,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal" && cmd.aim.selection != null) {
+            castTargets.push(cmd.aim.selection);
+            if (cmd.aim.selection === blockedMob) {
+              return { accepted: false };
+            }
+            if (cmd.aim.selection === clearMob) {
+              clearDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      targetName: "Tusker Redeemer",
+      maxRange: 22,
+      maxKills: 1,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(res.kills).toBe(1);
+    const blockedAttempts = castTargets.filter((g) => g === blockedMob).length;
+    expect(blockedAttempts).toBe(ENGAGED_LOS_MISS_STREAK_LIMIT);
+    expect(castTargets.at(-1)).toBe(clearMob);
+  });
+
+  it("skips 5s airborne magic reposition nudges on TUI noclip profile", async () => {
+    const targetGuid = 0x8153e3b9;
+    let fakeNow = 1_798_767_600_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let targetDead = false;
+    let casts = 0;
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            airborne: true,
+            contact: "airborne",
+            position: makeWorldPos(0x5c450118, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: targetDead,
+            distanceToSelf: 4,
+            healthFraction: 1,
+            position: makeWorldPos(0x5c450118, 14, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 4,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell") {
+            casts += 1;
+            if (casts === 1) {
+              // Advance just past AIRBORNE_MAGIC_NO_PROGRESS_MS (5s) without reaching halfWatchdog (8s).
+              fakeNow += AIRBORNE_MAGIC_NO_PROGRESS_MS + 200;
+            } else {
+              targetDead = true;
+            }
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: 20_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(res.kills).toBe(1);
+      expect(beats.some((b) => b.includes("repositioning to clear stuck cast tile"))).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("warns every UNLOOTED_CORPSE_WARN_KILLS kills in unbounded combat", async () => {
+    const mobs = Array.from({ length: UNLOOTED_CORPSE_WARN_KILLS }, (_, i) => ({
+      guid: 0x81000001 + i,
+      dead: false,
+    }));
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x5c450118, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () =>
+          mobs.map((m, i) =>
+            makeEntity({
+              guid: m.guid,
+              name: "Tusker Redeemer",
+              isHostile: true,
+              isTargetingSelf: false,
+              isDead: m.dead,
+              distanceToSelf: 5 + i,
+              healthFraction: 1,
+              position: makeWorldPos(0x5c450118, 5 + i, 0, 0),
+            }),
+          ),
+        ),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({
+            hit: false,
+            distance: 5,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal") {
+            const sel = cmd.aim.selection;
+            const mob = mobs.find((m) => m.guid === sel);
+            if (mob) mob.dead = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      maxRange: 22,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(res.kills).toBe(UNLOOTED_CORPSE_WARN_KILLS);
+    expect(
+      beats.some((b) =>
+        b.includes(
+          `${UNLOOTED_CORPSE_WARN_KILLS} kills accumulated without an unthreatened loot break`,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("selects a close same-floor active attacker when primary matching targetName fails LoS instead of escalating obstructed", async () => {
+    const blockedPrimary = 0x815bb5a6;
+    const closeAttacker = 0x810abd78;
+    let closeDead = false;
+    const castTargets: number[] = [];
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            position: makeWorldPos(0x5c450151, 0, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: blockedPrimary,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: false,
+            isDead: false,
+            distanceToSelf: 15.6,
+            healthFraction: 0.5,
+            position: makeWorldPos(0x5c450151, 15.6, 0, 0),
+          }),
+          makeEntity({
+            guid: closeAttacker,
+            name: "Tusker Redeemer",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: closeDead,
+            distanceToSelf: 2.4,
+            healthFraction: 1,
+            position: makeWorldPos(0x5c450151, 2.4, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: blockedPrimary })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [closeAttacker] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map((_r, idx) => ({
+            // Index 0 is `blockedPrimary` (behind wall); index 1 is `closeAttacker` (clear LoS).
+            hit: idx === 0,
+            distance: idx === 0 ? 5 : 2.4,
+            position: null,
+            normal: null,
+          })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell" && cmd.aim.kind === "normal") {
+            const sel = cmd.aim.selection;
+            if (typeof sel === "number") castTargets.push(sel);
+            if (sel === closeAttacker) closeDead = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "stand",
+      targetName: "Tusker Redeemer",
+      maxRange: 22,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    // Kills closeAttacker cleanly, then returns "cleared" instead of escalating obstructed on unaggroed blockedPrimary.
+    expect(res.kills).toBe(1);
+    expect(res.reason).toBe("cleared");
+    expect(castTargets).toEqual([closeAttacker]);
+  });
+
+  it("exits with reason teleported when a collision-scene error occurs in portal-space", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => {
+          throw new LiveApiError(
+            409,
+            "conflict",
+            "placed-motion EnvCell 0x8A020212 is absent from the collision scene",
+          );
+        }),
+        getInfo: vi.fn(async () => ({
+          lifecycle: "portal-space" as const,
+          latestEventSeq: 1,
+        })),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4004,
+            name: "Nether Bolt IV",
+            school: "Void Magic",
+            power: 4,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getSelection: vi.fn(async () => ({ guid: null })),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+        getEntities: vi.fn(async () => []),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+    // First call (initialSelf) succeeds; loop call throws scene-swap error.
+    let selfCalls = 0;
+    (ctx.client.getSelf as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      selfCalls++;
+      if (selfCalls === 1) {
+        return makeSelfView({
+          combatMode: "magic",
+          position: makeWorldPos(0x02820234, 0, 0, 0),
+        });
+      }
+      throw new LiveApiError(
+        409,
+        "conflict",
+        "placed-motion EnvCell 0x8A020212 is absent from the collision scene",
+      );
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    const res = await engageCombat(ctx, {
+      explicitMode: "magic",
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(res.reason).toBe("teleported");
+  });
+
+  it("retries transient collision-scene errors in-world and rethrows if persistent", async () => {
+    let calls = 0;
+    const makeSceneCtx = (failTimes: number) =>
+      makeTaskContext({
+        client: {
+          getSelf: vi.fn(async () => {
+            calls++;
+            if (calls > 1 && calls <= 1 + failTimes) {
+              throw new LiveApiError(
+                409,
+                "conflict",
+                "placed-motion EnvCell 0x8A020212 is absent from the collision scene",
+              );
+            }
+            return makeSelfView({
+              combatMode: "magic",
+              position: makeWorldPos(0x8a020212, 0, 0, 0),
+            });
+          }),
+          getInfo: vi.fn(async () => ({
+            lifecycle: "in-world" as const,
+            latestEventSeq: 1,
+          })),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getInventory: vi.fn(async () => ({ containers: [] })),
+          getSelfSheet: vi.fn(async () => null),
+          getSpells: vi.fn(async () => [
+            makeSpellDef({
+              id: 4004,
+              name: "Nether Bolt IV",
+              school: "Void Magic",
+              power: 4,
+              castingRoute: "selected-target",
+              isBeneficial: false,
+              baseMana: 10,
+            }),
+          ]),
+          getSelection: vi.fn(async () => ({ guid: null })),
+          getWorldCells: vi.fn(async () => ({ cells: [] })),
+          getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+          getEntities: vi.fn(async () => []),
+          getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+          command: vi.fn(async () => ({ accepted: true })),
+        },
+      });
+
+    // Transient (2 ticks) recovers cleanly.
+    calls = 0;
+    const transientCtx = makeSceneCtx(2);
+    vi.spyOn(transientCtx, "sleep").mockResolvedValue();
+    const okRes = await engageCombat(transientCtx, {
+      explicitMode: "magic",
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+    expect(okRes.reason).toBe("cleared");
+
+    // Persistent (> MAX_SCENE_SWAP_RETRIES) still fails loudly.
+    calls = 0;
+    const persistCtx = makeSceneCtx(10);
+    vi.spyOn(persistCtx, "sleep").mockResolvedValue();
+    await expect(
+      engageCombat(persistCtx, {
+        explicitMode: "magic",
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      }),
+    ).rejects.toThrow(/absent from the collision scene/i);
+  });
+
+  it("clamps noclip strafe steps inside walls and rejects destinations breaking target LoS", async () => {
+    const selfPos = makeWorldPos(0xdf610019, 100, 100, 20);
+    const targetPos = makeWorldPos(0xdf610019, 100, 104, 20); // target north -> right=+X, left=-X, back=-Y
+
+    // Right wall at 3.8m (would be crossed by a 4.5m blind pulse!), left wall too close, back clear.
+    // Even if right is clear of walls, simulate right breaking target LoS (e.g. spire pillar/parapet).
+    let callIdx = 0;
+    const preview = vi.fn(async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return {
+          kind: "raycast" as const,
+          results: [
+            { hit: true, distance: 3.8 }, // right: 3.8 - 1.5 = 2.3m (valid step)
+            { hit: true, distance: NOCLIP_WALL_MARGIN_M + NOCLIP_MIN_STEP_M - 0.1 }, // left: blocked
+            { hit: true, distance: 3.2 }, // back: 3.2 - 1.5 = 1.7m (valid step)
+          ],
+        };
+      }
+      // Pass 2 (target LoS): right breaks LoS, back keeps clear LoS.
+      return {
+        kind: "raycast" as const,
+        results: [{ hit: true, distance: 1.2 }, { hit: false }],
+      };
+    });
+    const ctx = makeTaskContext({ profile: DEFAULT_NOCLIP_PROFILE, client: { preview } });
+
+    const res = await chooseSafeNoclipStrafeDestination(ctx, selfPos, targetPos, 1, {
+      allowBackpedal: true,
+      requireTargetLos: true,
+    });
+    expect(res.direction).toBe("back");
+    expect(res.destination).not.toBeNull();
+    if (!res.destination) throw new Error("expected destination");
+    const movedM = distance2d(selfPos.coords, res.destination.coords);
+    expect(movedM).toBeCloseTo(3.2 - NOCLIP_WALL_MARGIN_M, 2);
+    expect(movedM).toBeLessThanOrEqual(NOCLIP_MAX_STEP_M);
+
+    // When all wall rays are too tight (< margin + min step), returns null (stand & cast safely).
+    const boxedCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [
+            { hit: true, distance: 1.8 },
+            { hit: true, distance: 1.2 },
+            { hit: true, distance: 2.0 },
+          ],
+        })),
+      },
+    });
+    const boxed = await chooseSafeNoclipStrafeDestination(boxedCtx, selfPos, targetPos, 1);
+    expect(boxed.destination).toBeNull();
+    expect(boxed.direction).toBeNull();
+  });
+
+  it("uses bounded steer move-to instead of drive-pulse during noclip magic kiting", async () => {
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    const target = makeEntity({
+      guid: 0x8182d205,
+      name: "Baron Nuvillus",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 1.1,
+      position: makeWorldPos(0xdf610019, 100, 101.1, 20),
+    });
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            position: makeWorldPos(0xdf610019, 100, 100, 20),
+            navigation: null,
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 200,
+            name: "Incantation of Frost Bolt",
+            school: "War Magic",
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            power: 8,
+            baseMana: 20,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [target]),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [target.guid] })),
+        getSelection: vi.fn(async () => ({ guid: target.guid })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: req.rays.map(() => ({ hit: false })),
+            };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          return { accepted: true, outcome: null };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "kite",
+      targetGuid: target.guid,
+      maxDurationMs: 500,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(commands.some((c) => c.kind === "drive-pulse")).toBe(false);
+    const kiteSteer = commands.find(
+      (c): c is Extract<LiveApiSchemas["ApiCommand"], { kind: "steer" }> =>
+        c.kind === "steer" && c.goal.kind === "move-to",
+    );
+    expect(kiteSteer).toBeDefined();
+    expect(kiteSteer?.goal.kind).toBe("move-to");
+    expect(kiteSteer?.maxDurationMs).toBeGreaterThanOrEqual(3_000);
+    expect(kiteSteer?.stuckTimeoutMs).toBeGreaterThanOrEqual(2_000);
+    // Do not overlap `cast-spell` on the exact same tick a noclip combat move-to step launches.
+    const firstSteerIdx = commands.findIndex(
+      (c) => c.kind === "steer" && c.goal.kind === "move-to",
+    );
+    const firstCastIdx = commands.findIndex((c) => c.kind === "cast-spell");
+    if (firstCastIdx >= 0) {
+      expect(firstCastIdx).toBeGreaterThan(firstSteerIdx);
+    }
+  });
+
+  it("skips noclip combat move-to steps while a magic cast animation is active (self.busy)", async () => {
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    const target = makeEntity({
+      guid: 0x8182d205,
+      name: "Baron Nuvillus",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 1.5,
+      position: makeWorldPos(0xdf610019, 100, 101.5, 20),
+    });
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            busy: "spell-cast",
+            position: makeWorldPos(0xdf610019, 100, 100, 20),
+            navigation: null,
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 200,
+            name: "Incantation of Frost Bolt",
+            school: "War Magic",
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            power: 8,
+            baseMana: 20,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [target]),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [target.guid] })),
+        getSelection: vi.fn(async () => ({ guid: target.guid })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return { kind: "raycast" as const, results: req.rays.map(() => ({ hit: false })) };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          return { accepted: true, outcome: null };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockResolvedValue();
+
+    await engageCombat(ctx, {
+      explicitMode: "magic",
+      tactic: "kite",
+      targetGuid: target.guid,
+      maxDurationMs: 500,
+      disableLoadoutSwap: true,
+      disableSummon: true,
+    });
+
+    expect(commands.some((c) => c.kind === "steer" && c.goal.kind === "move-to")).toBe(false);
+  });
+
+  it("waits for an in-flight noclip move-to steer before casting and alternates step -> cast -> step", async () => {
+    let fakeNow = 1_798_782_340_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    const events: Array<{ tick: number; kind: string; navigating: boolean }> = [];
+    let tick = 0;
+    let activeNavTicksLeft = 0;
+    let targetDead = false;
+    let castCount = 0;
+    const target = makeEntity({
+      guid: 0x806220b4,
+      name: "Augmented Drudge",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 2.0,
+      position: makeWorldPos(0x0165011f, 100, 102, 0),
+    });
+
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () => {
+          tick++;
+          const nav: LiveApiSchemas["LocalSteeringStatus"] | null =
+            activeNavTicksLeft > 0
+              ? {
+                  correlationId: 1,
+                  goal: {
+                    kind: "move-to",
+                    destination: makeWorldPos(0x0165011f, 103, 100, 0),
+                    arrivalDistance: 0.6,
+                    gait: "run",
+                    finalHeading: null,
+                  },
+                  origin: "automation",
+                  settled: false,
+                }
+              : null;
+          if (activeNavTicksLeft > 0) activeNavTicksLeft--;
+          return makeSelfView({
+            combatMode: "magic",
+            busy: null,
+            position: makeWorldPos(0x0165011f, 100, 100, 0),
+            navigation: nav,
+          });
+        }),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 200,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            power: 6,
+            baseMana: 20,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [{ ...target, isDead: targetDead }]),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [target.guid] })),
+        getSelection: vi.fn(async () => ({ guid: target.guid })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return { kind: "raycast" as const, results: req.rays.map(() => ({ hit: false })) };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer" && cmd.goal.kind === "move-to") {
+            events.push({ tick, kind: "steer", navigating: activeNavTicksLeft > 0 });
+            activeNavTicksLeft = 3;
+          } else if (cmd.kind === "cast-spell") {
+            castCount++;
+            events.push({ tick, kind: "cast", navigating: activeNavTicksLeft > 0 });
+            if (castCount >= 2) targetDead = true;
+          }
+          return { accepted: true, outcome: null };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockImplementation(async (ms: number) => {
+      fakeNow += ms;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "kite",
+        targetGuid: target.guid,
+        maxDurationMs: 10_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(res.kills).toBe(1);
+      expect(events.map((e) => e.kind)).toEqual(["steer", "cast", "steer", "cast"]);
+      expect(events.every((e) => !e.navigating)).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("skips half-watchdog noclip magic reposition nudges while self.busy is active", async () => {
+    let fakeNow = 1_798_782_330_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    const commands: LiveApiSchemas["ApiCommand"][] = [];
+    const target = makeEntity({
+      guid: 0x806220b4,
+      name: "Augmented Drudge",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 1.8,
+      healthFraction: 1.0,
+      position: makeWorldPos(0x0165011f, 100, 101.8, 0),
+    });
+
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            busy: "spell-cast",
+            position: makeWorldPos(0x0165011f, 100, 100, 0),
+            navigation: null,
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 200,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            power: 6,
+            baseMana: 20,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [target]),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [target.guid] })),
+        getSelection: vi.fn(async () => ({ guid: target.guid })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return { kind: "raycast" as const, results: req.rays.map(() => ({ hit: false })) };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          commands.push(cmd);
+          return { accepted: true, outcome: null };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      // Jump straight past the 8s half-watchdog threshold while staying mid-cast (`busy`).
+      fakeNow += 9_000;
+    });
+
+    try {
+      await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "pull",
+        targetGuid: target.guid,
+        noProgressTimeoutMs: 20_000,
+        maxDurationMs: 12_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(commands.some((c) => c.kind === "steer" && c.goal.kind === "move-to")).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("does not false-escalate an explicit distant target as obstructed after ~1s of approach polls", async () => {
+    let nowMs = 10_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    let selfDist = 39.0;
+    const target = makeEntity({
+      guid: 0x819dca10,
+      name: "Olthoi Legionary",
+      isHostile: true,
+      distanceToSelf: selfDist,
+      position: makeWorldPos(0x027c0161, 100, 100 + selfDist, 20),
+    });
+    let killed = false;
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            position: makeWorldPos(0x027c014e, 100, 100, 20),
+            navigation: null,
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getSelfSheet: vi.fn(async () => null),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 201,
+            name: "Nether Bolt V",
+            school: "Void Magic",
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            power: 5,
+            baseMana: 15,
+          }),
+        ]),
+        getEntities: vi.fn(async () => {
+          if (killed) return [];
+          return [
+            {
+              ...target,
+              distanceToSelf: selfDist,
+              position: makeWorldPos(0x027c0161, 100, 100 + selfDist, 20),
+            },
+          ];
+        }),
+        getEntityDetail: vi.fn(async () => ({
+          ...target,
+          isDead: killed,
+        })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [] })),
+        getSelection: vi.fn(async () => ({ guid: target.guid })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return { kind: "raycast" as const, results: req.rays.map(() => ({ hit: false })) };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell") {
+            killed = true;
+          }
+          return { accepted: true, outcome: null };
+        }),
+      },
+    });
+    let poll = 0;
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      poll += 1;
+      nowMs += 260;
+      // Stay stuck at 39m for 5 polls (1.3s — previously triggered tick-count stall at 4 polls),
+      // then start closing smoothly once steer accelerates.
+      if (poll >= 6) {
+        selfDist = 18;
+      }
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "pull",
+        targetGuid: target.guid,
+        maxRange: 45,
+        maxKills: 1,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+      expect(res.reason).toBe("max-kills");
+      expect(res.kills).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("counts ACE out-of-mana notices strictly after afterTs", () => {
+    const events: LiveApiSchemas["ApiEventEnvelope"][] = [
+      {
+        seq: 1,
+        topic: "errors",
+        timestampMs: 1_000,
+        event: {
+          kind: "error-notice",
+          source: "wire",
+          message: "You dont have enough mana to cast.",
+          weenieError: null,
+        },
+      },
+      {
+        seq: 2,
+        topic: "errors",
+        timestampMs: 2_000,
+        event: {
+          kind: "error-notice",
+          source: "wire",
+          message: "You dont have enough mana to cast.",
+          weenieError: null,
+        },
+      },
+      {
+        seq: 3,
+        topic: "chat",
+        timestampMs: 3_000,
+        event: {
+          kind: "chat",
+          channel: "magic",
+          message: "You don't have enough mana to cast.",
+        },
+      },
+    ];
+    expect(countOutOfManaEvents(events, 1_000)).toEqual({ count: 2, latestTs: 3_000 });
+    expect(countOutOfManaEvents(events, 3_000)).toEqual({ count: 0, latestTs: 3_000 });
+  });
+
+  it("tracks zero-outcome offensive casts and resets streak on outgoing outcomes", () => {
+    const selfGuid = 0x50000001;
+    const targetGuid = 0x807adb7f;
+    const watch = {
+      lastTargetedCastAt: null as number | null,
+      pendingCasts: [] as number[],
+      zeroOutcomeStreak: 0,
+    };
+
+    // Self-cast component burn must not accrue zeroOutcomeStreak.
+    updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 1,
+          topic: "magic",
+          timestampMs: 1_000,
+          event: { kind: "spell-cast-target-updated", target: selfGuid },
+        },
+        {
+          seq: 2,
+          topic: "chat",
+          timestampMs: 2_000,
+          event: {
+            kind: "chat",
+            channel: "magic",
+            message: "The spell consumed the following components: Prismatic Taper",
+          },
+        },
+      ],
+      selfGuid,
+      0,
+      2_000 + ZERO_OUTCOME_CAST_WINDOW_MS + 10,
+    );
+    expect(watch.zeroOutcomeStreak).toBe(0);
+
+    // Targeted offensive burn expires into zeroOutcomeStreak after ZERO_OUTCOME_CAST_WINDOW_MS.
+    updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 3,
+          topic: "magic",
+          timestampMs: 10_000,
+          event: { kind: "spell-cast-target-updated", target: targetGuid },
+        },
+        {
+          seq: 4,
+          topic: "chat",
+          timestampMs: 12_000,
+          event: {
+            kind: "chat",
+            channel: "magic",
+            message: "The spell consumed the following components: Prismatic Taper",
+          },
+        },
+      ],
+      selfGuid,
+      0,
+      12_000 + ZERO_OUTCOME_CAST_WINDOW_MS,
+    );
+    expect(watch.zeroOutcomeStreak).toBe(1);
+
+    // Outgoing spell hit clears the streak.
+    const hitRes = updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 5,
+          topic: "chat",
+          timestampMs: 17_000,
+          event: {
+            kind: "chat",
+            channel: "magic",
+            message: "You eradicate Burun Ruuk Ruffian for 141 points with Nether Bolt VI.",
+          },
+        },
+      ],
+      selfGuid,
+      0,
+      17_000,
+    );
+    expect(hitRes.didResolve).toBe(true);
+    expect(hitRes.resistedTargetNames).toEqual([]);
+    expect(hitRes.hasUnnamedResist).toBe(false);
+    expect(watch.zeroOutcomeStreak).toBe(0);
+
+    // Outgoing resists (chat and combat-feedback) report target names and ignore self-resists.
+    const resistRes = updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 6,
+          topic: "chat",
+          timestampMs: 18_000,
+          event: {
+            kind: "chat",
+            channel: "magic",
+            message: "Olthoi Warrior resists your spell",
+          },
+        },
+        {
+          seq: 7,
+          topic: "combat",
+          timestampMs: 18_100,
+          event: {
+            kind: "combat-feedback",
+            detail: {
+              kind: "spell-resisted",
+              selfResisted: false,
+              message: "Tumerok High Priest resists your spell",
+            },
+          },
+        },
+        {
+          seq: 8,
+          topic: "combat",
+          timestampMs: 18_200,
+          event: {
+            kind: "combat-feedback",
+            detail: {
+              kind: "spell-resisted",
+              selfResisted: true,
+              message: "You resist the spell cast by Olthoi Warrior",
+            },
+          },
+        },
+      ],
+      selfGuid,
+      0,
+      18_200,
+    );
+    expect(resistRes.didResolve).toBe(true);
+    expect(resistRes.resistedTargetNames).toEqual(["Olthoi Warrior", "Tumerok High Priest"]);
+    expect(resistRes.hasUnnamedResist).toBe(false);
+
+    // Unparseable outgoing combat-feedback resist sets hasUnnamedResist instead of dropping.
+    const unnamedRes = updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 9,
+          topic: "combat",
+          timestampMs: 19_000,
+          event: {
+            kind: "combat-feedback",
+            detail: {
+              kind: "spell-resisted",
+              selfResisted: false,
+              message: "Spell resisted.",
+            },
+          },
+        },
+      ],
+      selfGuid,
+      0,
+      19_000,
+    );
+    expect(unnamedRes.didResolve).toBe(true);
+    expect(unnamedRes.resistedTargetNames).toEqual([]);
+    expect(unnamedRes.hasUnnamedResist).toBe(true);
+  });
+
+  it("credits current-target outgoing spell resists up to the bounded 2x watchdog ceiling", async () => {
+    const targetGuid = 0x817baab6;
+    const timeoutMs = 20_000;
+    const startNow = 1_798_795_250_000;
+    let fakeNow = startNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let eventPollCount = 0;
+    let nextSeq = 1;
+    let lastResistEmit = startNow;
+    const beats: Array<{ elapsed: number; summary: string }> = [];
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 300,
+            manaMax: 360,
+            position: makeWorldPos(0x2380003b, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Olthoi Warrior",
+            isHostile: true,
+            isDead: false,
+            isTargetingSelf: true,
+            healthFraction: 0.66,
+            distanceToSelf: 3.8,
+            position: makeWorldPos(0x2380003b, 13.8, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPollCount += 1;
+          // Poll 1 syncs to live event head; subsequent ticks simulate a resist every 6s.
+          if (eventPollCount === 1) {
+            return { events: [], nextSeq: 0, droppedBefore: null };
+          }
+          if (fakeNow - lastResistEmit >= 6_000) {
+            lastResistEmit = fakeNow;
+            const seq = nextSeq++;
+            return {
+              events: [
+                {
+                  seq,
+                  topic: "chat" as const,
+                  timestampMs: fakeNow,
+                  event: {
+                    kind: "chat" as const,
+                    channel: "magic" as const,
+                    message: "Olthoi Warrior resists your spell",
+                  },
+                },
+              ],
+              nextSeq: seq,
+              droppedBefore: null,
+            };
+          }
+          return { events: [], nextSeq: nextSeq - 1, droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({ hit: false })),
+        })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push({ elapsed: fakeNow - startNow, summary });
+    };
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += 2_000;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+        noProgressTimeoutMs: timeoutMs,
+        maxDurationMs: 120_000,
+      });
+      // Must NOT stall or reposition while resists arrive inside the bounded ceiling, AND must still stall at 2x ceiling (40s).
+      expect(res.reason).toBe("stalled");
+      expect(fakeNow - startNow).toBe(timeoutMs * 2);
+      expect(
+        beats.filter((b) => b.elapsed <= timeoutMs && b.summary.includes("No HP progress")),
+      ).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("does not mask a stall when a different mob resists a spell", async () => {
+    const targetGuid = 0x817baab6;
+    const timeoutMs = 20_000;
+    const startNow = 1_798_795_300_000;
+    let fakeNow = startNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let eventPollCount = 0;
+    let nextSeq = 1;
+    let lastResistEmit = startNow;
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 300,
+            manaMax: 360,
+            position: makeWorldPos(0x2380003b, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Olthoi Warrior",
+            isHostile: true,
+            isDead: false,
+            isTargetingSelf: true,
+            healthFraction: 0.66,
+            distanceToSelf: 3.8,
+            position: makeWorldPos(0x2380003b, 13.8, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPollCount += 1;
+          if (eventPollCount === 1) {
+            return { events: [], nextSeq: 0, droppedBefore: null };
+          }
+          if (fakeNow - lastResistEmit >= 6_000) {
+            lastResistEmit = fakeNow;
+            const seq = nextSeq++;
+            return {
+              events: [
+                {
+                  seq,
+                  topic: "chat" as const,
+                  timestampMs: fakeNow,
+                  event: {
+                    kind: "chat" as const,
+                    channel: "magic" as const,
+                    message: "Banderling Scout resists your spell",
+                  },
+                },
+              ],
+              nextSeq: seq,
+              droppedBefore: null,
+            };
+          }
+          return { events: [], nextSeq: nextSeq - 1, droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({ hit: false })),
+        })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += 2_000;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+        noProgressTimeoutMs: timeoutMs,
+        maxDurationMs: 120_000,
+      });
+      expect(res.reason).toBe("stalled");
+      expect(fakeNow - startNow).toBe(timeoutMs);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("backs off cast-spell and stalls early on repeated OOM notices with mana details", async () => {
+    const targetGuid = 0x807adb7f;
+    let fakeNow = 1_798_780_600_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    const manaMax = 328;
+    const mana = Math.floor(manaMax * OUT_OF_MANA_MAX_FRAC) - 1;
+    let eventPollCount = 0;
+    let nextSeq = 1;
+    let castCount = 0;
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana,
+            manaMax,
+            position: makeWorldPos(0xbb640003, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Burun Ruuk Ruffian",
+            isHostile: true,
+            isTargetingSelf: true,
+            distanceToSelf: 10,
+            healthFraction: 0.5,
+            position: makeWorldPos(0xbb640003, 20, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPollCount += 1;
+          // Poll 1 advances cursor to head; subsequent polls emit OOM notices.
+          if (eventPollCount === 1) {
+            return { events: [], nextSeq: 0, droppedBefore: null };
+          }
+          if (eventPollCount - 1 <= OUT_OF_MANA_STALL_COUNT) {
+            const seq = nextSeq++;
+            return {
+              events: [
+                {
+                  seq,
+                  topic: "errors" as const,
+                  timestampMs: fakeNow,
+                  event: {
+                    kind: "error-notice" as const,
+                    source: "wire" as const,
+                    message: "You dont have enough mana to cast.",
+                    weenieError: null,
+                  },
+                },
+              ],
+              nextSeq: seq,
+              droppedBefore: null,
+            };
+          }
+          return { events: [], nextSeq: nextSeq - 1, droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({ hit: false })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "cast-spell") {
+            castCount += 1;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += 260;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: OUT_OF_MANA_RETRY_BACKOFF_MS * 20,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(res.reason).toBe("stalled");
+      expect(res.stallDetails?.outOfManaCount).toBe(OUT_OF_MANA_STALL_COUNT);
+      expect(res.stallDetails?.mana).toBe(mana);
+      expect(res.stallDetails?.manaMax).toBe(manaMax);
+      // Tick 1 advances event cursor and fires the initial cast; OOM backoff blocks subsequent retries.
+      expect(castCount).toBe(1);
+      expect(beats.some((b) => b.includes(`OOM x${OUT_OF_MANA_STALL_COUNT}`))).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("repositions after ZERO_OUTCOME_REPOSITION_STREAK silent burns even when target HP drops", async () => {
+    const selfGuid = 0x50000001;
+    const targetGuid = 0x807adb7f;
+    let fakeNow = 1_798_780_560_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let eventPollCount = 0;
+    let nextSeq = 1;
+    let targetHp = 1.0;
+    let targetDead = false;
+    let moved = false;
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            guid: selfGuid,
+            combatMode: "magic",
+            mana: 200,
+            manaMax: 328,
+            position: makeWorldPos(0xbb640003, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Burun Ruuk Ruffian",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: targetDead,
+            distanceToSelf: 12,
+            healthFraction: targetHp,
+            position: makeWorldPos(0xbb640003, 22, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPollCount += 1;
+          // Simulate pet slowly chipping HP every tick so HP watchdog never fires.
+          targetHp = Math.max(0.2, targetHp - 0.05);
+          if (eventPollCount === 1) {
+            return { events: [], nextSeq: 0, droppedBefore: null };
+          }
+          if (eventPollCount - 1 <= ZERO_OUTCOME_REPOSITION_STREAK) {
+            const castTs = fakeNow;
+            fakeNow += ZERO_OUTCOME_CAST_WINDOW_MS + 50;
+            const seqA = nextSeq++;
+            const seqB = nextSeq++;
+            return {
+              events: [
+                {
+                  seq: seqA,
+                  topic: "magic" as const,
+                  timestampMs: castTs,
+                  event: { kind: "spell-cast-target-updated" as const, target: targetGuid },
+                },
+                {
+                  seq: seqB,
+                  topic: "chat" as const,
+                  timestampMs: castTs + 10,
+                  event: {
+                    kind: "chat" as const,
+                    channel: "magic" as const,
+                    message: "The spell consumed the following components: Prismatic Taper",
+                  },
+                },
+              ],
+              nextSeq: seqB,
+              droppedBefore: null,
+            };
+          }
+          return { events: [], nextSeq: nextSeq - 1, droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => ({
+          kind: "raycast" as const,
+          results: (req.rays ?? []).map(() => ({ hit: false })),
+        })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer") {
+            moved = true;
+            targetDead = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += 260;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: 60_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(moved).toBe(true);
+      expect(res.kills).toBe(1);
+      expect(
+        beats.some((b) => b.includes(`No own-spell outcome x${ZERO_OUTCOME_REPOSITION_STREAK}`)),
+      ).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("rejects uncovered void raycasts in LoS checks and noclip strafe probes", async () => {
+    const selfPos = makeWorldPos(0x5a480126, 77.05, -7.06, -11.93);
+    const targetPos = makeWorldPos(0x5a48010b, 61.75, -8.22, -11.99);
+    const target = makeEntity({
+      guid: 0x810a5680,
+      name: "Tusker Guard",
+      position: targetPos,
+    });
+
+    // Pass 1 returns uncovered: true -> must be treated as blocked (and skip ramp fallback).
+    const losPreview = vi.fn(async () => ({
+      kind: "raycast" as const,
+      results: [{ hit: false, distance: null, position: null, normal: null, uncovered: true }],
+    }));
+    const losCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: { preview: losPreview },
+    });
+    const losMap = await checkTargetsLineOfSight(losCtx, [target], selfPos);
+    expect(losMap.get(target.guid)).toBe(false);
+    expect(losPreview).toHaveBeenCalledTimes(1);
+
+    // Ramp fallback Pass 2 returning uncovered: true must also be treated as blocked.
+    const rampTarget = makeEntity({
+      guid: 0x810a5681,
+      name: "Tusker Guard",
+      position: makeWorldPos(0x5a48010b, 61.75, -8.22, -9.0),
+    });
+    let rampCall = 0;
+    const rampCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => {
+          rampCall++;
+          if (rampCall === 1) {
+            return {
+              kind: "raycast" as const,
+              results: [{ hit: true, distance: 2.0, uncovered: false }],
+            };
+          }
+          return { kind: "raycast" as const, results: [{ hit: false, uncovered: true }] };
+        }),
+      },
+    });
+    expect(
+      (await checkTargetsLineOfSight(rampCtx, [rampTarget], selfPos)).get(rampTarget.guid),
+    ).toBe(false);
+
+    // Noclip strafe wall feelers returning uncovered: true must return null (never step into rock).
+    const voidStrafeCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [
+            { hit: false, uncovered: true },
+            { hit: false, uncovered: true },
+            { hit: false, uncovered: true },
+          ],
+        })),
+      },
+    });
+    const voidRes = await chooseSafeNoclipStrafeDestination(voidStrafeCtx, selfPos, targetPos, 1);
+    expect(voidRes.destination).toBeNull();
+
+    // Pass 2 target LoS returning uncovered: true must also reject the candidate step.
+    let losStepCall = 0;
+    const uncoveredLosStrafeCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => {
+          losStepCall++;
+          if (losStepCall === 1) {
+            return {
+              kind: "raycast" as const,
+              results: [
+                { hit: false, uncovered: false },
+                { hit: true, distance: 1.0, uncovered: false },
+                { hit: true, distance: 1.0, uncovered: false },
+              ],
+            };
+          }
+          return { kind: "raycast" as const, results: [{ hit: false, uncovered: true }] };
+        }),
+      },
+    });
+    const uncoveredLosRes = await chooseSafeNoclipStrafeDestination(
+      uncoveredLosStrafeCtx,
+      selfPos,
+      targetPos,
+      1,
+      { allowBackpedal: false, requireTargetLos: true },
+    );
+    expect(uncoveredLosRes.destination).toBeNull();
+  });
+
+  it("recovers a noclip fighter clipped over uncovered indoor void back to the cell floorPoint", async () => {
+    const voidPos = makeWorldPos(0x5a480126, 77.05, -7.06, -11.93);
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      isOutdoor: false,
+      landblockId: 0x5a480000,
+      cells: [
+        {
+          cellId: 0x5a480126,
+          origin: { x: 80, y: -10, z: -12 },
+          floorPoint: { x: 80, y: -10, z: -12 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    };
+
+    const voidCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: false, distance: null, position: null, normal: null, uncovered: true }],
+        })),
+      },
+    });
+    const recovered = await findIndoorVoidFloorRecovery(voidCtx, voidPos, topology);
+    expect(recovered).not.toBeNull();
+    expect(recovered?.landblockId).toBe(0x5a480126);
+    expect(recovered?.coords).toEqual({ x: 80, y: -10, z: -12 });
+
+    // Grounded (covered) cells must return null so normal fights never trigger recovery steps.
+    const groundedCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: true, distance: 1.0, uncovered: false }],
+        })),
+      },
+    });
+    expect(await findIndoorVoidFloorRecovery(groundedCtx, voidPos, topology)).toBeNull();
+
+    // Missing curCell.floorPoint falls back to nearest same-floor topology cell within 15m.
+    const fallbackTopology: LiveApiSchemas["WorldCellsView"] = {
+      isOutdoor: false,
+      landblockId: 0x5a480000,
+      cells: [
+        {
+          cellId: 0x5a480126,
+          origin: { x: 80, y: -10, z: -12 },
+          floorPoint: null,
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+        {
+          cellId: 0x5a480125,
+          origin: { x: 80, y: -14, z: -12 },
+          floorPoint: { x: 80, y: -14, z: -12 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    };
+    const fallback = await findIndoorVoidFloorRecovery(voidCtx, voidPos, fallbackTopology);
+    expect(fallback?.landblockId).toBe(0x5a480125);
+    expect(fallback?.coords).toEqual({ x: 80, y: -14, z: -12 });
+  });
+
+  it("steers airborne noclip magic out of uncovered void back to valid cell floor", async () => {
+    const targetGuid = 0x810a5680;
+    const cellId = 0x5a480126;
+    const steerDestinations: LiveApiSchemas["WorldPosition"][] = [];
+    const beats: string[] = [];
+    let fakeNow = 2_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let recovered = false;
+
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            airborne: true,
+            contact: "airborne",
+            busy: null,
+            navigation: null,
+            position: makeWorldPos(cellId, 77.05, -7.06, -11.93),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Tusker Guard",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: recovered,
+            distanceToSelf: 15.3,
+            healthFraction: 1,
+            position: makeWorldPos(0x5a48010b, 61.75, -8.22, -11.99),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({
+          isOutdoor: false,
+          landblockId: 0x5a480000,
+          cells: [
+            {
+              cellId,
+              origin: { x: 80, y: -10, z: -12 },
+              floorPoint: { x: 80, y: -10, z: -12 },
+              seenOutside: false,
+              visibleCells: [],
+              portals: [],
+            },
+          ],
+        })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: req.rays.map(() => ({ hit: false, uncovered: true })),
+            };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer" && cmd.goal.kind === "move-to") {
+            steerDestinations.push(cmd.goal.destination);
+            recovered = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += AIRBORNE_MAGIC_NO_PROGRESS_MS;
+    });
+
+    try {
+      await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: 20_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(steerDestinations.length).toBeGreaterThanOrEqual(1);
+      expect(steerDestinations[0]?.coords).toEqual({ x: 80, y: -10, z: -12 });
+      expect(beats.some((b) => b.includes("stepping back to valid cell floor"))).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("recovers airborne noclip from a covered non-walkable window cell (0xDA740103) via connected portal neighbor and casts void rays from feet height", async () => {
+    const windowPos = makeWorldPos(0xda740103, 176.28, 65.4, 20.23);
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      isOutdoor: false,
+      landblockId: 0xda74ffff,
+      cells: [
+        {
+          cellId: 0xda740103,
+          origin: { x: 180, y: 60, z: 18 },
+          floorPoint: null,
+          seenOutside: true,
+          visibleCells: [],
+          portals: [
+            {
+              otherCellId: 0xda740102,
+              isOutdoor: false,
+              center: { x: 176.55, y: 65.15, z: 19.75 },
+              floorCenter: { x: 176.55, y: 65.15, z: 19.15 },
+              minZ: 19,
+              height: 1.5,
+              width: 1.1,
+              walkable: false,
+              traversal: "none",
+              vertices: [],
+            },
+            {
+              otherCellId: null,
+              isOutdoor: true,
+              center: { x: 176.55, y: 65.65, z: 19.75 },
+              floorCenter: { x: 176.55, y: 65.65, z: 19.15 },
+              minZ: 19,
+              height: 1.5,
+              width: 1.1,
+              walkable: false,
+              traversal: "none",
+              vertices: [],
+            },
+          ],
+        },
+        {
+          // Connected interior room (farther than 0xDA740106, but directly linked via portal).
+          cellId: 0xda740102,
+          origin: { x: 180, y: 60, z: 18 },
+          floorPoint: { x: 180, y: 60, z: 18 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+        {
+          // Closer doorway cell not connected to window cell 0xDA740103.
+          cellId: 0xda740106,
+          origin: { x: 179.65, y: 65.4, z: 18 },
+          floorPoint: { x: 179.65, y: 65.4, z: 18 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    };
+
+    const previewFn = vi.fn(async () => ({
+      kind: "raycast" as const,
+      results: [{ hit: true, distance: 1.23, position: null, normal: null, uncovered: false }],
+    }));
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: { preview: previewFn },
+    });
+
+    // Airborne inside the non-walkable window cell must recover to connected room 0xDA740102.
+    const recovered = await findIndoorVoidFloorRecovery(ctx, windowPos, topology, {
+      airborne: true,
+    });
+    expect(recovered?.landblockId).toBe(0xda740102);
+    expect(recovered?.coords).toEqual({ x: 180, y: 60, z: 18 });
+
+    // Non-airborne call falls through to downward raycast starting near feet (z + 0.1, not z + 1.0).
+    // A hit 1.23m below z+0.1 (feet 1.13m above sill) is floating even with airborne=false, so it recovers.
+    const floatingNonAirborne = await findIndoorVoidFloorRecovery(ctx, windowPos, topology, {
+      airborne: false,
+    });
+    expect(floatingNonAirborne?.landblockId).toBe(0xda740102);
+    expect(previewFn).toHaveBeenCalledTimes(1);
+    const firstRay = (
+      previewFn.mock.calls[0] as unknown as [LiveApiSchemas["ApiPreviewRequest"]]
+    )[0];
+    expect(firstRay.kind).toBe("raycast");
+    if (firstRay.kind === "raycast") {
+      expect(firstRay.rays[0]?.from?.coords.z).toBeCloseTo(20.33, 2);
+    }
+
+    // Truly grounded sill contact (distance ~0.1m from z+0.1) returns null.
+    const groundedSillCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [{ hit: true, distance: 0.1, position: null, normal: null, uncovered: false }],
+        })),
+      },
+    });
+    expect(
+      await findIndoorVoidFloorRecovery(groundedSillCtx, windowPos, topology, {
+        airborne: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("lazily refreshes indoor cell topology when outdoor combat steps into an overworld building cell", async () => {
+    const targetGuid = 0x81155e16;
+    const windowCellId = 0xda740103;
+    const steerDestinations: LiveApiSchemas["WorldPosition"][] = [];
+    let tick = 0;
+    let fakeNow = 3_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let recovered = false;
+
+    const getWorldCells = vi.fn(async () => ({
+      isOutdoor: false,
+      landblockId: 0xda74ffff,
+      cells: [
+        {
+          cellId: windowCellId,
+          origin: { x: 180, y: 60, z: 18 },
+          floorPoint: null,
+          seenOutside: true,
+          visibleCells: [],
+          portals: [
+            {
+              otherCellId: 0xda740102,
+              isOutdoor: false,
+              center: { x: 176.55, y: 65.15, z: 19.75 },
+              floorCenter: { x: 176.55, y: 65.15, z: 19.15 },
+              minZ: 19,
+              height: 1.5,
+              width: 1.1,
+              walkable: false,
+              traversal: "none",
+              vertices: [],
+            },
+          ],
+        },
+        {
+          cellId: 0xda740102,
+          origin: { x: 180, y: 60, z: 18 },
+          floorPoint: { x: 180, y: 60, z: 18 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    }));
+
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () => {
+          tick += 1;
+          // Initial self call is outdoors (0xDA740037); loop enters building window cell (0xDA740103).
+          const pos =
+            tick === 1
+              ? makeWorldPos(0xda740037, 176.28, 70.0, 18.0)
+              : makeWorldPos(windowCellId, 176.28, 65.4, 20.23);
+          return makeSelfView({
+            combatMode: "magic",
+            airborne: tick > 1,
+            contact: tick > 1 ? "airborne" : "grounded",
+            busy: null,
+            navigation: null,
+            position: pos,
+          });
+        }),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [], openWorldContainer: null })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Bolt VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 40,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Tumerok Gladiator",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: recovered,
+            distanceToSelf: 3.9,
+            healthFraction: 1,
+            position: makeWorldPos(0xda740104, 176.7, 63.3, 21.0),
+          }),
+        ]),
+        getWorldCells,
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
+        preview: vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+          if (req.kind === "raycast") {
+            return {
+              kind: "raycast" as const,
+              results: req.rays.map(() => ({ hit: false, uncovered: false })),
+            };
+          }
+          return { kind: "path" as const, reachable: true, waypoints: [] };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer" && cmd.goal.kind === "move-to") {
+            steerDestinations.push(cmd.goal.destination);
+            recovered = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += AIRBORNE_MAGIC_NO_PROGRESS_MS;
+    });
+
+    try {
+      await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: 20_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(getWorldCells).toHaveBeenCalledTimes(1);
+      expect(steerDestinations.length).toBeGreaterThanOrEqual(1);
+      expect(steerDestinations[0]?.landblockId).toBe(0xda740102);
+      expect(steerDestinations[0]?.coords).toEqual({ x: 180, y: 60, z: 18 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("re-verifies indoor LoS below penetrated ceilings (0xDA740102 z=19.74, ceiling=20.8) and blocks noclip strafe above slab", async () => {
+    const floatingPos = makeWorldPos(0xda740102, 179.91, 59.7, 19.74);
+    const upperFloorGlad = makeEntity({
+      guid: 0x81155e16,
+      name: "Tumerok Gladiator",
+      position: makeWorldPos(0xda740104, 179.7, 59.37, 21.006),
+    });
+    const sameFloorMob = makeEntity({
+      guid: 0x81155e99,
+      name: "Floor Tumerok",
+      position: makeWorldPos(0xda740102, 183.0, 59.7, 18.0),
+    });
+
+    let call = 0;
+    const losPreview = vi.fn(async (req: LiveApiSchemas["ApiPreviewRequest"]) => {
+      call += 1;
+      if (call === 1 && req.kind === "raycast") {
+        // Pass 1: both target rays falsely clear (from: null starts at 20.94 > 20.8 ceiling);
+        // appended upward probe hits ceiling slab at z=20.8 (normal.z = -1).
+        return {
+          kind: "raycast" as const,
+          results: [
+            { hit: false, distance: null, position: null, normal: null, uncovered: false },
+            { hit: false, distance: null, position: null, normal: null, uncovered: false },
+            {
+              hit: true,
+              distance: 0.96,
+              position: makeWorldPos(0xda740102, 179.91, 59.7, 20.8),
+              normal: { x: 0, y: 0, z: -1 },
+              uncovered: false,
+            },
+          ],
+        };
+      }
+      // Recheck from clamped origin (20.65): upper-floor mob hits ceiling, same-floor mob clears.
+      return {
+        kind: "raycast" as const,
+        results: [
+          {
+            hit: true,
+            distance: 0.26,
+            position: makeWorldPos(0xda740102, 179.8, 59.5, 20.8),
+            normal: { x: 0, y: 0, z: -1 },
+            uncovered: false,
+          },
+          { hit: false, distance: null, position: null, normal: null, uncovered: false },
+        ],
+      };
+    });
+    const losCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: { preview: losPreview },
+    });
+
+    const losMap = await checkTargetsLineOfSight(
+      losCtx,
+      [upperFloorGlad, sameFloorMob],
+      floatingPos,
+    );
+    expect(losMap.get(upperFloorGlad.guid)).toBe(false);
+    expect(losMap.get(sameFloorMob.guid)).toBe(true);
+    expect(losPreview).toHaveBeenCalledTimes(2);
+    const recheckReq = (
+      losPreview.mock.calls[1] as unknown as [LiveApiSchemas["ApiPreviewRequest"]]
+    )[0];
+    expect(recheckReq.kind).toBe("raycast");
+    if (recheckReq.kind === "raycast") {
+      expect(recheckReq.rays[0]?.from?.coords.z).toBeCloseTo(20.65, 2);
+      expect(recheckReq.rays[1]?.from?.coords.z).toBeCloseTo(20.65, 2);
+    }
+
+    // Noclip strafe must bail out (null) when ceiling probe shows chest rays start above slab.
+    const strafeCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [
+            { hit: false, uncovered: false },
+            { hit: false, uncovered: false },
+            { hit: false, uncovered: false },
+            {
+              hit: true,
+              distance: 0.96,
+              position: makeWorldPos(0xda740102, 179.91, 59.7, 20.8),
+              normal: { x: 0, y: 0, z: -1 },
+              uncovered: false,
+            },
+          ],
+        })),
+      },
+    });
+    const strafeRes = await chooseSafeNoclipStrafeDestination(
+      strafeCtx,
+      floatingPos,
+      upperFloorGlad.position,
+      1,
+    );
+    expect(strafeRes.destination).toBeNull();
+  });
+
+  it("recovers floating-grounded indoor poses (airborne=false, feet 1.74m above floor) via connected walkable neighbor", async () => {
+    const floatingPos = makeWorldPos(0xda740102, 179.91, 59.7, 19.74);
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      isOutdoor: false,
+      landblockId: 0xda74ffff,
+      cells: [
+        {
+          cellId: 0xda740102,
+          origin: { x: 180, y: 60, z: 18 },
+          floorPoint: { x: 180, y: 60, z: 18 },
+          seenOutside: true,
+          visibleCells: [],
+          portals: [
+            {
+              otherCellId: 0xda740103,
+              isOutdoor: false,
+              center: { x: 176.55, y: 65.15, z: 19.75 },
+              floorCenter: { x: 176.55, y: 65.15, z: 19.15 },
+              minZ: 19,
+              height: 1.5,
+              width: 1.1,
+              walkable: false,
+              traversal: "none",
+              vertices: [],
+            },
+            {
+              otherCellId: 0xda740106,
+              isOutdoor: false,
+              center: { x: 179.65, y: 65.15, z: 19.25 },
+              floorCenter: { x: 179.65, y: 65.15, z: 18.15 },
+              minZ: 18,
+              height: 2.5,
+              width: 1.5,
+              walkable: true,
+              traversal: "walk",
+              vertices: [],
+            },
+            {
+              otherCellId: 0xda740107,
+              isOutdoor: false,
+              center: { x: 180, y: 60, z: 20.8 },
+              floorCenter: { x: 180, y: 60, z: 20.8 },
+              minZ: 20.8,
+              height: 0,
+              width: 2,
+              walkable: true,
+              traversal: "walk",
+              vertices: [],
+            },
+          ],
+        },
+        {
+          cellId: 0xda740106,
+          origin: { x: 179.65, y: 65.5, z: 18 },
+          floorPoint: { x: 179.65, y: 65.5, z: 18 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+        {
+          cellId: 0xda740107,
+          origin: { x: 180, y: 60, z: 21 },
+          floorPoint: { x: 180.2, y: 60.1, z: 21 },
+          seenOutside: false,
+          visibleCells: [],
+          portals: [],
+        },
+      ],
+    };
+
+    // Floating 1.74m above z=18.0 floor (ray starts at z+0.1=19.84, hits at dist=1.84, normal.z=+1).
+    const floatingCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [
+            {
+              hit: true,
+              distance: 1.84,
+              position: makeWorldPos(0xda740102, 179.91, 59.7, 18.0),
+              normal: { x: 0, y: 0, z: 1 },
+              uncovered: false,
+            },
+          ],
+        })),
+      },
+    });
+    const recovered = await findIndoorVoidFloorRecovery(floatingCtx, floatingPos, topology, {
+      airborne: false,
+    });
+    expect(recovered?.landblockId).toBe(0xda740106);
+    expect(recovered?.coords).toEqual({ x: 179.65, y: 65.5, z: 18 });
+
+    // Normally grounded pose (feet 0.0m above floor, dist=0.1m) must return null.
+    const groundedCtx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        preview: vi.fn(async () => ({
+          kind: "raycast" as const,
+          results: [
+            {
+              hit: true,
+              distance: 0.1,
+              position: makeWorldPos(0xda740102, 179.91, 59.7, 18.0),
+              normal: { x: 0, y: 0, z: 1 },
+              uncovered: false,
+            },
+          ],
+        })),
+      },
+    });
+    expect(
+      await findIndoorVoidFloorRecovery(
+        groundedCtx,
+        makeWorldPos(0xda740102, 179.91, 59.7, 18.0),
+        topology,
+        {
+          airborne: false,
+        },
+      ),
+    ).toBeNull();
+  });
+
+  it("triggers zero-outcome noclip reposition despite stale navigation, falls back to wall-clear step without LoS, and uses short retry backoff when unnudged", async () => {
+    const targetGuid = 0x819c2c50;
+    let fakeNow = 1_798_797_300_000;
+    const origStartTs = fakeNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let targetDead = false;
+    let eventPollCount = 0;
+    let nextSeq = 1;
+    let steerCount = 0;
+    let failedAttemptAt = 0;
+    let steerAt = 0;
+    const steerAttempts: number[] = [];
+    const beats: string[] = [];
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({
+            combatMode: "magic",
+            mana: 100,
+            manaMax: 100,
+            busy: null,
+            // Simulate stale navigation: true flag that previously suppressed zeroOutcomeTriggered.
+            navigation: { kind: "move-to" } as unknown as NonNullable<
+              LiveApiSchemas["SelfView"]["navigation"]
+            >,
+            position: makeWorldPos(0x644a0173, 10, 0, 0),
+          }),
+        ),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEntityDetail: vi.fn(async () => null),
+        getSelfSheet: vi.fn(async () => null),
+        getSpells: vi.fn(async () => [
+          makeSpellDef({
+            id: 4006,
+            name: "Nether Streak VI",
+            school: "Void Magic",
+            power: 6,
+            castingRoute: "selected-target",
+            isBeneficial: false,
+            baseMana: 10,
+          }),
+        ]),
+        getEntities: vi.fn(async () => [
+          makeEntity({
+            guid: targetGuid,
+            name: "Shadow",
+            isHostile: true,
+            isTargetingSelf: true,
+            isDead: targetDead,
+            distanceToSelf: 11,
+            healthFraction: 1,
+            position: makeWorldPos(0x644a0173, 21, 0, 0),
+          }),
+        ]),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        getSelection: vi.fn(async () => ({ guid: targetGuid })),
+        getCombat: vi.fn(async () => ({ state: "idle", recentAttackers: [targetGuid] })),
+        getEvents: vi.fn(async () => {
+          eventPollCount += 1;
+          if (eventPollCount === 2) {
+            // Emit all ZERO_OUTCOME_REPOSITION_STREAK silent burns at once so the test isolates
+            // reposition backoff from per-poll fake-clock jumps.
+            const events = [];
+            for (let i = 0; i < ZERO_OUTCOME_REPOSITION_STREAK; i++) {
+              const castTs = origStartTs + i * 20;
+              const seqA = nextSeq++;
+              const seqB = nextSeq++;
+              events.push(
+                {
+                  seq: seqA,
+                  topic: "magic" as const,
+                  timestampMs: castTs,
+                  event: { kind: "spell-cast-target-updated" as const, target: targetGuid },
+                },
+                {
+                  seq: seqB,
+                  topic: "chat" as const,
+                  timestampMs: castTs + 10,
+                  event: {
+                    kind: "chat" as const,
+                    channel: "magic" as const,
+                    message: "The spell consumed the following components: Prismatic Taper",
+                  },
+                },
+              );
+            }
+            fakeNow = origStartTs + ZERO_OUTCOME_CAST_WINDOW_MS + 500;
+            return { events, nextSeq: nextSeq - 1, droppedBefore: null };
+          }
+          return { events: [], nextSeq: Math.max(0, nextSeq - 1), droppedBefore: null };
+        }),
+        preview: vi.fn(async (req: { kind: string; rays?: unknown[] }) => {
+          const n = (req.rays ?? []).length;
+          // While on the first zero-outcome tick, block every wall/floor ray so `nudged === false`.
+          const zeroOutcomeTickNow = origStartTs + ZERO_OUTCOME_CAST_WINDOW_MS + 500;
+          if (fakeNow === zeroOutcomeTickNow) {
+            failedAttemptAt = fakeNow;
+            return {
+              kind: "raycast" as const,
+              results: Array.from({ length: n }, () => ({ hit: true, distance: 0.2 })),
+            };
+          }
+          // Retry tick (after NO_PROGRESS_FAILED_RETRY_MS): walls are clear while target LoS rays
+          // (n=3 after the first wall probe on this tick) report blocked -> fallback `requireTargetLos: false` moves.
+          const isLoSCheck = n === 3 && steerAttempts.length > 0;
+          if (fakeNow > zeroOutcomeTickNow) {
+            steerAttempts.push(fakeNow);
+          }
+          return {
+            kind: "raycast" as const,
+            results: Array.from({ length: n }, () =>
+              isLoSCheck ? { hit: true, distance: 2 } : { hit: false, distance: 5 },
+            ),
+          };
+        }),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer") {
+            steerCount += 1;
+            steerAt = fakeNow;
+            targetDead = true;
+          }
+          return { accepted: true };
+        }),
+      },
+    });
+    ctx.beat = (_cat, summary) => {
+      beats.push(summary);
+    };
+    const origSleepMs = NO_PROGRESS_FAILED_RETRY_MS + 100;
+    vi.spyOn(ctx, "sleep").mockImplementation(async () => {
+      fakeNow += origSleepMs;
+    });
+
+    try {
+      const res = await engageCombat(ctx, {
+        explicitMode: "magic",
+        tactic: "stand",
+        targetGuid,
+        singleOnly: true,
+        noProgressTimeoutMs: 60_000,
+        disableLoadoutSwap: true,
+        disableSummon: true,
+      });
+
+      expect(steerCount).toBe(1);
+      expect(res.reason).toBe("single-done");
+      expect(
+        beats.some((b) => b.includes(`No own-spell outcome x${ZERO_OUTCOME_REPOSITION_STREAK}`)),
+      ).toBe(true);
+      // Confirm retry happened via short NO_PROGRESS_FAILED_RETRY_MS backoff (< full cooldown).
+      expect(failedAttemptAt).toBeGreaterThan(0);
+      expect(steerAt - failedAttemptAt).toBeGreaterThanOrEqual(NO_PROGRESS_FAILED_RETRY_MS);
+      expect(steerAt - failedAttemptAt).toBeLessThan(NO_PROGRESS_REPOSITION_COOLDOWN_MS);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("dedupes paired chat and combat-feedback events in updateMagicOutcomeWatch and ignores own spell crits in recordObservedCasterThreat", () => {
+    const selfGuid = 0x50000001;
+    const t0 = 1_700_000_000_000;
+    const watch = {
+      lastTargetedCastAt: null as number | null,
+      pendingCasts: [t0, t0 + 1_000],
+      zeroOutcomeStreak: 0,
+    };
+    // Paired chat + combat-feedback for one landed cast must pop exactly 1 entry, leaving the second pending.
+    const res = updateMagicOutcomeWatch(
+      watch,
+      [
+        {
+          seq: 1,
+          timestampMs: t0 + 1_200,
+          topic: "chat",
+          event: {
+            kind: "chat",
+            channel: "magic",
+            message: "You sear Lugian Raider for 120 points with Nether Bolt VI.",
+          },
+        },
+        {
+          seq: 2,
+          timestampMs: t0 + 1_250,
+          topic: "combat",
+          event: {
+            kind: "combat-feedback",
+            detail: {
+              kind: "spell-damage",
+              amount: 120,
+              criticalHit: false,
+              message: "You sear Lugian Raider for 120 points with Nether Bolt VI.",
+            },
+          },
+        },
+      ],
+      selfGuid,
+      t0,
+      t0 + 1_300,
+    );
+    expect(res.didResolve).toBe(true);
+    expect(watch.pendingCasts).toHaveLength(1);
+
+    // Own critical/overpower spell hits must not be misclassified as incoming hostile casts.
+    const threat = recordObservedCasterThreat(
+      [
+        {
+          seq: 3,
+          timestampMs: t0 + 2_000,
+          topic: "combat",
+          event: {
+            kind: "combat-feedback",
+            detail: {
+              kind: "spell-damage",
+              amount: 240,
+              criticalHit: true,
+              message: "Critical hit! You sear Lugian Raider for 240 points with Nether Bolt VI.",
+            },
+          },
+        },
+      ],
+      t0,
+      [makeEntity({ guid: 0x80000009, name: "Lugian Raider", isHostile: true })],
+      0,
+    );
+    expect(threat.lastIncomingSpellAt).toBe(0);
+    expect(threat.matchedCasterKeys).toEqual([]);
   });
 });

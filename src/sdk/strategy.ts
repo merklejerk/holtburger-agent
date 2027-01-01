@@ -4,6 +4,11 @@ import {
   getActiveCastBuffsByCategory,
   normalizeIdentifierKey,
 } from "./audit-loadout.js";
+import {
+  DEFAULT_IDLE_CHECK_MS,
+  hasNonPassiveSessionActivity,
+  type SessionDigest,
+} from "./audit-session.js";
 import type { LiveApiClient } from "./client.js";
 import { parseTrimmedStringArray, type StateStore } from "./state.js";
 
@@ -520,6 +525,23 @@ export function parseCadenceEnvMs(raw: string | undefined, defaultMs: number): n
 /** Parse `HOLTBURGER_STRATEGIST_CADENCE_MS` (default 25 min; explicit `0` disables). */
 export function resolveStrategistCadenceMs(raw: string | undefined): number {
   return parseCadenceEnvMs(raw, DEFAULT_STRATEGIST_CADENCE_MS);
+}
+
+/** Parse `HOLTBURGER_IDLE_CHECK_MS` (default 5 min; explicit `0` disables periodic `idle-check-due`). */
+export function resolveIdleCheckMs(raw: string | undefined): number {
+  return parseCadenceEnvMs(raw, DEFAULT_IDLE_CHECK_MS);
+}
+
+/**
+ * Activity gate preventing idle town stretches from wasting periodic Strategist fallback
+ * check-ins when zero open Strategist findings and zero non-passive events occurred since the last review.
+ */
+export function shouldRunStrategistCadenceCheckin(
+  digest: Pick<SessionDigest, "gameplay" | "anomalies">,
+  openStrategistFindingCount: number,
+  events: readonly Record<string, unknown>[],
+): boolean {
+  return openStrategistFindingCount > 0 || hasNonPassiveSessionActivity(digest, events);
 }
 
 /**

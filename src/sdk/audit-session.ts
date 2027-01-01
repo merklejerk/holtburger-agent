@@ -1,10 +1,13 @@
 import fs from "node:fs";
+import { type CombatOutcomesSummary, summarizeCombatOutcomes } from "./combat-outcomes.js";
 import { isSummonRejectNotice } from "./loadout.js";
 
 /** Anomaly repeat count in a window that recommends waking SRE. */
 export const SRE_ANOMALY_SPIKE_THRESHOLD = 3;
 /** Combat-stall re-engage count in a window that recommends waking SRE. */
 export const SRE_COMBAT_STALL_THRESHOLD = 2;
+/** Transient summon spawn-fail count before waking SRE (crowded rooms miss occasionally). */
+export const SRE_SUMMON_SPAWN_FAIL_THRESHOLD = 8;
 /** Target switches per kill ratio at or above which `target-thrashing` wakes SRE (with >= min kills). */
 export const SRE_TARGET_THRASH_RATIO = 2.0;
 /** Minimum confirmed kills required before `target-thrashing` fires. */
@@ -26,13 +29,183 @@ const INVENTORY_REJECTION_CORRELATION_MS = 500;
 export const CLI_STEER_CORRELATION_MS = 250;
 /** Rolling window (ms) detecting intra- and cross-flee A->B->A cell ping-pong (2 min). */
 export const FLEE_PING_PONG_WINDOW_MS = 2 * 60_000;
+/** Window (ms) after combat disengage/overwhelmed beats where a slow client `recall` counts as `recall-under-fire`. */
+export const RECALL_UNDER_FIRE_WINDOW_MS = 10_000;
 /** Unwatched standby duration (ms) before the daemon flags a dropped-waiter `brain-stall`. */
 export const BRAIN_STALL_WATCHDOG_MS = 60_000;
+/** Default standby duration (ms) with no task or Brain action before nudging `idle-check-due` (5 min). */
+export const DEFAULT_IDLE_CHECK_MS = 5 * 60_000;
+/** Follow-up backoff interval (ms) before sending a second `idle-check-due` nudge if still unanswered (15 min). */
+export const DEFAULT_IDLE_CHECK_REPEAT_MS = 15 * 60_000;
+/** Maximum `idle-check-due` nudges emitted per continuous idle stretch (prevents infinite wakeup loops). */
+export const DEFAULT_IDLE_CHECK_MAX_ATTEMPTS = 2;
+
+/** Event kinds that occur passively while idling in town/hubs (ambient chatter, buff expiries, session markers). */
+export const PASSIVE_SESSION_EVENT_KINDS: ReadonlySet<string> = new Set([
+  "dialog",
+  "session-start",
+  "session-end",
+]);
+
+/**
+ * Shared activity gate preventing idle town stretches (ambient bot/trade chatter and spell-expiry
+ * notices) from wasting periodic Brain cadence check-ins when no real gameplay or harness events occurred.
+ */
+export function hasNonPassiveSessionActivity(
+  digest: Pick<SessionDigest, "gameplay" | "anomalies">,
+  events: readonly Record<string, unknown>[],
+): boolean {
+  if (
+    digest.gameplay.deaths > 0 ||
+    digest.gameplay.kills > 0 ||
+    digest.gameplay.overwhelmedAborts > 0 ||
+    digest.gameplay.travelMs > 0 ||
+    Object.keys(digest.anomalies.counts).length > 0
+  ) {
+    return true;
+  }
+  return events.some(
+    (event) => typeof event.kind === "string" && !PASSIVE_SESSION_EVENT_KINDS.has(event.kind),
+  );
+}
+
+/** Input to `stepIdleCheckWatchdog` evaluating whether to emit an `idle-check-due` nudge. */
+export interface IdleCheckWatchdogInput {
+  /** True when in-world, unpaused, no active task, and not already explicitly parked in idle mode. */
+  active: boolean;
+  nowMs: number;
+  idleSinceMs: number | null;
+  lastActivityMs: number;
+  attempts: number;
+  lastNotifiedAtMs: number;
+  initialDelayMs?: number;
+  repeatDelayMs?: number;
+  maxAttempts?: number;
+}
+
+/** Pure output transition from `stepIdleCheckWatchdog`. */
+export interface IdleCheckWatchdogState {
+  idleSinceMs: number | null;
+  attempts: number;
+  lastNotifiedAtMs: number;
+  shouldNotify: boolean;
+  elapsedMs: number;
+}
+
+/**
+ * Pure state transition for the daemon's periodic idle check-in (`idle-check-due`).
+ * Distinguishes accidental silent stalls (when `./bot wait` is armed but no task is running)
+ * from intentional post-goal / blocked-on-owner parking without ever looping infinitely.
+ */
+export function stepIdleCheckWatchdog(input: IdleCheckWatchdogInput): IdleCheckWatchdogState {
+  if (!input.active) {
+    return {
+      idleSinceMs: null,
+      attempts: 0,
+      lastNotifiedAtMs: 0,
+      shouldNotify: false,
+      elapsedMs: 0,
+    };
+  }
+  const initialDelayMs = input.initialDelayMs ?? DEFAULT_IDLE_CHECK_MS;
+  const repeatDelayMs = input.repeatDelayMs ?? DEFAULT_IDLE_CHECK_REPEAT_MS;
+  const maxAttempts = input.maxAttempts ?? DEFAULT_IDLE_CHECK_MAX_ATTEMPTS;
+
+  const activityAdvanced = input.idleSinceMs !== null && input.lastActivityMs > input.idleSinceMs;
+  // Anchor fresh entry to `max(nowMs, lastActivityMs)` (matching `stepBrainStallWatchdog`) so
+  // login, unpause, or `./bot idle --clear` never false-fires on stale pre-entry activity.
+  const baseMs =
+    input.idleSinceMs === null
+      ? Math.max(input.nowMs, input.lastActivityMs)
+      : Math.max(input.idleSinceMs, input.lastActivityMs);
+  const elapsedMs = Math.max(0, input.nowMs - baseMs);
+  const prevAttempts = activityAdvanced ? 0 : input.attempts;
+  const prevNotifiedAtMs = activityAdvanced ? 0 : input.lastNotifiedAtMs;
+
+  if (prevAttempts >= maxAttempts) {
+    return {
+      idleSinceMs: baseMs,
+      attempts: prevAttempts,
+      lastNotifiedAtMs: prevNotifiedAtMs,
+      shouldNotify: false,
+      elapsedMs,
+    };
+  }
+
+  const shouldNotify =
+    prevAttempts === 0
+      ? elapsedMs >= initialDelayMs
+      : input.nowMs - prevNotifiedAtMs >= repeatDelayMs;
+  return {
+    idleSinceMs: baseMs,
+    attempts: shouldNotify ? prevAttempts + 1 : prevAttempts,
+    lastNotifiedAtMs: shouldNotify ? input.nowMs : prevNotifiedAtMs,
+    shouldNotify,
+    elapsedMs,
+  };
+}
+
+export interface BrainStallWatchdogInput {
+  active: boolean;
+  nowMs: number;
+  unwatchedIdleSinceMs: number | null;
+  lastBrainActivityMs: number;
+  alerted: boolean;
+  thresholdMs?: number;
+}
+
+export interface BrainStallWatchdogState {
+  unwatchedIdleSinceMs: number | null;
+  alerted: boolean;
+  shouldAlert: boolean;
+  elapsedMs: number;
+}
+
+/**
+ * Pure state transition for the daemon's unwatched-standby watchdog.
+ * Uses the later of `unwatchedIdleSinceMs` and `lastBrainActivityMs` so active CLI calls
+ * or tasks completing between poll intervals never trigger false-positive `brain-stall` alerts.
+ */
+export function stepBrainStallWatchdog(input: BrainStallWatchdogInput): BrainStallWatchdogState {
+  if (!input.active) {
+    return { unwatchedIdleSinceMs: null, alerted: false, shouldAlert: false, elapsedMs: 0 };
+  }
+  const activityAdvanced =
+    input.unwatchedIdleSinceMs !== null && input.lastBrainActivityMs > input.unwatchedIdleSinceMs;
+  const baseMs =
+    input.unwatchedIdleSinceMs === null
+      ? Math.max(input.nowMs, input.lastBrainActivityMs)
+      : Math.max(input.unwatchedIdleSinceMs, input.lastBrainActivityMs);
+  const elapsedMs = Math.max(0, input.nowMs - baseMs);
+  const thresholdMs = input.thresholdMs ?? BRAIN_STALL_WATCHDOG_MS;
+  const prevAlerted = activityAdvanced ? false : input.alerted;
+  const shouldAlert = !prevAlerted && elapsedMs >= thresholdMs;
+  return {
+    unwatchedIdleSinceMs: baseMs,
+    alerted: prevAlerted || shouldAlert,
+    shouldAlert,
+    elapsedMs,
+  };
+}
 
 export interface AnomalySample {
   ts: number;
   summary: string;
   landblockId?: string | null;
+}
+
+/** Empirical vital dips and survival-reflex usage across a session digest window. */
+export interface ResourcePressureSummary {
+  /** Lowest observed HP percentage (`0..100`) in the window, or `null` when unavailable. */
+  minHpPct: number | null;
+  /** Lowest observed Mana percentage (`0..100`) in the window, or `null` when unavailable. */
+  minManaPct: number | null;
+  /** Count of survival reflex `heal` beats in the window. */
+  reflexHeals: number;
+  /** Count of survival reflex `mana` beats in the window. */
+  reflexMana: number;
+  /** Count of survival reflex `stamina` beats in the window. */
+  reflexStamina: number;
 }
 
 export interface SessionDigest {
@@ -60,6 +233,10 @@ export interface SessionDigest {
     travelMs: number;
     /** Fraction of window elapsed time spent inside completed `travel` tasks (`0..1`). */
     travelTimeShare: number | null;
+    /** Aggregated combat outcome counters and rates (evades, resists, fizzles, env hits, zero-outcome casts). */
+    combatOutcomes: CombatOutcomesSummary;
+    /** Empirical HP/MP dips and survival-reflex consumption counts for skill-credit grounding. */
+    resourcePressure: ResourcePressureSummary;
   };
   anomalies: {
     counts: Record<string, number>;
@@ -71,12 +248,21 @@ export interface SessionDigest {
 
 /**
  * Return true for expected AC game-rule inventory save rejections that do not indicate a
- * harness or API bug (attuned drop blocks, quest-item pickup cooldowns/limits).
+ * harness or API bug (attuned drop blocks, quest-item pickup cooldowns/limits, wrong-item NPC
+ * turn-ins).
  */
 function isExpectedInventoryRejection(message: string): boolean {
-  return /attuned item|solved this quest too (?:recently|many times)|too busy to accept gifts/i.test(
+  return /attuned item|solved this quest too (?:recently|many times)|too busy to accept gifts|doesn't know what to do with that/i.test(
     message,
   );
+}
+
+/**
+ * Return true for ACE system dialogs indicating a container/backpack pickup failed due to full
+ * bags (emitted immediately before a bare `Inventory save failed for 0x...` wire notice).
+ */
+function isExpectedContainerRejectionDialog(message: string): boolean {
+  return /^unable to put .+ into container\.?$/i.test(message.trim());
 }
 
 function normalizeCorpseName(raw: string): string {
@@ -133,6 +319,15 @@ export function buildSessionDigest(
   let totalArrowsUsed = 0;
   let killsWithArrows = 0;
   let travelMs = 0;
+  let minHpPct: number | null = null;
+  let minManaPct: number | null = null;
+  let reflexHeals = 0;
+  let reflexMana = 0;
+  let reflexStamina = 0;
+  const noteMinPct = (cur: number | null, raw: unknown): number | null => {
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 100) return cur;
+    return cur === null || raw < cur ? Number(raw.toFixed(1)) : cur;
+  };
   // Defer `outcome !== "failed"` combat ActionCancelled events briefly so intentional swing cancels
   // caused by survival-reflex heals/spells do not trigger false SRE anomaly spikes.
   const pendingActionCancels: { ts: number; summary: string; landblockId: string | null }[] = [];
@@ -161,6 +356,9 @@ export function buildSessionDigest(
   let lastUnmatchedReflexTs: number | null = null;
   let lastReflexBeatTs: number | null = null;
   let lastBusyTs: number | null = null;
+  let lastExpectedInvDialogTs: number | null = null;
+  let combatTaskActive = false;
+  let lastCombatPressureTs: number | null = null;
 
   const recordBusyAnomaly = (sample: AnomalySample): void => {
     if (lastReflexBeatTs !== null && sample.ts - lastReflexBeatTs <= REFLEX_BUSY_POST_BEAT_MS) {
@@ -238,14 +436,37 @@ export function buildSessionDigest(
           ? data.landblockId
           : null;
 
+    if (kind === "combat-outcomes") {
+      minHpPct = noteMinPct(minHpPct, ev.minHpPct);
+      minManaPct = noteMinPct(minManaPct, ev.minManaPct);
+      continue;
+    }
+
+    if (kind === "task-start") {
+      // Any new task auto-replaces the prior worker (no `task-finish` is emitted for the replaced task).
+      combatTaskActive = ev.task === "combat";
+      continue;
+    }
+
+    if (kind === "task-finish" && ev.task === "combat") {
+      combatTaskActive = false;
+      continue;
+    }
+
     if (kind === "task-finish" && ev.task === "travel") {
       const timing =
         data?.timing && typeof data.timing === "object"
           ? (data.timing as Record<string, unknown>)
           : null;
+      const combatMs =
+        typeof timing?.combatMs === "number" &&
+        Number.isFinite(timing.combatMs) &&
+        timing.combatMs > 0
+          ? timing.combatMs
+          : 0;
       const ms =
         typeof timing?.totalMs === "number" && Number.isFinite(timing.totalMs) && timing.totalMs > 0
-          ? timing.totalMs
+          ? Math.max(0, timing.totalMs - combatMs)
           : typeof timing?.steerMs === "number" &&
               Number.isFinite(timing.steerMs) &&
               timing.steerMs > 0
@@ -320,7 +541,13 @@ export function buildSessionDigest(
         } else if (/action cancelled/i.test(msg)) {
           recordAnomaly(counts, repros, "action-cancelled", { ts, summary: msg, landblockId });
         } else if (/inventory save failed/i.test(msg)) {
-          if (!isExpectedInventoryRejection(msg)) {
+          if (
+            !isExpectedInventoryRejection(msg) &&
+            !(
+              lastExpectedInvDialogTs !== null &&
+              ts - lastExpectedInvDialogTs <= INVENTORY_REJECTION_CORRELATION_MS
+            )
+          ) {
             pendingInventoryFailures.push({ ts, summary: msg, landblockId });
           }
         } else if (isExpectedInventoryRejection(msg)) {
@@ -340,14 +567,44 @@ export function buildSessionDigest(
             : "task-escalated";
         recordAnomaly(counts, repros, key, { ts, summary, landblockId });
       } else if (category === "task-failed") {
+        combatTaskActive = false;
         recordAnomaly(counts, repros, "task-failed", { ts, summary, landblockId });
       } else if (category === "brain-stall") {
         recordAnomaly(counts, repros, "brain-stall", { ts, summary, landblockId });
+      } else if (category === "low-hp") {
+        const hp = details?.health;
+        const hpMax = details?.healthMax;
+        if (
+          typeof hp === "number" &&
+          typeof hpMax === "number" &&
+          Number.isFinite(hp) &&
+          Number.isFinite(hpMax) &&
+          hpMax > 0
+        ) {
+          minHpPct = noteMinPct(minHpPct, (hp / hpMax) * 100);
+        }
       }
       continue;
     }
 
     if (kind === "command-result") {
+      if (ev.caller === "cli" && ev.commandKind === "recall") {
+        const recentPressure =
+          lastCombatPressureTs !== null && ts - lastCombatPressureTs <= RECALL_UNDER_FIRE_WINDOW_MS;
+        if (combatTaskActive || recentPressure) {
+          const cmdObj =
+            ev.command && typeof ev.command === "object"
+              ? (ev.command as { destination?: unknown })
+              : null;
+          const dest = typeof cmdObj?.destination === "string" ? cmdObj.destination : "client";
+          recordAnomaly(counts, repros, "recall-under-fire", {
+            ts,
+            summary: `Client ${dest} recall (~15s root) used during active combat/flee — prefer Item Enchantment recall spells or a Portal Gem`,
+            landblockId,
+          });
+        }
+        continue;
+      }
       if (ev.caller === "cli" && ev.commandKind === "steer") {
         const outcome =
           ev.outcome && typeof ev.outcome === "object"
@@ -402,6 +659,14 @@ export function buildSessionDigest(
           summary: message,
           landblockId,
         });
+      } else if (channel === "system" && isExpectedContainerRejectionDialog(message)) {
+        lastExpectedInvDialogTs = ts;
+        for (let i = pendingInventoryFailures.length - 1; i >= 0; i--) {
+          const p = pendingInventoryFailures[i];
+          if (p && ts - p.ts <= INVENTORY_REJECTION_CORRELATION_MS) {
+            pendingInventoryFailures.splice(i, 1);
+          }
+        }
       }
       continue;
     }
@@ -410,6 +675,11 @@ export function buildSessionDigest(
       const cat = typeof ev.category === "string" ? ev.category : "";
       if (cat === "reflex") {
         lastReflexBeatTs = ts;
+        minHpPct = noteMinPct(minHpPct, data?.hpPct);
+        minManaPct = noteMinPct(minManaPct, data?.manaPct);
+        if (data?.reason === "heal") reflexHeals++;
+        else if (data?.reason === "mana") reflexMana++;
+        else if (data?.reason === "stamina") reflexStamina++;
         // Absorb at most the most recent interrupted cancel per reflex beat so a single heal
         // cannot mask a genuine multi-cancel combat loop.
         if (pendingActionCancels.length > 0) {
@@ -481,8 +751,10 @@ export function buildSessionDigest(
       if (/^(?:Overwhelmed\b|Disengaging \(overwhelmed\b)/.test(summary)) {
         overwhelmedAborts++;
         activeTargetGuid = null;
+        lastCombatPressureTs = ts;
       } else if (summary.startsWith("Disengaging (")) {
         activeTargetGuid = null;
+        lastCombatPressureTs = ts;
       } else if (summary.startsWith("Re-engaging stalled melee target")) {
         recordAnomaly(counts, repros, "combat-stall-reengage", { ts, summary, landblockId });
       } else if (summary.startsWith("Engaged ") && typeof data?.targetGuid === "string") {
@@ -551,6 +823,9 @@ export function buildSessionDigest(
   const elapsedMs = latestTs > effectiveStartTs ? latestTs - effectiveStartTs : 0;
   const travelTimeShare =
     elapsedMs >= 60_000 ? Number(Math.min(1, travelMs / elapsedMs).toFixed(2)) : null;
+  const combatOutcomes = summarizeCombatOutcomes(
+    events.filter((ev) => (typeof ev.ts === "number" ? ev.ts : 0) >= sinceTs),
+  );
 
   const sreReasons: string[] = [];
   if (
@@ -576,6 +851,9 @@ export function buildSessionDigest(
   if ((counts["combat-stall-reengage"] ?? 0) >= SRE_COMBAT_STALL_THRESHOLD) {
     sreReasons.push(`${counts["combat-stall-reengage"]} combat-stall re-engage(s)`);
   }
+  if ((counts["summon-spawn-failed"] ?? 0) >= SRE_SUMMON_SPAWN_FAIL_THRESHOLD) {
+    sreReasons.push(`${counts["summon-spawn-failed"]}x summon-spawn-failed`);
+  }
   for (const [key, count] of Object.entries(counts)) {
     if (
       key === "task-failed" ||
@@ -583,7 +861,8 @@ export function buildSessionDigest(
       key === "combat-stall-reengage" ||
       key === "target-thrashing" ||
       key === "task-escalated" ||
-      key === "cli-steer-stuck"
+      key === "cli-steer-stuck" ||
+      key === "summon-spawn-failed"
     ) {
       continue;
     }
@@ -607,6 +886,14 @@ export function buildSessionDigest(
       arrowsPerKill,
       travelMs: Math.round(travelMs),
       travelTimeShare,
+      combatOutcomes,
+      resourcePressure: {
+        minHpPct,
+        minManaPct,
+        reflexHeals,
+        reflexMana,
+        reflexStamina,
+      },
     },
     anomalies: { counts, repros },
     shouldTriggerSre: sreReasons.length > 0,

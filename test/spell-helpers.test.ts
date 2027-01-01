@@ -290,7 +290,7 @@ describe("spell-helpers", () => {
       profile: "full",
       explicitTerms: [],
     });
-    expect(full.map((s) => s.id)).toEqual([8, 6, 2, 1]);
+    expect(full.map((s) => s.id)).toEqual([8, 7, 6, 2, 1]);
 
     const other = selectCandidateBuffs(spells, {
       isOtherTarget: true,

@@ -4,7 +4,9 @@ import { LiveApiError } from "../src/sdk/client.js";
 import { navigateToPosition, OUTDOOR_SLOPE_TIERS } from "../src/sdk/nav.js";
 import {
   escapeEdgeDrop,
+  findIndoorWalkableWaypoints,
   jumpOffDropLip,
+  matchPortalEntity,
   matchWatchedEntity,
   normalizePlaceName,
   OUTDOOR_GOAL_SNAP_RADII_M,
@@ -929,5 +931,141 @@ describe("normalizePlaceName", () => {
     expect(normalizePlaceName("Qalaba'r Portal")).toBe("qalabar");
     expect(normalizePlaceName("qalabar")).toBe("qalabar");
     expect(normalizePlaceName("Portal to Danby's Outpost")).toBe("danbys outpost");
+  });
+});
+
+describe("findIndoorWalkableWaypoints", () => {
+  const mkCell = (
+    cellId: number,
+    z: number,
+    x: number,
+    y: number,
+    neighbors: Array<{ id: number; walkable?: boolean; isOutdoor?: boolean }>,
+  ): LiveApiSchemas["CellTopologyView"] => ({
+    cellId,
+    origin: { x, y, z },
+    floorPoint: { x, y, z },
+    seenOutside: false,
+    visibleCells: [],
+    portals: neighbors.map((n) => ({
+      center: { x, y, z },
+      floorCenter: { x, y, z },
+      height: 3,
+      width: 3,
+      minZ: z,
+      isOutdoor: n.isOutdoor ?? false,
+      otherCellId: n.isOutdoor ? null : n.id,
+      traversal: n.walkable === false ? "drop" : "walk",
+      vertices: [],
+      walkable: n.walkable ?? true,
+    })),
+  });
+
+  it("routes across connected walkable ramp cells instead of hopping vertically through a floor", () => {
+    const cells = [
+      mkCell(0x8a020273, 0, 70, -40, [{ id: 0x8a0201c4 }]),
+      mkCell(0x8a0201c4, -2, 60, -40, [{ id: 0x8a020273 }, { id: 0x8a02015e }]),
+      mkCell(0x8a02015e, -6, 60, -50, [{ id: 0x8a0201c4 }, { id: 0x8a020120 }]),
+      mkCell(0x8a020120, -10, 70, -50, [{ id: 0x8a02015e }, { id: 0x8a020119 }]),
+      mkCell(0x8a020119, -12, 70, -40, [{ id: 0x8a020120 }]),
+    ];
+    const wps = findIndoorWalkableWaypoints(
+      cells,
+      makeWorldPos(0x8a020273, 70, -40, 0),
+      makeWorldPos(0x8a020119, 70, -40, -12),
+    );
+    expect(wps.map((w) => w.landblockId)).toEqual([0x8a0201c4, 0x8a02015e, 0x8a020120]);
+  });
+
+  it("returns [] when upper and lower floors have no walkable portal path", () => {
+    const cells = [
+      mkCell(0x8a020273, 0, 70, -40, [{ id: 0x8a020119, walkable: false }]),
+      mkCell(0x8a020119, -12, 70, -40, []),
+    ];
+    expect(
+      findIndoorWalkableWaypoints(
+        cells,
+        makeWorldPos(0x8a020273, 70, -40, 0),
+        makeWorldPos(0x8a020119, 70, -40, -12),
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("navigateToPosition noclip arrival and portal matching", () => {
+  it("does not falsely arrive on noclip when indoors directly beneath an outdoor destination (dz=8.8m)", async () => {
+    let pos = makeWorldPos(0x1134014f, 100, 100, 42.0);
+    const outdoorDest = makeWorldPos(0x1134000d, 100, 100, 50.8);
+    let steerCalls = 0;
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () => makeSelf(pos)),
+        getEntities: vi.fn(async () => []),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer") {
+            steerCalls += 1;
+            pos = outdoorDest;
+          }
+          return { accepted: true, outcome: { kind: "steer", reached: true } };
+        }),
+      },
+    });
+    const res = await navigateToPosition(ctx, outdoorDest, {
+      arrivalDistance: 2.0,
+      maxSteps: 3,
+    });
+    expect(steerCalls).toBeGreaterThanOrEqual(1);
+    expect(res.reached).toBe(true);
+    expect(res.finalDistance).toBe(0);
+  });
+
+  it("requires matching indoor cellId before reporting arrival on noclip", async () => {
+    let pos = makeWorldPos(0x1134014e, 100.0, 100.0, 42.0);
+    const dest = makeWorldPos(0x1134014f, 100.5, 100.0, 42.0);
+    let steerCalls = 0;
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () => makeSelf(pos)),
+        getEntities: vi.fn(async () => []),
+        getWorldCells: vi.fn(async () => ({ cells: [] })),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer") {
+            steerCalls += 1;
+            pos = dest;
+          }
+          return { accepted: true, outcome: { kind: "steer", reached: true } };
+        }),
+      },
+    });
+    const res = await navigateToPosition(ctx, dest, {
+      arrivalDistance: 2.0,
+      maxSteps: 3,
+    });
+    expect(steerCalls).toBeGreaterThanOrEqual(1);
+    expect(res.reached).toBe(true);
+  });
+
+  it("matches settlement-suffixed town queries to shortened portal names at lowest rank", () => {
+    const plateauPortal = {
+      guid: 0x70007030,
+      name: "Plateau Portal",
+      category: "portal",
+      distanceToSelf: 60,
+    } as unknown as LiveApiSchemas["EntitySummary"];
+    expect(matchPortalEntity([plateauPortal], "Plateau Village")?.guid).toBe(0x70007030);
+
+    // An exact match still outranks the stripped-suffix fallback.
+    const exactPortal = {
+      guid: 0x70007031,
+      name: "Plateau Village Portal",
+      category: "portal",
+      distanceToSelf: 80,
+    } as unknown as LiveApiSchemas["EntitySummary"];
+    expect(matchPortalEntity([plateauPortal, exactPortal], "Plateau Village")?.guid).toBe(
+      0x70007031,
+    );
   });
 });

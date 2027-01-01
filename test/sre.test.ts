@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildSessionDigest } from "../src/sdk/audit-session.js";
 import {
   applySreWorktreePatch,
   buildSreBrief,
@@ -13,6 +14,7 @@ import {
   parseClientReproEntry,
   resolveSreCadenceMs,
   SRE_REPROS_REL_PATH,
+  shouldRunSreCadenceCheckin,
   syncSreWorktree,
   upsertClientRepro,
 } from "../src/sdk/sre.js";
@@ -49,6 +51,41 @@ describe("sre helpers", () => {
     expect(resolveSreCadenceMs("")).toBe(DEFAULT_SRE_CADENCE_MS);
     expect(resolveSreCadenceMs("0")).toBe(0);
     expect(resolveSreCadenceMs("120000")).toBe(120_000);
+  });
+
+  it("gates periodic cadence check-ins on open SRE findings, gameplay/anomalies, or active events", () => {
+    const emptyDigest = buildSessionDigest([]);
+
+    // Ambient-only town idle window (session markers + dialog spam) must skip SRE wakeups.
+    expect(
+      shouldRunSreCadenceCheckin(emptyDigest, 0, [
+        { kind: "session-start" },
+        { kind: "dialog", message: "The spell Acid Bane VI on Poet's Shirt has expired." },
+        { kind: "session-end" },
+      ]),
+    ).toBe(false);
+
+    // Open SRE critic finding must trigger even while idle.
+    expect(shouldRunSreCadenceCheckin(emptyDigest, 1, [{ kind: "dialog" }])).toBe(true);
+
+    // Non-passive harness activity (e.g. town vendor/CLI commands) must trigger.
+    expect(shouldRunSreCadenceCheckin(emptyDigest, 0, [{ kind: "command-result" }])).toBe(true);
+
+    // Gameplay or anomaly counts must trigger even without raw event inspection.
+    expect(
+      shouldRunSreCadenceCheckin(
+        { ...emptyDigest, anomalies: { counts: { "edge-drop": 1 }, repros: {} } },
+        0,
+        [{ kind: "dialog" }],
+      ),
+    ).toBe(true);
+    expect(
+      shouldRunSreCadenceCheckin(
+        { ...emptyDigest, gameplay: { ...emptyDigest.gameplay, travelMs: 5000 } },
+        0,
+        [],
+      ),
+    ).toBe(true);
   });
 
   it("renders a brief with worktree isolation and read-only game boundary", () => {
@@ -102,10 +139,12 @@ describe("sre helpers", () => {
     const status = getSreWorktreeStatus(repo);
     expect(status.changedFiles).toEqual(["src/sdk/a.ts"]);
     expect(status.untrackedFiles).toEqual(["src/sdk/c.ts"]);
-    expect(status.daemonRestartRequired).toBe(false);
+    // `src/sdk/` is imported directly by the daemon (matches DAEMON_WATCHED_DIRS).
+    expect(status.daemonRestartRequired).toBe(true);
 
     const applied = applySreWorktreePatch(repo);
     expect(applied.applied).toBe(true);
+    expect(applied.daemonRestartRequired).toBe(true);
     expect(fs.readFileSync(path.join(repo, "src", "sdk", "a.ts"), "utf8")).toBe(
       "export const a = 3;\n",
     );
@@ -115,6 +154,15 @@ describe("sre helpers", () => {
     // After apply, worktree baseline resets cleanly with no pending edits.
     expect(getSreWorktreeStatus(repo).changedFiles).toEqual([]);
     expect(getSreWorktreeStatus(repo).untrackedFiles).toEqual([]);
+
+    // Task-only edits do not require restarting the daemon.
+    fs.mkdirSync(path.join(repo, ".bot", "sre-worktree", "src", "tasks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".bot", "sre-worktree", "src", "tasks", "t.ts"),
+      "export const t = 1;\n",
+      "utf8",
+    );
+    expect(getSreWorktreeStatus(repo).daemonRestartRequired).toBe(false);
   });
 
   it("detects stale daemon boot times and persists client repro entries", () => {

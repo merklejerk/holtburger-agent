@@ -155,6 +155,16 @@ export function outdoorGlobalXY(pos: LiveApiSchemas["WorldPosition"]): { x: numb
 
 /** Landblock ID for Town Network (4 PVS-isolated wings: Aluvian/N, Gharu'ndim/W, Sho/E, Annex/S). */
 export const TOWN_NETWORK_BLOCK = 0x0007_0000;
+/** Landblock ID for Facility Hub (low-level quest portal hub). */
+export const FACILITY_HUB_BLOCK = 0x8a02_0000;
+/** Landblock ID for Marketplace (shared player trade/portal-bot hub). */
+export const MARKETPLACE_BLOCK = 0x016c_0000;
+/** Known safe indoor hub landblock prefixes (zero hostile spawns). */
+export const SAFE_INDOOR_HUB_BLOCKS: ReadonlySet<number> = new Set<number>([
+  TOWN_NETWORK_BLOCK,
+  FACILITY_HUB_BLOCK,
+  MARKETPLACE_BLOCK,
+]);
 
 /**
  * Compute approximate distance between two WorldPositions.

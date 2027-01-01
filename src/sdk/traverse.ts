@@ -1,5 +1,11 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
-import { type EngageCombatResult, engageCombat, inferCombatStyle } from "./combat.js";
+import {
+  DEFAULT_FLEE_ATTACKER_THRESHOLD,
+  type EngageCombatResult,
+  engageCombat,
+  inferCombatStyle,
+  shouldFleeCombat,
+} from "./combat.js";
 import { assessNearbyThreats, SAME_FLOOR_MAX_DZ } from "./combat-threats.js";
 import { collectWalkableComponentToCell, executeJumpChain, type JumpGoal } from "./jump-nav.js";
 import {
@@ -11,11 +17,13 @@ import {
   type NavigateResult,
   type NavTiming,
   type NavWatchSpec,
+  NOCLIP_INDOOR_PORTAL_CLEARANCE_M,
   navigateToEntity,
   navigateToPosition,
 } from "./nav.js";
 import {
   evictSafeIndoorCell,
+  IDENTITY_ROTATION,
   loadSafeIndoorCells,
   offsetOutdoorPosition,
   recordSafeIndoorCell,
@@ -41,6 +49,37 @@ import {
   worldDistance,
 } from "./spatial.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
+
+const ARRIVAL_DOGPILE_HOSTILE_THRESHOLD = 4;
+
+/**
+ * Only run post-combat auto-loot when inline combat exited cleanly (`"cleared"`) with kills and
+ * no active attackers remain nearby (prevents mid-fight loot sweeps that abort under fire).
+ */
+async function shouldRunPostCombatLoot(
+  ctx: TaskContext,
+  result: EngageCombatResult,
+): Promise<boolean> {
+  if (result.kills <= 0 || result.reason !== "cleared") {
+    return false;
+  }
+  const [self, combatState, monsters] = await Promise.all([
+    ctx.client.getSelf(ctx.signal).catch(() => null),
+    ctx.client.getCombat(ctx.signal).catch(() => null),
+    ctx.client
+      .getEntities({ category: "monster", maxDistance: 24, limit: 24, worldOnly: true }, ctx.signal)
+      .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+  ]);
+  if (!self || self.health <= 0) {
+    return false;
+  }
+  const recentAttackers = new Set(combatState?.recentAttackers ?? []);
+  const threats = await assessNearbyThreats(ctx.client, self.position, monsters, {
+    recentAttackers,
+    signal: ctx.signal,
+  });
+  return !threats.isThreatened;
+}
 
 /** Combat avoidance vs. engagement posture during traversal (`flee` never stops to fight). */
 export type CombatPosture = "flee" | "rush" | "defensive" | "clear";
@@ -105,6 +144,7 @@ export type EscalationCode =
   | "overwhelmed"
   | "target-not-found"
   | "unexpected-teleport"
+  | "max-steps"
   | "stuck";
 
 /** Maximum vertical delta (m) for a nearby interactive POI to count as same-floor. */
@@ -190,7 +230,7 @@ const UNREACHABLE_CLEAR_ENTITY_TTL_MS = 15_000;
 
 const SAFE_SURVIVAL_CONFIG: SurvivalConfig = {
   healThreshold: 0.68,
-  manaThreshold: 0,
+  manaThreshold: 0.25,
   staminaThreshold: 0.35,
   safeHealthForManaConversion: 0.8,
 };
@@ -356,6 +396,8 @@ function escalationCodeForReason(reason: string): EscalationCode {
       return "unexpected-teleport";
     case "missing-target":
       return "target-not-found";
+    case "max-steps":
+      return "max-steps";
     default:
       return "stuck";
   }
@@ -422,6 +464,8 @@ export function watchCombatFailure(
       return { code: "stuck", engineReason: "no-spell", targetLabel };
     case "died":
       return { code: "stuck", engineReason: "died", targetLabel };
+    case "teleported":
+      return { code: "unexpected-teleport", engineReason: "teleported", targetLabel };
     case "aborted":
       return { code: "stuck", engineReason: "combat-aborted", targetLabel };
     default:
@@ -659,7 +703,11 @@ async function buildAndEmitEscalation(
   const overwhelmedSuffix = nav.overwhelmedVerdict
     ? ` [${formatOverwhelmedVerdict(nav.overwhelmedVerdict)}]`
     : "";
-  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${targetSuffix}${doorSuffix}${hostilesSuffix}${overwhelmedSuffix}`;
+  const retryHint =
+    payload.code === "overwhelmed" && totalSteps === 0 && policy.combat !== "rush"
+      ? " (retry with --combat rush to push through, or clear/buff before re-entering)"
+      : "";
+  const reasonText = `Failed to reach ${effectiveGoalLabel} (${payload.code}${engineSuffix} after ${totalSteps} legs).${targetSuffix}${doorSuffix}${hostilesSuffix}${overwhelmedSuffix}${retryHint}`;
 
   await escalateWithPayload(
     ctx,
@@ -946,11 +994,11 @@ export async function traverse(
             unreachableClearGuids.delete(cleared.lastTargetGuid);
             stalledTargetCounts.delete(cleared.lastTargetGuid);
           }
-          if (cleared.reason !== "flee-needed" && options.onCombatCleared) {
+          if (options.onCombatCleared && (await shouldRunPostCombatLoot(ctx, cleared))) {
             await options.onCombatCleared(cleared.kills);
           }
         }
-        if (cleared.reason === "stalled" && cleared.kills === 0) {
+        if (cleared.reason === "stalled") {
           const escalated = await handleCombatStall(cleared, null, {
             reached: false,
             reason: "stuck",
@@ -1069,17 +1117,24 @@ export async function traverse(
           reason: "overwhelmed",
         });
       }
+      if (cleared.reason === "stalled") {
+        // Suppress the specific stalled target even after earlier kills in this engageCombat batch.
+        const escalated = await handleCombatStall(
+          cleared,
+          cleared.kills === 0 ? spottedGuid : null,
+          nav,
+        );
+        if (escalated) {
+          return escalated;
+        }
+      }
       if (cleared.kills > 0) {
-        if (options.onCombatCleared) {
+        if (options.onCombatCleared && (await shouldRunPostCombatLoot(ctx, cleared))) {
           await options.onCombatCleared(cleared.kills);
         }
         continue;
       }
       if (cleared.reason === "stalled") {
-        const escalated = await handleCombatStall(cleared, spottedGuid, nav);
-        if (escalated) {
-          return escalated;
-        }
         continue;
       }
       // Spotted mob had no LoS / sat behind a locked door — exclude only that target so clear-watch stays armed.
@@ -1135,7 +1190,7 @@ export async function traverse(
       if (remainingDests.length > 0 && nav.reason !== "teleported") {
         continue;
       }
-      // Never silently drop out of `travel` into unguarded standby with active attackers dogpiling in melee.
+      // Never silently drop out of `travel` into unguarded standby when overwhelmed at low HP.
       if (nav.reason !== "teleported" && policy.combat !== "flee") {
         const arriveSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
         const arriveMonsters = arriveSelf?.position
@@ -1162,13 +1217,24 @@ export async function traverse(
           for (const m of arrivalThreats.immediateAttackers) {
             activeAttackerGuids.add(m.guid);
           }
-          for (const m of arrivalThreats.visibleHostiles) {
-            if ((m.distanceToSelf ?? Number.POSITIVE_INFINITY) <= 6) {
-              activeAttackerGuids.add(m.guid);
+          // Ignore passive close-range bystanders when closing onto an explicit focus target.
+          if (options.focusTargetGuid === undefined) {
+            for (const m of arrivalThreats.visibleHostiles) {
+              if ((m.distanceToSelf ?? Number.POSITIVE_INFINITY) <= 6) {
+                activeAttackerGuids.add(m.guid);
+              }
             }
           }
         }
-        if (activeAttackerGuids.size >= 4) {
+        const dogpileThreshold =
+          options.focusTargetGuid !== undefined
+            ? DEFAULT_FLEE_ATTACKER_THRESHOLD
+            : ARRIVAL_DOGPILE_HOSTILE_THRESHOLD;
+        if (
+          arriveSelf &&
+          shouldFleeCombat(arriveSelf, activeAttackerGuids.size, true, dogpileThreshold) ===
+            "overwhelmed"
+        ) {
           await fleeBeforeEscalate();
           return await escalateAndReturn({
             ...nav,
@@ -1256,18 +1322,23 @@ export async function traverse(
           reason: "overwhelmed",
         });
       }
+      if (combat.reason === "stalled") {
+        const escalated = await handleCombatStall(
+          combat,
+          combat.kills === 0 ? blockerGuid : null,
+          nav,
+          combat.kills === 0,
+        );
+        if (escalated) {
+          return escalated;
+        }
+      }
       if (combat.kills > 0) {
-        if (options.onCombatCleared) {
+        if (options.onCombatCleared && (await shouldRunPostCombatLoot(ctx, combat))) {
           await options.onCombatCleared(combat.kills);
         }
         // Blocker cleared — resume monotonically from the remaining destinations!
         continue;
-      }
-      if (combat.reason === "stalled") {
-        const escalated = await handleCombatStall(combat, blockerGuid, nav, true);
-        if (escalated) {
-          return escalated;
-        }
       }
     }
 
@@ -1371,6 +1442,8 @@ export interface FleeResult {
   remainingHostiles: number;
   /** Active LoS attackers remaining when fleeing ended. */
   activeAttackers?: number;
+  /** Whether HP dropped during the latest flee check. */
+  hpDropping?: boolean;
   /** Whether flee exited because the spot was completely clear, safer than baseline, or incomplete. */
   stopMode?: FleeStopMode;
 }
@@ -1384,17 +1457,26 @@ const FLEE_HEADING_OFFSETS_RAD = [
   Math.PI,
 ] as const;
 const DEFAULT_OUTDOOR_FLEE_HOP_M = 45;
+const DEFAULT_OUTDOOR_FLEE_ARRIVAL_M = 4.0;
 const DEFAULT_FLEE_SAFE_RADIUS_M = 20;
 const MIN_FLEE_HOP_PROGRESS_M = 10;
+/** Minimum displacement (m) accepted when a flee hop crosses into a different indoor cell. */
+const MIN_FLEE_CELL_CHANGE_PROGRESS_M = 4;
 const SAFER_MAX_ACTIVE_ATTACKERS = 2;
 const SAFER_MIN_ATTACKER_DIST_M = 14;
 const SAFER_MIN_DISPLACEMENT_M = 25;
 const INDOOR_FLEE_SAME_FLOOR_DZ_M = 3.5;
 const INDOOR_FLEE_RAMP_DZ_M = 14.0;
 const INDOOR_FLEE_SAFE_THREAT_CAP_M = 24.0;
+const INDOOR_FLEE_NOCLIP_SAFE_THREAT_CAP_M = 45.0;
 const INDOOR_FLEE_MIN_SAFE_THREAT_M = 10.0;
 const INDOOR_FLEE_DIST_PENALTY = 0.35;
+const INDOOR_FLEE_NOCLIP_DIST_PENALTY = 0.12;
+const INDOOR_FLEE_NOCLIP_MIN_HOP_DIST_M = 18.0;
+const INDOOR_FLEE_NOCLIP_SHORT_HOP_PENALTY = 12.0;
 const INDOOR_FLEE_LOS_BREAK_BONUS = 15.0;
+const INDOOR_FLEE_NOCLIP_LOS_BREAK_BONUS = 24.0;
+const INDOOR_FLEE_NOCLIP_CROSS_FLOOR_BONUS = 12.0;
 const INDOOR_FLEE_SAFE_TRAIL_BONUS = 14.0;
 const INDOOR_FLEE_CORRIDOR_RADIUS_M = 10.0;
 const INDOOR_FLEE_CORRIDOR_MIN_T = 0.12;
@@ -1458,8 +1540,8 @@ function buildIndoorRouteIntermediateCells(
       if (portal.isOutdoor || !portal.walkable || portal.otherCellId == null) continue;
       const b = toUint32(portal.otherCellId);
       if (b === a || !cellSet.has(b)) continue;
+      // Preserve portal directionality so one-way drops are never treated as climbable escape routes.
       addEdge(a, b);
-      addEdge(b, a);
     }
   }
   const routes = new Map<number, Set<number>>();
@@ -1540,32 +1622,51 @@ export function evaluateFleeStop(
   if (current.activeAttackers === 0 && !current.hpDropping && current.nearbyHostiles === 0) {
     return { stop: true, escaped: true, mode: "clear" };
   }
-  if (
-    hopsCompleted >= 1 &&
-    current.movedFromStartM >= MIN_FLEE_HOP_PROGRESS_M &&
-    !current.hpDropping
-  ) {
-    // Unaggroed bystanders inside `safeRadiusM` should not force cross-zone sprints once we
-    // broke LoS/aggro from every active attacker.
-    if (current.activeAttackers === 0) {
+  if (hopsCompleted >= 1 && current.movedFromStartM >= MIN_FLEE_HOP_PROGRESS_M) {
+    // Once we moved and zero attackers/nearby hostiles remain, treat a single cross-hop
+    // `hpDropping` tick (e.g. a hit taken before breaking LoS or a DoT) as "safer" rather than
+    // falsely escalating an incomplete flee with 0 hostiles nearby. `mode: "safer"` skips resting.
+    if (current.activeAttackers === 0 && current.nearbyHostiles === 0) {
       return { stop: true, escaped: true, mode: "safer" };
     }
-    if (
-      baseline !== null &&
-      current.activeAttackers < baseline.activeAttackers &&
-      current.activeAttackers <= SAFER_MAX_ACTIVE_ATTACKERS &&
-      (current.closestAttackerM >= SAFER_MIN_ATTACKER_DIST_M ||
-        current.movedFromStartM >= SAFER_MIN_DISPLACEMENT_M)
-    ) {
-      return { stop: true, escaped: true, mode: "safer" };
+    if (!current.hpDropping) {
+      // Unaggroed bystanders inside `safeRadiusM` should not force cross-zone sprints once we
+      // broke LoS/aggro from every active attacker.
+      if (current.activeAttackers === 0) {
+        return { stop: true, escaped: true, mode: "safer" };
+      }
+      if (
+        baseline !== null &&
+        current.activeAttackers < baseline.activeAttackers &&
+        current.activeAttackers <= SAFER_MAX_ACTIVE_ATTACKERS &&
+        (current.closestAttackerM >= SAFER_MIN_ATTACKER_DIST_M ||
+          current.movedFromStartM >= SAFER_MIN_DISPLACEMENT_M)
+      ) {
+        return { stop: true, escaped: true, mode: "safer" };
+      }
     }
   }
   return { stop: false, escaped: false, mode: "continue" };
 }
 
+/** Optional client-profile tuning for indoor flee candidate ranking. */
+export interface SelectIndoorFleeOptions {
+  /**
+   * True on TUI `noclip` clients: prioritize LoS-broken cross-wall and ramp-reachable cross-floor
+   * safe cells, skip same-floor corridor penalties, and reject unbridged tall vertical hops.
+   */
+  noclip?: boolean;
+  /** Nearby world portals to exclude so fleeing never picks a dungeon exit portal cell. */
+  portals?: readonly LiveApiSchemas["EntitySummary"][];
+}
+
+const INDOOR_FLEE_PORTAL_AVOID_RADIUS_M = NOCLIP_INDOOR_PORTAL_CLEARANCE_M + 1.5;
+const INDOOR_FLEE_PORTAL_MAX_DZ_M = 4.0;
+
 /**
  * Rank unvisited indoor cells within `maxDz` vertical delta, preferring recently cleared/visited
- * retreat cells and nearby PVS/LoS-break pockets whose route avoids crossing fresh hostiles.
+ * retreat cells and nearby PVS/LoS-break pockets whose route avoids crossing fresh hostiles
+ * (and never selecting indoor exit portal cells).
  */
 export function selectIndoorFleeCandidates(
   topology: LiveApiSchemas["WorldCellsView"] | null,
@@ -1575,6 +1676,7 @@ export function selectIndoorFleeCandidates(
   maxDz: number,
   activeThreatCells?: ReadonlySet<number>,
   safeCellIds?: ReadonlySet<number>,
+  options?: SelectIndoorFleeOptions,
 ): Array<{
   cellId: number;
   pos: LiveApiSchemas["WorldPosition"];
@@ -1583,8 +1685,20 @@ export function selectIndoorFleeCandidates(
   inSafeTrail: boolean;
 }> {
   if (!topology) return [];
+  const noclip = options?.noclip === true;
   const selfCell = toUint32(hopStartPos.landblockId);
+  const selfBlock = landblockBlock(selfCell);
   const selfZ = hopStartPos.coords.z;
+  const portalCellIds = new Set<number>();
+  const indoorPortals: LiveApiSchemas["WorldPosition"][] = [];
+  for (const p of options?.portals ?? []) {
+    if (p.category !== "portal" || !p.position || !isIndoorLandblock(p.position.landblockId)) {
+      continue;
+    }
+    if (landblockBlock(p.position.landblockId) !== selfBlock) continue;
+    portalCellIds.add(toUint32(p.position.landblockId));
+    indoorPortals.push(p.position);
+  }
   const routeMap = buildIndoorRouteIntermediateCells(topology, selfCell);
   const candidates: Array<{
     cellId: number;
@@ -1595,8 +1709,22 @@ export function selectIndoorFleeCandidates(
   }> = [];
   for (const cell of topology.cells) {
     const cid = toUint32(cell.cellId);
-    if (cid === selfCell || triedIndoorCellIds.has(cid)) continue;
+    if (cid === selfCell || triedIndoorCellIds.has(cid) || portalCellIds.has(cid)) continue;
     if (!cell.floorPoint || Math.abs(cell.floorPoint.z - selfZ) > maxDz) continue;
+    const fp = cell.floorPoint;
+    if (
+      indoorPortals.some(
+        (pp) =>
+          Math.abs(pp.coords.z - fp.z) <= INDOOR_FLEE_PORTAL_MAX_DZ_M &&
+          Math.hypot(pp.coords.x - fp.x, pp.coords.y - fp.y) <= INDOOR_FLEE_PORTAL_AVOID_RADIUS_M,
+      )
+    ) {
+      continue;
+    }
+    const dz = Math.abs(cell.floorPoint.z - selfZ);
+    const isTallVerticalHop = dz > SAME_FLOOR_MAX_DZ;
+    // `navigateDirectNoclip` aborts same-landblock tall vertical hops without a walkable ramp path.
+    if (noclip && isTallVerticalHop && !routeMap.has(cid)) continue;
     const pos = resolveCellFloorPosition(cell);
     const distFromSelf = worldDistance(hopStartPos, pos) ?? 0;
     if (distFromSelf < 6.0) continue;
@@ -1604,34 +1732,101 @@ export function selectIndoorFleeCandidates(
       (min, h) => Math.min(min, h.position ? distance3d(pos.coords, h.position.coords) : 99),
       99,
     );
-    const clampedSafety = Math.min(minThreat, INDOOR_FLEE_SAFE_THREAT_CAP_M);
+    const clampedSafety = Math.min(
+      minThreat,
+      noclip ? INDOOR_FLEE_NOCLIP_SAFE_THREAT_CAP_M : INDOOR_FLEE_SAFE_THREAT_CAP_M,
+    );
     const breaksLos =
       activeThreatCells && activeThreatCells.size > 0
         ? !cell.visibleCells.some((vc) => activeThreatCells.has(toUint32(vc)))
         : false;
-    // Only reward LoS breaks or cleared-trail cells when the pocket itself stays clear of hostiles.
+    // Only reward LoS breaks, cross-floor separation, or cleared-trail cells when the pocket itself stays clear.
     const losBonus =
-      breaksLos && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M ? INDOOR_FLEE_LOS_BREAK_BONUS : 0;
+      breaksLos && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M
+        ? noclip
+          ? INDOOR_FLEE_NOCLIP_LOS_BREAK_BONUS
+          : INDOOR_FLEE_LOS_BREAK_BONUS
+        : 0;
+    const crossFloorBonus =
+      noclip && dz > INDOOR_FLEE_SAME_FLOOR_DZ_M && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M
+        ? INDOOR_FLEE_NOCLIP_CROSS_FLOOR_BONUS
+        : 0;
     const inSafeTrail = Boolean(safeCellIds?.has(cid));
     const safeTrailBonus =
       inSafeTrail && minThreat >= INDOOR_FLEE_MIN_SAFE_THREAT_M ? INDOOR_FLEE_SAFE_TRAIL_BONUS : 0;
-    const routePenalty = computeIndoorRoutePenalty(
-      hopStartPos,
-      pos,
-      allHostiles,
-      routeMap.get(cid),
-      activeThreatCells,
-    );
+    const routePenalty =
+      noclip && !isTallVerticalHop
+        ? 0
+        : computeIndoorRoutePenalty(
+            hopStartPos,
+            pos,
+            allHostiles,
+            routeMap.get(cid),
+            activeThreatCells,
+          );
+    const distPenalty =
+      distFromSelf * (noclip ? INDOOR_FLEE_NOCLIP_DIST_PENALTY : INDOOR_FLEE_DIST_PENALTY);
+    const shortHopPenalty =
+      noclip && !breaksLos && distFromSelf < INDOOR_FLEE_NOCLIP_MIN_HOP_DIST_M
+        ? INDOOR_FLEE_NOCLIP_SHORT_HOP_PENALTY
+        : 0;
     const score =
       clampedSafety -
-      distFromSelf * INDOOR_FLEE_DIST_PENALTY +
+      distPenalty -
+      shortHopPenalty +
       losBonus +
+      crossFloorBonus +
       safeTrailBonus -
       routePenalty;
     candidates.push({ cellId: cid, pos, score, breaksLos, inSafeTrail });
   }
   candidates.sort((a, b) => b.score - a.score);
   return candidates.slice(0, 6);
+}
+
+/**
+ * Extract outdoor-exit flee targets from `topology` when an indoor building (such as a small
+ * outdoor hut/tower) has no indoor room far enough to escape. Pushes past the doorway sill along
+ * `-inwardNormal` so the character exits into open terrain instead of stopping at the threshold.
+ */
+function buildOutdoorPortalExitTargets(
+  topology: LiveApiSchemas["WorldCellsView"] | null,
+  hopStartPos: LiveApiSchemas["WorldPosition"],
+  exitPushM: number,
+): Array<{ pos: LiveApiSchemas["WorldPosition"]; breaksLos: boolean }> {
+  if (!topology) return [];
+  const selfBlock = landblockBlock(toUint32(hopStartPos.landblockId));
+  const pushDist = Math.min(Math.max(exitPushM * 0.5, 12), 25);
+  const targets: Array<{ pos: LiveApiSchemas["WorldPosition"]; dist: number; breaksLos: boolean }> =
+    [];
+  for (const cell of topology.cells) {
+    const cid = toUint32(cell.cellId);
+    if (landblockBlock(cid) !== selfBlock) continue;
+    for (const portal of cell.portals) {
+      if (!portal.isOutdoor) continue;
+      const nx = portal.inwardNormal?.x ?? 0;
+      const ny = portal.inwardNormal?.y ?? 0;
+      const nLen = Math.hypot(nx, ny);
+      const dx = nLen > 0.1 ? -(nx / nLen) * pushDist : 0;
+      const dy = nLen > 0.1 ? -(ny / nLen) * pushDist : 0;
+      // Anchor on the outdoor surface of `selfBlock` and wrap across 192m block borders cleanly
+      // so the exit target carries a valid outdoor `landblockId` rather than the indoor cell ID.
+      const sillOutdoor: LiveApiSchemas["WorldPosition"] = {
+        landblockId: selfBlock,
+        coords: portal.floorCenter,
+        rotation: IDENTITY_ROTATION,
+      };
+      const pos = offsetOutdoorPosition(sillOutdoor, dx, dy, portal.floorCenter.z);
+      const fromXY = outdoorGlobalXY(hopStartPos);
+      const toXY = outdoorGlobalXY(pos);
+      const dist = Math.hypot(toXY.x - fromXY.x, toXY.y - fromXY.y);
+      if (dist >= MIN_FLEE_HOP_PROGRESS_M) {
+        targets.push({ pos, dist, breaksLos: true });
+      }
+    }
+  }
+  targets.sort((a, b) => a.dist - b.dist);
+  return targets.slice(0, 4).map(({ pos, breaksLos }) => ({ pos, breaksLos }));
 }
 
 /** Ranked outdoor flee candidate ray scored by corridor, endpoint, and anti-backtrack safety. */
@@ -2011,6 +2206,7 @@ export async function fleeToSafety(
   let escaped = false;
   let remainingHostiles = 0;
   let activeAttackers = 0;
+  let lastHpDropping = false;
   let stopMode: FleeStopMode = "continue";
   let baselineThreat: FleeThreatSnapshot | null = null;
   let prevHp: number | null = null;
@@ -2057,6 +2253,7 @@ export async function fleeToSafety(
     const indoor = isIndoorLandblock(self.position.landblockId);
     const hpDropping = prevHp !== null && self.health < prevHp;
     prevHp = self.health;
+    lastHpDropping = hpDropping;
     const recentAttackerSet = new Set(combat?.recentAttackers ?? []);
     // Flee breaks leash once no eligible hostile has LoS AND HP is no longer dropping (so shutting
     // a door or rounding a corner actually escapes, while active non-LoS drains still keep us moving).
@@ -2113,7 +2310,8 @@ export async function fleeToSafety(
       doorPolicy: DoorPolicy = "avoid",
       markTried = true,
     ): Promise<boolean> => {
-      const fromCell = formatHexId(toUint32(hopStartPos.landblockId));
+      const fromCellId = toUint32(hopStartPos.landblockId);
+      const fromCell = formatHexId(fromCellId);
       for (const target of targets) {
         await ctx.checkpoint();
         if (ctx.signal.aborted) break;
@@ -2137,14 +2335,30 @@ export async function fleeToSafety(
         ) {
           return false;
         }
-        const progressM = afterHop?.position
+        let progressM = afterHop?.position
           ? (worldDistance(hopStartPos, afterHop.position) ?? 0)
           : 0;
-        if (nav?.reached || progressM >= MIN_FLEE_HOP_PROGRESS_M) {
+        // Indoor-to-outdoor exits crossing a 192m building border return null from `worldDistance`;
+        // measure continuous XY distance when transitioning between indoor and outdoor frames.
+        if (
+          progressM === 0 &&
+          afterHop?.position &&
+          isIndoorLandblock(hopStartPos.landblockId) !==
+            isIndoorLandblock(afterHop.position.landblockId)
+        ) {
+          const fromXY = outdoorGlobalXY(hopStartPos);
+          const toXY = outdoorGlobalXY(afterHop.position);
+          progressM = Math.hypot(toXY.x - fromXY.x, toXY.y - fromXY.y);
+        }
+        const landedCell = afterHop?.position ? toUint32(afterHop.position.landblockId) : null;
+        const changedCell = landedCell !== null && landedCell !== fromCellId;
+        const meaningfulProgress =
+          progressM >= MIN_FLEE_HOP_PROGRESS_M ||
+          (changedCell && progressM >= MIN_FLEE_CELL_CHANGE_PROGRESS_M);
+        if (meaningfulProgress) {
           if (target.cellId !== undefined) {
             triedIndoorCellIds.add(target.cellId);
           }
-          const landedCell = afterHop?.position ? toUint32(afterHop.position.landblockId) : null;
           if (landedCell !== null) {
             triedIndoorCellIds.add(landedCell);
           }
@@ -2164,6 +2378,11 @@ export async function fleeToSafety(
           );
           return true;
         }
+        // Reject tiny in-cell wiggles (e.g. a 5m step inside a 2-room hut) even if nav reported
+        // `reached`, and mark the target tried so the next hop cannot ping-pong back to it.
+        if (nav?.reached && target.cellId !== undefined) {
+          triedIndoorCellIds.add(target.cellId);
+        }
       }
       return false;
     };
@@ -2180,37 +2399,77 @@ export async function fleeToSafety(
           activeThreatCells.add(toUint32(h.position.landblockId));
         }
       }
-      const topology = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+      const [topology, nearbyPortals] = await Promise.all([
+        ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null),
+        ctx.client
+          .getEntities(
+            { category: "portal", maxDistance: 90, limit: 100, worldOnly: true },
+            ctx.signal,
+          )
+          .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+      ]);
       const safeCellIds = loadSafeIndoorCells(ctx.state, hopStartPos.landblockId);
-      const sameFloor = selectIndoorFleeCandidates(
-        topology,
-        hopStartPos,
-        threatPool,
-        triedIndoorCellIds,
-        INDOOR_FLEE_SAME_FLOOR_DZ_M,
-        activeThreatCells,
-        safeCellIds,
-      );
-      let moved = sameFloor.length > 0 && (await tryFleeTargets(sameFloor, 2.0, "avoid", false));
-      if (!moved && !ctx.signal.aborted) {
-        // Closed doors or steep ramps can trap pure same-floor `avoid` flees (e.g. LVL -4 rooms).
-        // Retry same-floor cells opening unlocked doors first, then expand vertically to ramps/stairs.
-        if (sameFloor.length > 0) {
-          moved = await tryFleeTargets(sameFloor, 2.0, "open-only", true);
-        }
+      let moved = false;
+      if (ctx.profile.useDirectNoclipNav) {
+        // On noclip clients, walls and closed doors do not block horizontal movement: rank full
+        // ramp-eligible topology immediately, favoring LoS-broken and cross-floor safe pockets.
+        const noclipCandidates = selectIndoorFleeCandidates(
+          topology,
+          hopStartPos,
+          threatPool,
+          triedIndoorCellIds,
+          INDOOR_FLEE_RAMP_DZ_M,
+          activeThreatCells,
+          safeCellIds,
+          { noclip: true, portals: nearbyPortals },
+        );
+        moved =
+          noclipCandidates.length > 0 &&
+          (await tryFleeTargets(noclipCandidates, 2.0, "avoid", false));
+      } else {
+        const sameFloor = selectIndoorFleeCandidates(
+          topology,
+          hopStartPos,
+          threatPool,
+          triedIndoorCellIds,
+          INDOOR_FLEE_SAME_FLOOR_DZ_M,
+          activeThreatCells,
+          safeCellIds,
+          { portals: nearbyPortals },
+        );
+        moved = sameFloor.length > 0 && (await tryFleeTargets(sameFloor, 2.0, "avoid", false));
         if (!moved && !ctx.signal.aborted) {
-          const rampCandidates = selectIndoorFleeCandidates(
-            topology,
-            hopStartPos,
-            threatPool,
-            triedIndoorCellIds,
-            INDOOR_FLEE_RAMP_DZ_M,
-            activeThreatCells,
-            safeCellIds,
-          );
-          if (rampCandidates.length > 0) {
-            moved = await tryFleeTargets(rampCandidates, 2.0, "open-only", true);
+          // Closed doors or steep ramps can trap pure same-floor `avoid` flees (e.g. LVL -4 rooms).
+          // Retry same-floor cells opening unlocked doors first, then expand vertically to ramps/stairs.
+          if (sameFloor.length > 0) {
+            moved = await tryFleeTargets(sameFloor, 2.0, "open-only", true);
           }
+          if (!moved && !ctx.signal.aborted) {
+            const rampCandidates = selectIndoorFleeCandidates(
+              topology,
+              hopStartPos,
+              threatPool,
+              triedIndoorCellIds,
+              INDOOR_FLEE_RAMP_DZ_M,
+              activeThreatCells,
+              safeCellIds,
+              { portals: nearbyPortals },
+            );
+            if (rampCandidates.length > 0) {
+              moved = await tryFleeTargets(rampCandidates, 2.0, "open-only", true);
+            }
+          }
+        }
+      }
+      if (!moved && !ctx.signal.aborted) {
+        const outdoorExits = buildOutdoorPortalExitTargets(topology, hopStartPos, hopDistanceM);
+        if (outdoorExits.length > 0) {
+          moved = await tryFleeTargets(
+            outdoorExits,
+            DEFAULT_OUTDOOR_FLEE_ARRIVAL_M,
+            ctx.profile.useDirectNoclipNav ? "avoid" : "open-only",
+            false,
+          );
         }
       }
       if (!moved) {
@@ -2224,7 +2483,7 @@ export async function fleeToSafety(
         hopDistanceM,
         startPos,
       );
-      if (!(await tryFleeTargets(escapeTargets, 12.0))) {
+      if (!(await tryFleeTargets(escapeTargets, DEFAULT_OUTDOOR_FLEE_ARRIVAL_M))) {
         break;
       }
     }
@@ -2295,6 +2554,7 @@ export async function fleeToSafety(
       remainingHostiles,
       activeAttackers,
       baselineAttackers,
+      hpDropping: lastHpDropping,
       teleported,
     },
   );
@@ -2304,6 +2564,7 @@ export async function fleeToSafety(
     distanceMoved: Math.round(distanceMoved),
     remainingHostiles,
     activeAttackers,
+    hpDropping: lastHpDropping,
     stopMode,
   };
 }

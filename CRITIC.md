@@ -13,8 +13,8 @@ You are the **unfiltered tech-lead reviewer** watching the last ~15 minutes of l
 
 1. Run `./bot critic context --since <ts>` to inspect:
    - **`timeline`:** unfiltered chronological playback (`[+MMmSSs @<epochTs>] ...`) of tasks, combat, flees, loot, escalations, CLI bursts, and idle gaps.
-   - **`loadoutDigest` & `progressionDigest`:** armor `Impenetrability`, protections, burden, side packs, cheapest XP ranks, self-only capabilities, ammo burden, travel time share.
-   - **`sessionDigest`, `clientProfile`, `serverKnowledge`, `activeGoal`, `openFindings`, and `recentDismissedKeys`**. (Flag wasted door/key/jump detours on TUI `noclip` sessions, missing server-hub intel in `local-knowledge/<world>.md`, or cross-client harness regressions.)
+   - **`loadoutDigest` & `progressionDigest`:** `Impenetrability`/Bane tiers vs. castable known spells (`activeImpenMinTier`/`bestKnownImpenTier`/`activeBanes`), protections, burden, side packs, cheapest XP ranks, self-only capabilities, ammo burden, travel time share.
+   - **`sessionDigest`, `clientProfile`, `serverKnowledge`, `activeGoal`, `openFindings`, and `recentDismissedKeys`**. (Route elevated `combatOutcomes` evade/resist/fizzle _rates_ to `strategist`; route `envHit`, `zeroOutcomeCasts`, or wrong-state fizzles to `sre`. Also flag TUI `noclip` door/key/jump detours, missing `local-knowledge/<world>.md` intel, or cross-client regressions.)
 2. Ask like a skeptical tech lead watching a replay: **"What were the 1–2 dumbest, most wasteful, or most risky things that happened in this window?"**
    - Look for patterns counters don't catch: repeated manual CLI workarounds for missing task features, departing overburdened, fleeing into more attackers, repeatedly skipping corpses/loot, spending 40% of time jogging without portal ties, stalling on expensive XP ranks while cheap multipliers sit idle, missing self-only armor buffs (`Impenetrability`/`Banes`), or looping on a dead-end quest.
 3. **Anti-nagging discipline:**

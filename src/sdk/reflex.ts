@@ -4,6 +4,7 @@ import {
   extractSkillLevels,
   filterSpellsBySkill,
   getOwnedInventoryItems,
+  normalizeSchoolKey,
 } from "./spell-helpers.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 
@@ -408,13 +409,10 @@ export function evaluateSurvivalReflex(
     }
   }
 
-  if (
-    resources.hasCasterEquipped &&
-    manaFrac < config.manaThreshold &&
-    hpFrac >= config.safeHealthForManaConversion
-  ) {
+  if (resources.hasCasterEquipped && manaFrac < config.manaThreshold) {
+    // Only Stamina-to-Mana / health-costing spell conversion requires safe HP; mana potions cost 0 HP.
     const manaSpell =
-      stamFrac >= 0.4
+      hpFrac >= config.safeHealthForManaConversion && stamFrac >= 0.4
         ? pickAffordableSpell(
             resources.staminaToManaSpell,
             resources.staminaToManaFallbacks,
@@ -442,6 +440,19 @@ function rankedSelfSpells(
   return knownSpells
     .filter((s) => s.isBeneficial && s.castingRoute === "self-target" && pattern.test(s.name))
     .sort((a, b) => b.power - a.power || b.id - a.id);
+}
+
+/** True only when the character sheet explicitly reports Healing as untrained/unusable. */
+export function isHealingUntrained(sheet: LiveApiSchemas["CharacterSheetView"] | null): boolean {
+  for (const entry of sheet?.skills ?? []) {
+    const stat = entry?.stat;
+    if (!stat || normalizeSchoolKey(stat.skillType) !== "healing") {
+      continue;
+    }
+    const training = String(stat.training ?? "").toLowerCase();
+    return training !== "trained" && training !== "specialized";
+  }
+  return false;
 }
 
 /** Discover available healing/recovery spells and consumables for the active character. */
@@ -489,9 +500,12 @@ export async function loadSurvivalResources(ctx: TaskContext): Promise<SurvivalR
     i.category === "consumable" &&
     !NON_CONSUMABLE_NAME_RE.test(i.name) &&
     (DRINK_CONSUMABLE_RE.test(i.name) || STAMINA_FOOD_RE.test(i.name));
-  const [healingKit = null, ...healingKitFallbacks] = owned
-    .filter((i) => healingKitTierRank(i.name) > 0)
-    .sort((a, b) => healingKitTierRank(b.name) - healingKitTierRank(a.name));
+  const healingUntrained = isHealingUntrained(sheet);
+  const [healingKit = null, ...healingKitFallbacks] = healingUntrained
+    ? []
+    : owned
+        .filter((i) => healingKitTierRank(i.name) > 0)
+        .sort((a, b) => healingKitTierRank(b.name) - healingKitTierRank(a.name));
   const [healthPotion = null, ...healthPotionFallbacks] = owned.filter(
     (i) => isDrinkableConsumable(i) && /health|healing|vital/i.test(i.name),
   );
@@ -668,11 +682,23 @@ export async function runSurvivalReflex(
             promoteNextHealingKit(resources, decision.item.guid);
           }
           const completion = res.outcome.completion;
-          if (completion.kind !== "completed") {
+          const weenieError = completion.kind === "completed" ? completion.weenieError : undefined;
+          const rejectText = completion.kind === "rejected" ? completion.reason : "";
+          const messagesText = `${rejectText} ${(res.outcome.messages ?? []).join(" ")}`;
+          if (
+            weenieError === "YouArentTrainedInHealing" ||
+            /youarenttrainedinhealing|aren'?t trained in healing/i.test(messagesText)
+          ) {
+            // Clear every carried healing kit immediately so reflex falls back to potions.
+            resources.healingKit = null;
+            resources.healingKitFallbacks = [];
             return { acted: false };
           }
-          if (completion.weenieError === "IsAtFullHealth") {
+          if (weenieError === "IsAtFullHealth") {
             resources.fullHealthAt = { value: self.health, untilMs: Date.now() + 30_000 };
+            return { acted: false };
+          }
+          if (completion.kind !== "completed") {
             return { acted: false };
           }
         }

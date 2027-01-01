@@ -84,18 +84,36 @@ describe("evaluateSurvivalReflex", () => {
     }
   });
 
-  it("refuses stamina-to-mana conversion when health is below safety threshold", () => {
+  it("refuses stamina-to-mana conversion below safety HP, but still uses mana potions", () => {
     const midHealth = Math.round(
       300 *
         ((DEFAULT_SURVIVAL_CONFIG.healThreshold +
           DEFAULT_SURVIVAL_CONFIG.safeHealthForManaConversion) /
           2),
     );
+    expect(
+      evaluateSurvivalReflex(
+        {
+          health: midHealth,
+          healthMax: 300,
+          stamina: 300,
+          staminaMax: 300,
+          mana: 40,
+          manaMax: 400,
+        },
+        { ...baseResources, manaPotion: null },
+      ).kind,
+    ).toBe("none");
+
     const decision = evaluateSurvivalReflex(
       { health: midHealth, healthMax: 300, stamina: 300, staminaMax: 300, mana: 40, manaMax: 400 },
       baseResources,
     );
-    expect(decision.kind).toBe("none");
+    expect(decision).toEqual({
+      kind: "use-consumable",
+      item: baseResources.manaPotion,
+      reason: "mana",
+    });
   });
 
   it("triggers stamina-to-mana when health and stamina are healthy and mana is low", () => {
@@ -743,5 +761,96 @@ describe("loadSurvivalResources & runSurvivalReflex error handling", () => {
     await runSurvivalReflex(ctx, self, resources);
     expect(beats[1]?.msg).not.toContain("[LOW:");
     expect(beats[1]?.data?.usesLeft).toBe(LOW_HEALING_KIT_USES_WARNING + 1);
+  });
+
+  it("skips healing kits when Healing is untrained and clears kits immediately on YouArentTrainedInHealing", async () => {
+    const kit = makeInventoryItem({
+      guid: 2156344651,
+      name: "Handy Healing Kit",
+      category: "item",
+    });
+    const backupKit = makeInventoryItem({
+      guid: 2156344652,
+      name: "Treated Healing Kit",
+      category: "item",
+    });
+    const potion = makeInventoryItem({
+      guid: 2157279641,
+      name: "Potion of Healing",
+      category: "consumable",
+    });
+
+    // 1. loadSurvivalResources skips kits when sheet explicitly marks Healing as Untrained.
+    const untrainedCtx = makeTaskContext({
+      client: {
+        getSpells: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => ({
+          skills: [{ stat: { skillType: "Healing", training: "Untrained" } }],
+        })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          projectileSupply: { kind: "not-applicable" },
+          containers: [{ guid: 100, items: [kit, backupKit, potion] }],
+        })),
+      },
+    });
+    const loaded = await loadSurvivalResources(untrainedCtx);
+    expect(loaded.healingKit).toBeNull();
+    expect(loaded.healingKitFallbacks).toEqual([]);
+    expect(loaded.healthPotion?.guid).toBe(potion.guid);
+
+    // 2. Runtime YouArentTrainedInHealing clears healingKit + fallbacks and next tick uses potion.
+    const usedItems: number[] = [];
+    const runtimeCtx = makeTaskContext({
+      client: {
+        command: vi.fn(async (cmd: { kind: string; source?: number; guid?: number }) => {
+          const itemGuid = cmd.source ?? cmd.guid;
+          if (itemGuid !== undefined) usedItems.push(itemGuid);
+          if (cmd.source === kit.guid) {
+            return {
+              accepted: true,
+              outcome: {
+                kind: "item-use",
+                messages: ["You arent trained in healing."],
+                removedItems: [],
+                completion: { kind: "completed", weenieError: "YouArentTrainedInHealing" },
+              },
+            };
+          }
+          return {
+            accepted: true,
+            outcome: {
+              kind: "item-use",
+              messages: ["You drink the Potion of Healing."],
+              removedItems: [],
+              completion: { kind: "completed" },
+            },
+          };
+        }),
+      },
+    });
+    const runtimeResources: SurvivalResources = {
+      healSelfSpell: null,
+      staminaToManaSpell: null,
+      revitalizeSelfSpell: null,
+      healingKit: kit,
+      healingKitFallbacks: [backupKit],
+      healthPotion: potion,
+      manaPotion: null,
+      staminaPotion: null,
+      hasCasterEquipped: false,
+    };
+    const lowSelf = makeSelfView({ health: 60, healthMax: 113, stamina: 105, staminaMax: 125 });
+
+    const first = await runSurvivalReflex(runtimeCtx, lowSelf, runtimeResources);
+    expect(first.acted).toBe(false);
+    expect(runtimeResources.healingKit).toBeNull();
+    expect(runtimeResources.healingKitFallbacks).toEqual([]);
+
+    const second = await runSurvivalReflex(runtimeCtx, lowSelf, runtimeResources);
+    expect(second.acted).toBe(true);
+    expect(second.action).toContain("Potion of Healing");
+    expect(usedItems).toEqual([kit.guid, potion.guid]);
   });
 });

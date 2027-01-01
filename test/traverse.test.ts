@@ -25,6 +25,8 @@ vi.mock("../src/sdk/combat.js", async (importOriginal) => {
   };
 });
 
+import { DEFAULT_NOCLIP_PROFILE, DEFAULT_PHYSICAL_PROFILE } from "../src/sdk/client-profile.js";
+import { DEFAULT_FLEE_ATTACKER_THRESHOLD, OVERWHELMED_HP_THRESHOLD } from "../src/sdk/combat.js";
 import {
   evictSafeIndoorCell,
   INDOOR_SAFE_CELL_TTL_MS,
@@ -388,6 +390,77 @@ describe("traverse policy coordinator", () => {
 
     expect(res.reached).toBe(false);
     expect(res.kills).toBe(1);
+    expect(onCombatCleared).not.toHaveBeenCalled();
+  });
+
+  it("skips onCombatCleared when inline combat times out or active attackers remain", async () => {
+    // Case 1: combat exited with `timed-out` even after kills.
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: false,
+        reason: "blocked-by-hostiles",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 12,
+        blockingGuids: [0x80001010],
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 1,
+        completedDestinations: 1,
+        finalDistance: 0.5,
+      });
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 2,
+      style: "magic",
+      reason: "timed-out",
+      lastTargetGuid: 0x80001010,
+    });
+    const onCombatCleared = vi.fn().mockResolvedValue(undefined);
+    const ctxTimeout = makeTaskContext();
+    await traverse(ctxTimeout, [makeWorldPos(0x58600178, 120, 0, 0)], {
+      goalLabel: "Drudge Hideout",
+      policy: { combat: "clear", doors: "open-only", survival: "balanced" },
+      onCombatCleared,
+    });
+    expect(onCombatCleared).not.toHaveBeenCalled();
+
+    // Case 2: pre-step combat returned `cleared`, but another active attacker is still targeting self.
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 1,
+      completedDestinations: 1,
+      finalDistance: 0.5,
+    });
+    mockEngageCombat.mockResolvedValueOnce({
+      kills: 1,
+      style: "magic",
+      reason: "cleared",
+      lastTargetGuid: 0x80001011,
+    });
+    const remainingAttacker = makeEntity({
+      guid: 0x80001012,
+      name: "Drudge Robber",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 3.6,
+      position: makeWorldPos(0x58600178, 123, 0, 0),
+    });
+    const ctxThreat = makeTaskContext({
+      client: {
+        getSelf: vi
+          .fn()
+          .mockResolvedValue(makeSelfView({ position: makeWorldPos(0x58600178, 120, 0, 0) })),
+        getEntities: vi.fn().mockResolvedValue([remainingAttacker]),
+      },
+    });
+    await traverse(ctxThreat, [makeWorldPos(0x58600178, 120, 0, 0)], {
+      goalLabel: "Drudge Hideout",
+      policy: { combat: "clear", doors: "open-only", survival: "balanced" },
+      onCombatCleared,
+    });
     expect(onCombatCleared).not.toHaveBeenCalled();
   });
 
@@ -1275,7 +1348,7 @@ describe("traverse policy coordinator", () => {
     );
   });
 
-  it("escalates overwhelmed and flees instead of returning reached when arriving surrounded", async () => {
+  it("escalates overwhelmed and flees on arrival when surrounded at low HP", async () => {
     const attackers = [1, 2, 3, 4].map((i) =>
       makeEntity({
         guid: 910 + i,
@@ -1294,11 +1367,16 @@ describe("traverse policy coordinator", () => {
       finalDistance: 0.5,
     });
 
+    const lowHp = Math.floor(300 * OVERWHELMED_HP_THRESHOLD) - 10;
     const ctx = makeTaskContext({
       client: {
-        getSelf: vi
-          .fn()
-          .mockResolvedValue(makeSelfView({ position: makeWorldPos(0x027d0110, 20) })),
+        getSelf: vi.fn().mockResolvedValue(
+          makeSelfView({
+            position: makeWorldPos(0x027d0110, 20),
+            health: lowHp,
+            healthMax: 300,
+          }),
+        ),
         getEntities: vi.fn().mockResolvedValue(attackers),
         getWorldCells: vi.fn().mockResolvedValue({ cells: [] }),
         getInventory: vi.fn().mockResolvedValue({ containers: [] }),
@@ -1317,6 +1395,77 @@ describe("traverse policy coordinator", () => {
     expect(res.reason).toBe("escalated");
     expect(res.escalation?.code).toBe("overwhelmed");
     expect(ctx.escalate).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not flee on arrival at healthy HP or from passive bystanders when closing on focusTargetGuid", async () => {
+    const focusGuid = 940;
+    const closeHostiles = Array.from({ length: DEFAULT_FLEE_ATTACKER_THRESHOLD }, (_, i) =>
+      makeEntity({
+        guid: focusGuid + i,
+        name: "Drudge Robber",
+        isHostile: true,
+        isTargetingSelf: true,
+        distanceToSelf: 2 + i * 0.3,
+        position: makeWorldPos(0x019e012e, 20 + i),
+      }),
+    );
+    // Healthy HP (e.g. 66/68 = 97%): must return reached instead of fleeing.
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 0,
+      completedDestinations: 1,
+      finalDistance: 1.5,
+    });
+    const healthyCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn().mockResolvedValue(
+          makeSelfView({
+            position: makeWorldPos(0x019e012e, 20),
+            health: 66,
+            healthMax: 68,
+          }),
+        ),
+        getEntities: vi.fn().mockResolvedValue(closeHostiles),
+      },
+    });
+    const healthyRes = await traverse(healthyCtx, [makeWorldPos(0x019e012e, 20)], {
+      goalLabel: "Drudge Robber Baron",
+      focusTargetGuid: focusGuid,
+      policy: { combat: "rush", doors: "open-only", survival: "balanced", holdOnEscalate: false },
+    });
+    expect(healthyRes.reached).toBe(true);
+    expect(healthyCtx.escalate).not.toHaveBeenCalled();
+
+    // Even at low HP, passive bystanders within 6m do not trigger flee when focusTargetGuid is set.
+    const passiveBystanders = closeHostiles.map((m) => ({ ...m, isTargetingSelf: false }));
+    const lowHp = Math.floor(100 * OVERWHELMED_HP_THRESHOLD) - 10;
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: true,
+      reason: "arrived",
+      steps: 0,
+      completedDestinations: 1,
+      finalDistance: 1.5,
+    });
+    const focusCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn().mockResolvedValue(
+          makeSelfView({
+            position: makeWorldPos(0x019e012e, 20),
+            health: lowHp,
+            healthMax: 100,
+          }),
+        ),
+        getEntities: vi.fn().mockResolvedValue(passiveBystanders),
+      },
+    });
+    const focusRes = await traverse(focusCtx, [makeWorldPos(0x019e012e, 20)], {
+      goalLabel: "Drudge Robber Baron",
+      focusTargetGuid: focusGuid,
+      policy: { combat: "rush", doors: "open-only", survival: "balanced", holdOnEscalate: false },
+    });
+    expect(focusRes.reached).toBe(true);
+    expect(focusCtx.escalate).not.toHaveBeenCalled();
   });
 
   it("escalates after two consecutive stalled clears across pre-leg and clear-watch even on different targets", async () => {
@@ -1410,6 +1559,100 @@ describe("traverse policy coordinator", () => {
     expect(res.escalation?.engineReason).toBe("combat-stalled:ActionCancelled:0x80008495");
     expect(mockEngageCombat).toHaveBeenCalledTimes(2);
     expect(ctx.escalate).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses a stalled target even when earlier kills succeeded in the same clear-watch batch", async () => {
+    const stalledMob = makeEntity({
+      guid: 0x80014d1c,
+      name: "Skeleton Lord",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 9.2,
+      position: makeWorldPos(0xdf610012, 9.2, 0, 5),
+    });
+    const otherMob = makeEntity({
+      guid: 0x80014d1d,
+      name: "Skeleton Lord",
+      category: "monster",
+      isHostile: true,
+      distanceToSelf: 8.0,
+      position: makeWorldPos(0xdf610012, 8.0, 0, 0),
+    });
+
+    mockNavigateToPosition
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "spotted-target",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 9.2,
+        spottedEntity: otherMob,
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "spotted-target",
+        steps: 1,
+        completedDestinations: 0,
+        finalDistance: 8.0,
+        spottedEntity: otherMob,
+      })
+      .mockResolvedValueOnce({
+        reached: true,
+        reason: "arrived",
+        steps: 2,
+        completedDestinations: 1,
+        finalDistance: 0.5,
+      });
+
+    mockEngageCombat
+      .mockResolvedValueOnce({
+        kills: 2,
+        style: "magic",
+        reason: "stalled",
+        lastTargetGuid: stalledMob.guid,
+        stallDetails: {
+          targetGuid: stalledMob.guid,
+          targetName: stalledMob.name,
+          distanceM: 9.2,
+          deltaZ: 5,
+          combatMode: "magic",
+          lastTargetHp: 1,
+          noProgressMs: 20_100,
+        },
+      })
+      .mockResolvedValueOnce({
+        kills: 1,
+        style: "magic",
+        reason: "cleared",
+        lastTargetGuid: otherMob.guid,
+      });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () =>
+          makeSelfView({ combatMode: "magic", position: makeWorldPos(0xdf610012, 0, 0, 0) }),
+        ),
+        // Empty during pre-leg threat check so execution hits the clear-watch `spotted-target` path.
+        getEntities: vi.fn(async () => []),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        command: vi.fn(async () => ({ accepted: true })),
+      },
+    });
+
+    const res = await traverse(ctx, [makeWorldPos(0xdf600120, 10, 0, 28)], {
+      goalLabel: "Baron Nuvillus",
+      policy: {
+        combat: "clear",
+        doors: "open-only",
+        survival: "balanced",
+        holdOnEscalate: false,
+      },
+    });
+
+    expect(res.reached).toBe(true);
+    expect(mockEngageCombat).toHaveBeenCalledTimes(2);
+    const secondCall = mockEngageCombat.mock.calls[1]?.[1];
+    expect(secondCall?.excludeGuids?.has(stalledMob.guid)).toBe(true);
   });
 
   it("keeps clear-watch armed with per-entity exclusion after an unreachable spotted hostile", async () => {
@@ -1937,6 +2180,160 @@ describe("selectIndoorFleeCandidates", () => {
     expect(clearRes.stopMode).toBe("clear");
     expect([...loadSafeIndoorCells(state, fromCell)]).toEqual([clearCell]);
   });
+
+  it("noclip indoor flee picks LoS-broken reachable cross-floor cell immediately while h3d stays same-floor first", async () => {
+    const fromCell = 0x6679011d;
+    const sameFloorVisible = 0x6679015f;
+    const crossFloorSafe = 0x6679011c;
+    const unbridgedCeiling = 0x66790199;
+    const fromPos = makeWorldPos(fromCell, 0, 0, 0);
+    const hostiles: LiveApiSchemas["EntitySummary"][] = [
+      makeEntity({
+        guid: 1,
+        name: "H1",
+        isHostile: true,
+        position: makeWorldPos(fromCell, 2, 0, 0),
+      }),
+    ];
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      cells: [
+        {
+          cellId: fromCell,
+          floorPoint: { x: 0, y: 0, z: 0 },
+          portals: [{ otherCellId: crossFloorSafe, walkable: true, isOutdoor: false }],
+          visibleCells: [fromCell, sameFloorVisible],
+        },
+        {
+          cellId: sameFloorVisible,
+          floorPoint: { x: 18, y: 0, z: 0 },
+          portals: [],
+          visibleCells: [fromCell, sameFloorVisible],
+        },
+        {
+          cellId: crossFloorSafe,
+          floorPoint: { x: 18, y: 0, z: 6 },
+          portals: [{ otherCellId: fromCell, walkable: true, isOutdoor: false }],
+          visibleCells: [crossFloorSafe],
+        },
+        {
+          // Unbridged tall vertical cell (no walkable portal edge from fromCell) must be skipped on noclip.
+          cellId: unbridgedCeiling,
+          floorPoint: { x: 18, y: 0, z: 12 },
+          portals: [],
+          visibleCells: [unbridgedCeiling],
+        },
+      ],
+    } as unknown as LiveApiSchemas["WorldCellsView"];
+
+    // Unit-level ranking check: noclip rejects unbridgedCeiling and ranks crossFloorSafe #1.
+    const noclipPicks = selectIndoorFleeCandidates(
+      topology,
+      fromPos,
+      hostiles,
+      new Set([fromCell]),
+      14.0,
+      new Set([fromCell]),
+      new Set(),
+      { noclip: true },
+    );
+    expect(noclipPicks.map((p) => p.cellId)).not.toContain(unbridgedCeiling);
+    expect(noclipPicks[0]?.cellId).toBe(crossFloorSafe);
+
+    // End-to-end fleeToSafety check: TUI noclip picks crossFloorSafe on hop 1; h3d picks sameFloorVisible first.
+    const runWithProfile = async (
+      profile: typeof DEFAULT_NOCLIP_PROFILE | typeof DEFAULT_PHYSICAL_PROFILE,
+    ): Promise<number | null> => {
+      let chosenCell: number | null = null;
+      let curPos = fromPos;
+      mockNavigateToPosition.mockImplementationOnce(async (_ctx, dest) => {
+        chosenCell = dest.landblockId;
+        curPos = dest;
+        return { reached: true, reason: "arrived", steps: 1, incidents: [] };
+      });
+      const ctx = makeTaskContext({
+        profile,
+        client: {
+          getSelf: vi.fn(async () => makeSelfView({ position: curPos })),
+          getCombat: vi.fn(async () => ({ recentAttackers: [] })),
+          getEntities: vi.fn(async () => (chosenCell === crossFloorSafe ? [] : hostiles)),
+          getWorldCells: vi.fn(async () => topology),
+          getSpells: vi.fn(async () => []),
+          getInventory: vi.fn(async () => ({ containers: [] })),
+          getEquipment: vi.fn(async () => ({ items: [] })),
+          getSelfSheet: vi.fn(async () => null),
+          command: vi.fn(async () => ({ accepted: true, outcome: null })),
+          preview: vi.fn(async () => ({ kind: "los", clear: true })),
+        },
+      });
+      await fleeToSafety(ctx, { maxHops: 1, recoverVitals: false });
+      return chosenCell;
+    };
+
+    expect(await runWithProfile(DEFAULT_NOCLIP_PROFILE)).toBe(crossFloorSafe);
+    expect(await runWithProfile(DEFAULT_PHYSICAL_PROFILE)).toBe(sameFloorVisible);
+  });
+
+  it("noclip indoor flee favors deep clear escape cells over short in-LoS hallway hops", () => {
+    const startCell = 0x001802db;
+    const shortHopCell = 0x001802cc;
+    const deepEscapeCell = 0x001802a0;
+    const startPos = makeWorldPos(startCell, 0, 0, 0);
+    const hostile = makeEntity({
+      guid: 1,
+      name: "Viamontian Mage",
+      isHostile: true,
+      position: makeWorldPos(startCell, -4, 0, 0),
+    });
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      cells: [
+        {
+          cellId: startCell,
+          floorPoint: { x: 0, y: 0, z: 0 },
+          portals: [],
+          visibleCells: [startCell, shortHopCell, deepEscapeCell],
+        },
+        {
+          // 13m away, 17m from hostile, still in LoS (Copper Legion Keep short-hop repro).
+          cellId: shortHopCell,
+          floorPoint: { x: 13, y: 0, z: 0 },
+          portals: [],
+          visibleCells: [startCell, shortHopCell],
+        },
+        {
+          // 50m away, 54m from hostile, still in same open wing (no LoS flag).
+          cellId: deepEscapeCell,
+          floorPoint: { x: 50, y: 0, z: 0 },
+          portals: [],
+          visibleCells: [startCell, deepEscapeCell],
+        },
+      ],
+    } as unknown as LiveApiSchemas["WorldCellsView"];
+
+    const noclipPicks = selectIndoorFleeCandidates(
+      topology,
+      startPos,
+      [hostile],
+      new Set([startCell]),
+      14.0,
+      new Set([startCell]),
+      new Set(),
+      { noclip: true },
+    );
+    expect(noclipPicks[0]?.cellId).toBe(deepEscapeCell);
+
+    // Physical h3d keeps preferring the closer hop on open wings (unchanged behavior).
+    const physicalPicks = selectIndoorFleeCandidates(
+      topology,
+      startPos,
+      [hostile],
+      new Set([startCell]),
+      3.5,
+      new Set([startCell]),
+      new Set(),
+      { noclip: false },
+    );
+    expect(physicalPicks[0]?.cellId).toBe(shortHopCell);
+  });
 });
 
 describe("rankOutdoorFleeDestinations", () => {
@@ -2046,5 +2443,239 @@ describe("evaluateFleeStop", () => {
     expect(
       evaluateFleeStop({ ...safer, closestAttackerM: 6, movedFromStartM: 15 }, baseline, 1).stop,
     ).toBe(false);
+  });
+
+  it("exits with mode=safer after moving when zero attackers and zero nearby hostiles remain despite hpDropping", () => {
+    const baseline = {
+      activeAttackers: 8,
+      nearbyHostiles: 8,
+      closestAttackerM: 2,
+      hpDropping: false,
+      movedFromStartM: 0,
+    };
+    const res = evaluateFleeStop(
+      {
+        activeAttackers: 0,
+        nearbyHostiles: 0,
+        closestAttackerM: Number.POSITIVE_INFINITY,
+        hpDropping: true,
+        movedFromStartM: 29,
+      },
+      baseline,
+      2,
+    );
+    expect(res).toEqual({ stop: true, escaped: true, mode: "safer" });
+  });
+});
+
+describe("indoor flee selection and traverse escalations", () => {
+  it("excludes indoor exit portal cells and near-portal floor points from selectIndoorFleeCandidates", () => {
+    const startCell = 0x5b4701bb;
+    const portalCell = 0x5b4701aa;
+    const nearPortalCell = 0x5b4701ab;
+    const safeCell = 0x5b4701cc;
+    const topology: LiveApiSchemas["WorldCellsView"] = {
+      landblockId: 0x5b470000,
+      isOutdoor: false,
+      cells: [
+        {
+          cellId: startCell,
+          origin: { x: 0, y: 0, z: 0 },
+          floorPoint: { x: 0, y: 0, z: 0 },
+          portals: [],
+          seenOutside: false,
+          visibleCells: [],
+        },
+        {
+          cellId: portalCell,
+          origin: { x: 30, y: 0, z: 0 },
+          floorPoint: { x: 30, y: 0, z: 0 },
+          portals: [],
+          seenOutside: false,
+          visibleCells: [],
+        },
+        {
+          cellId: nearPortalCell,
+          origin: { x: 33, y: 2, z: 0 },
+          floorPoint: { x: 33, y: 2, z: 0 },
+          portals: [],
+          seenOutside: false,
+          visibleCells: [],
+        },
+        {
+          cellId: safeCell,
+          origin: { x: 0, y: 25, z: 0 },
+          floorPoint: { x: 0, y: 25, z: 0 },
+          portals: [],
+          seenOutside: false,
+          visibleCells: [],
+        },
+      ],
+    };
+    const surfacePortal = makeEntity({
+      guid: 0x75b40001,
+      name: "Surface",
+      category: "portal",
+      isHostile: false,
+      position: makeWorldPos(portalCell, 30, 0, 0),
+    });
+
+    for (const noclip of [false, true]) {
+      const picks = selectIndoorFleeCandidates(
+        topology,
+        makeWorldPos(startCell, 0, 0, 0),
+        [],
+        new Set(),
+        12,
+        new Set(),
+        new Set(),
+        { noclip, portals: [surfacePortal] },
+      );
+      expect(picks.map((p) => p.cellId)).toEqual([safeCell]);
+    }
+  });
+
+  it("escalates nav max-steps with code max-steps instead of misreporting stuck", async () => {
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: false,
+      reason: "max-steps",
+      steps: 80,
+      completedDestinations: 0,
+      finalDistance: 211.4,
+    });
+
+    const ctx = makeTaskContext();
+    const res = await traverse(ctx, [makeWorldPos(0x66790119, 160, -570, -36)], {
+      goalLabel: "indoor cell 0x66790119",
+      policy: { combat: "rush", doors: "open-only", survival: "sprint", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(res.reason).toBe("escalated");
+    expect(res.escalation?.code).toBe("max-steps");
+  });
+
+  it("fleeToSafety rejects short in-cell indoor wiggles and falls back to outdoor portal exits", async () => {
+    const hutCell = 0xda740102;
+    const adjTinyRoom = 0xda740103;
+    const startPos = makeWorldPos(hutCell, 10, 10, 0);
+    const wigglePos = makeWorldPos(hutCell, 15, 10, 0); // only 5m, still inside hutCell
+    const outsidePos = makeWorldPos(hutCell, 10, -10, 0); // 20m south out the doorway
+    const topology = {
+      cells: [
+        {
+          cellId: hutCell,
+          floorPoint: { x: 10, y: 10, z: 0 },
+          portals: [
+            {
+              otherCellId: adjTinyRoom,
+              walkable: true,
+              isOutdoor: false,
+              floorCenter: { x: 16, y: 10, z: 0 },
+            },
+            {
+              otherCellId: null,
+              walkable: true,
+              isOutdoor: true,
+              floorCenter: { x: 10, y: 5, z: 0 },
+              inwardNormal: { x: 0, y: 1, z: 0 },
+            },
+          ],
+          visibleCells: [hutCell, adjTinyRoom],
+        },
+        {
+          cellId: adjTinyRoom,
+          floorPoint: { x: 17, y: 10, z: 0 },
+          portals: [
+            {
+              otherCellId: hutCell,
+              walkable: true,
+              isOutdoor: false,
+              floorCenter: { x: 16, y: 10, z: 0 },
+            },
+          ],
+          visibleCells: [hutCell, adjTinyRoom],
+        },
+      ],
+    } as unknown as LiveApiSchemas["WorldCellsView"];
+
+    const hostile = makeEntity({
+      guid: 0x80000111,
+      name: "Tumerok Priest",
+      isHostile: true,
+      isTargetingSelf: true,
+      distanceToSelf: 4,
+      position: makeWorldPos(hutCell, 12, 12, 0),
+    });
+
+    let curPos = startPos;
+    const triedDests: LiveApiSchemas["WorldPosition"][] = [];
+    mockNavigateToPosition.mockImplementation(async (_ctx, dest) => {
+      triedDests.push(dest);
+      if (dest.landblockId === adjTinyRoom) {
+        curPos = wigglePos;
+        return { reached: true, reason: "arrived", steps: 1, incidents: [] };
+      }
+      curPos = outsidePos;
+      return { reached: true, reason: "arrived", steps: 1, incidents: [] };
+    });
+
+    const ctx = makeTaskContext({
+      profile: DEFAULT_NOCLIP_PROFILE,
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ position: curPos })),
+        getCombat: vi.fn(async () => ({ recentAttackers: [hostile.guid] })),
+        getEntities: vi.fn(async (query?: { category?: string }) =>
+          query?.category === "portal" ? [] : curPos === outsidePos ? [] : [hostile],
+        ),
+        getWorldCells: vi.fn(async () => topology),
+        getSpells: vi.fn(async () => []),
+        getInventory: vi.fn(async () => ({ containers: [] })),
+        getEquipment: vi.fn(async () => ({ items: [] })),
+        getSelfSheet: vi.fn(async () => null),
+        command: vi.fn(async () => ({ accepted: true, outcome: null })),
+        preview: vi.fn(async () => ({ kind: "los", clear: true })),
+      },
+    });
+
+    const res = await fleeToSafety(ctx, { maxHops: 2, recoverVitals: false });
+    expect(triedDests.length).toBeGreaterThanOrEqual(2);
+    expect(triedDests[0]?.landblockId).toBe(adjTinyRoom);
+    // Outdoor portal exit emits a valid outdoor landblockId wrapped south across the 192m border.
+    expect((triedDests[1]?.landblockId ?? 0xffff) & 0xffff).toBeLessThan(0x0100);
+    expect(triedDests[1]?.coords.y).toBeGreaterThan(150);
+    expect(res.escaped).toBe(true);
+    expect(res.distanceMoved).toBeGreaterThanOrEqual(15);
+  });
+
+  it("appends a --combat rush retry hint on 0-leg overwhelmed escalations", async () => {
+    const dest = makeWorldPos(0x644a025b, 10, 10, 0);
+    mockNavigateToPosition.mockResolvedValueOnce({
+      reached: false,
+      reason: "overwhelmed",
+      steps: 0,
+      completedDestinations: 0,
+      finalDistance: 24.4,
+      blockingGuids: [0x818fc1f0],
+    });
+
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: async () => makeSelfView({ position: makeWorldPos(0x644a0236, 0, 0, 0) }),
+        getEntities: async () => [],
+      },
+    });
+    const res = await traverse(ctx, [dest], {
+      goalLabel: "Corpse of Rayssid Ibn Alhath",
+      policy: { combat: "clear", doors: "open-only", survival: "sprint", holdOnEscalate: false },
+    });
+
+    expect(res.reached).toBe(false);
+    expect(ctx.escalate).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "(retry with --combat rush to push through, or clear/buff before re-entering)",
+      ),
+      res.escalation,
+    );
   });
 });

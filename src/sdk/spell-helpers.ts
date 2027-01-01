@@ -137,6 +137,23 @@ export function extractSkillLevels(
   return map;
 }
 
+/** Default skill-over-power margin (+20) required for ~95%+ reliable spell casting in AC. */
+export const DEFAULT_SPELL_SKILL_MARGIN = 20;
+
+/** Extract normalized keys of skills that are currently trained or specialized on `sheet`. */
+export function extractTrainedSkills(
+  sheet: Pick<LiveApiSchemas["CharacterSheetView"], "skills">,
+): Set<string> {
+  const trained = new Set<string>();
+  for (const entry of sheet.skills) {
+    const training = String(entry.stat.training ?? "").toLowerCase();
+    if (training === "trained" || training === "specialized") {
+      trained.add(normalizeSchoolKey(entry.stat.skillType));
+    }
+  }
+  return trained;
+}
+
 /**
  * Filter spells to those reliably castable given current buffed skill levels.
  * In AC, ~95%+ cast reliability requires `skill >= spell.power + minSkillMargin` (default `+20`).
@@ -144,7 +161,7 @@ export function extractSkillLevels(
 export function filterSpellsBySkill(
   spells: readonly LiveApiSchemas["SpellDefinitionView"][],
   skillLevels: ReadonlyMap<string, number>,
-  minSkillMargin = 20,
+  minSkillMargin = DEFAULT_SPELL_SKILL_MARGIN,
 ): LiveApiSchemas["SpellDefinitionView"][] {
   return spells.filter((spell) => {
     const skill =

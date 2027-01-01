@@ -1,5 +1,6 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiError } from "./client.js";
+import { SAME_FLOOR_MAX_DZ } from "./combat-threats.js";
 import {
   type BlockedDoorReason,
   checkWatchInPvs,
@@ -12,6 +13,7 @@ import {
   escapeEdgeDrop,
   escapeSteepSlopeDownhill,
   findCrowdBlockers,
+  findIndoorWalkableWaypoints,
   findReachableOutdoorGoalOffset,
   jumpOffDropLip,
   makePathGoal,
@@ -47,6 +49,7 @@ import {
   isUnexpectedTeleportTransition,
   landblockBlock,
   outdoorGlobalXY,
+  TOWN_NETWORK_BLOCK,
   toUint32,
   worldDistance,
   worldDistance2d,
@@ -604,13 +607,19 @@ function recordPreTeleportPos(
   state.runtime.lastKnownPos = pos;
 }
 
-/** Distance to a navigation goal: 3D indoors, horizontal XY outdoors (per h3d `follow-path` contract). */
+/**
+ * Distance to a navigation goal: 3D when either endpoint is indoors (preventing false arrivals
+ * directly beneath an outdoor target across a ceiling/floor), and horizontal XY when both are
+ * outdoors (per h3d `follow-path` contract).
+ */
 function destDistance(
   a: LiveApiSchemas["WorldPosition"],
   b: LiveApiSchemas["WorldPosition"],
   indoor: boolean,
 ): number | null {
-  return indoor ? worldDistance(a, b) : worldDistance2d(a, b);
+  return indoor || isIndoorLandblock(a.landblockId) || isIndoorLandblock(b.landblockId)
+    ? worldDistance(a, b)
+    : worldDistance2d(a, b);
 }
 
 function teleportedResult(state: NavRunState): NavigateResult {
@@ -1552,6 +1561,8 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
   // without adding extra RPCs on portal-free dungeon or outdoor runs.
   let cachedTopologyBlock: number | null = null;
   let cachedIndoorCells: LiveApiSchemas["CellTopologyView"][] | undefined;
+  let verticalWaypoints: LiveApiSchemas["WorldPosition"][] = [];
+  let verticalAttemptedKey: string | null = null;
   const avoidDetourPositions: LiveApiSchemas["WorldPosition"][] = [];
   const markSpentDetour = (pos: LiveApiSchemas["WorldPosition"]): void => {
     if (isIndoorLandblock(pos.landblockId)) {
@@ -1582,8 +1593,16 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
     }
 
     const distNow = destDistance(selfPos, state.route.destination, state.route.indoor);
-    if (distNow !== null && distNow <= state.cfg.arrivalDistance) {
-      if (advanceDestinationQueue(state)) continue;
+    const sameIndoorCell =
+      !state.route.indoor ||
+      toUint32(selfPos.landblockId) === toUint32(state.route.destination.landblockId);
+    if (distNow !== null && distNow <= state.cfg.arrivalDistance && sameIndoorCell) {
+      if (advanceDestinationQueue(state)) {
+        avoidDetourPositions.length = 0;
+        verticalWaypoints.length = 0;
+        verticalAttemptedKey = null;
+        continue;
+      }
       state.route.completedDestinations++;
       return finalizeResult(state, { reached: true, reason: "arrived", finalDistance: distNow });
     }
@@ -1611,12 +1630,22 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       : rawStepTarget;
 
     const nearbyPortals = await ctx.client
-      .getEntities({ maxDistance: 90, limit: 100, category: "portal", worldOnly: true }, ctx.signal)
+      .getEntities({ maxDistance: 90, limit: 200, category: "portal", worldOnly: true }, ctx.signal)
       .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
 
     const indoorLeg =
       isIndoorLandblock(selfPos.landblockId) || isIndoorLandblock(stepTarget.landblockId);
-    if (indoorLeg && nearbyPortals.length > 0) {
+    const sameIndoorBlock =
+      indoorLeg &&
+      isIndoorLandblock(selfPos.landblockId) &&
+      isIndoorLandblock(stepTarget.landblockId) &&
+      landblockBlock(selfPos.landblockId) === landblockBlock(stepTarget.landblockId);
+    const inTownNetwork =
+      sameIndoorBlock && landblockBlock(selfPos.landblockId) === TOWN_NETWORK_BLOCK;
+    const isTallVerticalHop =
+      sameIndoorBlock && Math.abs(stepTarget.coords.z - selfPos.coords.z) > SAME_FLOOR_MAX_DZ;
+    const useCellGraph = isTallVerticalHop || inTownNetwork;
+    if (indoorLeg && (nearbyPortals.length > 0 || useCellGraph)) {
       const curBlock = landblockBlock(selfPos.landblockId);
       if (cachedTopologyBlock !== curBlock) {
         cachedTopologyBlock = curBlock;
@@ -1625,7 +1654,76 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       }
     }
 
-    const detour = computePortalDetourWaypoint(selfPos, stepTarget, nearbyPortals, {
+    const excludePortalU32 =
+      state.cfg.excludePortalGuid !== undefined ? toUint32(state.cfg.excludePortalGuid) : null;
+    const portalCellIds = new Set<number>();
+    if (indoorLeg) {
+      const curBlock = landblockBlock(selfPos.landblockId);
+      for (const p of nearbyPortals) {
+        if (!p.position || !isIndoorLandblock(p.position.landblockId)) continue;
+        if (excludePortalU32 !== null && toUint32(p.guid) === excludePortalU32) continue;
+        if (landblockBlock(p.position.landblockId) !== curBlock) continue;
+        portalCellIds.add(toUint32(p.position.landblockId));
+      }
+    }
+
+    let unbridgedVerticalHop = false;
+    let activeWaypoint: LiveApiSchemas["WorldPosition"] | null = null;
+    const stepTargetCellId = toUint32(stepTarget.landblockId);
+    if (
+      verticalWaypoints.length > 0 &&
+      verticalWaypoints.some((wp) => {
+        const id = toUint32(wp.landblockId);
+        return id !== stepTargetCellId && portalCellIds.has(id);
+      })
+    ) {
+      // Newly discovered portal cell lies on our cached cell-graph route: re-run BFS around it
+      // instead of dropping one waypoint and cutting a straight chord across the portal pad.
+      verticalWaypoints.length = 0;
+      verticalAttemptedKey = null;
+    }
+    if (verticalWaypoints.length > 0) {
+      activeWaypoint = verticalWaypoints[0] ?? null;
+    } else if (useCellGraph && cachedIndoorCells && cachedIndoorCells.length > 0) {
+      const selfCellId = toUint32(selfPos.landblockId);
+      const hopKey = `${selfCellId}->${stepTargetCellId}`;
+      const hasPortalTopology = cachedIndoorCells.some((c) => c.portals.length > 0);
+      const isDirectWalkableNeighbor = cachedIndoorCells.some(
+        (c) =>
+          toUint32(c.cellId) === selfCellId &&
+          c.portals.some(
+            (p) =>
+              p.walkable &&
+              !p.isOutdoor &&
+              p.otherCellId != null &&
+              toUint32(p.otherCellId) === stepTargetCellId,
+          ),
+      );
+      if (verticalAttemptedKey !== hopKey) {
+        verticalAttemptedKey = hopKey;
+        const wps = findIndoorWalkableWaypoints(cachedIndoorCells, selfPos, stepTarget, {
+          ...(portalCellIds.size > 0 ? { avoidCellIds: portalCellIds } : {}),
+          ...(inTownNetwork ? { simplify: false } : {}),
+        });
+        if (wps.length > 0) {
+          verticalWaypoints = wps;
+          activeWaypoint = wps[0] ?? null;
+        } else if (
+          !isDirectWalkableNeighbor &&
+          (isTallVerticalHop || (inTownNetwork && hasPortalTopology))
+        ) {
+          unbridgedVerticalHop = true;
+        }
+      } else if (
+        !isDirectWalkableNeighbor &&
+        (isTallVerticalHop || (inTownNetwork && hasPortalTopology))
+      ) {
+        unbridgedVerticalHop = true;
+      }
+    }
+
+    const navStepTarget = activeWaypoint ?? stepTarget;
+    const detour = computePortalDetourWaypoint(selfPos, navStepTarget, nearbyPortals, {
       ...(state.cfg.excludePortalGuid !== undefined
         ? { excludePortalGuid: state.cfg.excludePortalGuid }
         : {}),
@@ -1634,15 +1732,38 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       ...(avoidDetourPositions.length > 0 ? { avoidPositions: avoidDetourPositions } : {}),
     });
 
-    const activeTarget = detour ?? stepTarget;
-    const isFinalLeg = !isIntermediate && detour === null;
+    const activeTarget = detour ?? navStepTarget;
+    if (detour !== null) {
+      ctx.beat?.("nav", `Portal detour to ${formatHexId(detour.landblockId)}`, {
+        fromCell: formatHexId(selfPos.landblockId),
+        detourCell: formatHexId(detour.landblockId),
+        detourX: Number(detour.coords.x.toFixed(1)),
+        detourY: Number(detour.coords.y.toFixed(1)),
+        indoor: indoorLeg,
+      });
+    }
+    const isFinalLeg = !isIntermediate && detour === null && activeWaypoint === null;
     // Use a tighter arrival radius on portal detours so we always clear the portal margin cleanly.
     const activeArrival = isFinalLeg ? state.cfg.arrivalDistance : detour !== null ? 0.6 : 1.5;
-    const legDist = worldDistance(selfPos, activeTarget) ?? 30;
+    const rawLegDist = worldDistance(selfPos, activeTarget);
+    const legDist =
+      rawLegDist ??
+      (!isIndoorLandblock(activeTarget.landblockId)
+        ? Math.hypot(
+            outdoorGlobalXY(activeTarget).x - outdoorGlobalXY(selfPos).x,
+            outdoorGlobalXY(activeTarget).y - outdoorGlobalXY(selfPos).y,
+          )
+        : 30);
+    // Low-Run/burdened characters move ~4 m/s, and TUI noclip freezes authoritative pose
+    // while crossing solid rock/void between indoor rooms. Scale both burstTimeoutMs and
+    // indoor stuckTimeoutMs to legDist so long room-to-room hops never false-stuck at 15s.
     const burstTimeoutMs = Math.min(
-      45_000,
-      Math.max(12_000, Math.ceil((legDist / 6) * 1_000) + 6_000),
+      60_000,
+      Math.max(12_000, Math.ceil((legDist / 4) * 1_000) + 6_000),
     );
+    const legStuckTimeoutMs = indoorLeg
+      ? Math.max(state.cfg.stuckTimeoutMs, burstTimeoutMs)
+      : state.cfg.stuckTimeoutMs;
 
     let spottedEntity: LiveApiSchemas["EntitySummary"] | null = null;
     let overwhelmedVerdict: OverwhelmedVerdict | null = null;
@@ -1660,7 +1781,7 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
         gait: state.cfg.gait,
         finalHeading: null,
       },
-      state.cfg.stuckTimeoutMs,
+      legStuckTimeoutMs,
       burstTimeoutMs,
       {
         watchEntities: true,
@@ -1681,17 +1802,18 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
             return { kind: "in-stride-action" };
           }
           // Guard against stray walk-in portals entering PVS mid-leg (e.g. during 300m outdoor
-          // runs or after crossing indoor dungeon rooms).
+          // runs, Town Network wing sweeps, or after crossing indoor dungeon rooms).
           const tickNow = Date.now();
-          if (
+          const indoorPollIntervalMs = inTownNetwork ? 250 : 500;
+          const shouldPollPortals =
             liveSelf.position &&
-            info.sawEntityEvent &&
-            tickNow - state.runtime.lastPortalCheckAt >= 250
-          ) {
+            ((info.sawEntityEvent && tickNow - state.runtime.lastPortalCheckAt >= 250) ||
+              (indoorLeg && tickNow - state.runtime.lastPortalCheckAt >= indoorPollIntervalMs));
+          if (shouldPollPortals && liveSelf.position) {
             state.runtime.lastPortalCheckAt = tickNow;
             const livePortals = await ctx.client
               .getEntities(
-                { maxDistance: 60, limit: 50, category: "portal", worldOnly: true },
+                { maxDistance: 90, limit: 200, category: "portal", worldOnly: true },
                 ctx.signal,
               )
               .catch(() => [] as LiveApiSchemas["EntitySummary"][]);
@@ -1702,6 +1824,13 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
               {
                 ...(state.cfg.excludePortalGuid !== undefined
                   ? { excludePortalGuid: state.cfg.excludePortalGuid }
+                  : {}),
+                ...(indoorLeg && cachedIndoorCells ? { worldCells: cachedIndoorCells } : {}),
+                ...(state.route.avoidCells.size > 0
+                  ? { avoidCellIds: state.route.avoidCells }
+                  : {}),
+                ...(avoidDetourPositions.length > 0
+                  ? { avoidPositions: avoidDetourPositions }
                   : {}),
               },
             );
@@ -1735,6 +1864,11 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
     }
     if (portalInterrupt) {
       state.runtime.consecutiveStucks = 0;
+      if (inTownNetwork) {
+        // Force a fresh cell-graph route around newly replicated Town Network portals.
+        verticalWaypoints.length = 0;
+        verticalAttemptedKey = null;
+      }
       continue;
     }
     if (steer.outcome === "teleported") {
@@ -1745,18 +1879,36 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       if (detour !== null) {
         // Retire arrived detours so a slightly-shy arrival can never spin or ping-pong.
         markSpentDetour(detour);
+      } else if (activeWaypoint !== null) {
+        verticalWaypoints.shift();
       }
       if (!isFinalLeg) continue;
       const endSelf = await ctx.client.getSelf(ctx.signal);
       const finalDist = endSelf.position
         ? destDistance(endSelf.position, state.route.destination, state.route.indoor)
         : null;
-      if (finalDist === null || finalDist <= Math.max(state.cfg.arrivalDistance + 1.0, 2.5)) {
+      const endSameIndoorCell =
+        !state.route.indoor ||
+        (endSelf.position !== null &&
+          endSelf.position !== undefined &&
+          toUint32(endSelf.position.landblockId) === toUint32(state.route.destination.landblockId));
+      if (
+        endSameIndoorCell &&
+        (finalDist === null
+          ? !endSelf.position
+          : finalDist <= Math.max(state.cfg.arrivalDistance + 1.0, 2.5))
+      ) {
         if (advanceDestinationQueue(state)) {
           avoidDetourPositions.length = 0;
+          verticalWaypoints.length = 0;
+          verticalAttemptedKey = null;
           continue;
         }
         state.route.completedDestinations++;
+        // Brake residual momentum on arrival so indoor runs never coast into adjacent exit portals.
+        await ctx.client
+          .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
+          .catch(() => {});
         return finalizeResult(state, {
           reached: true,
           reason: "arrived",
@@ -1769,6 +1921,9 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
     // Never retry the same failed portal detour waypoint on the next iteration.
     if (detour !== null) {
       markSpentDetour(detour);
+    } else if (activeWaypoint !== null) {
+      // Drop stalled ramp waypoint so the next iteration re-evaluates cleanly.
+      verticalWaypoints.length = 0;
     }
 
     const afterSelf = await ctx.client.getSelf(ctx.signal).catch(() => null);
@@ -1781,7 +1936,7 @@ async function navigateDirectNoclip(ctx: TaskContext, state: NavRunState): Promi
       detail: steer.stuckDetail?.reason ?? steer.outcome,
       elapsedMs: Date.now() - segStartMs,
     });
-    if (++state.runtime.consecutiveStucks >= 2) {
+    if (unbridgedVerticalHop || ++state.runtime.consecutiveStucks >= 2) {
       return finalizeResult(state, { reached: false, reason: "stuck", finalDistance: afterDist });
     }
   }

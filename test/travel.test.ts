@@ -2,12 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import type { LiveApiSchemas } from "../src/protocol/types.js";
 import {
   HIGH_BURDEN_WARNING_THRESHOLD,
+  LiveApiError,
   OVERBURDENED_THRESHOLD,
   PausedInterruptedError,
 } from "../src/sdk/index.js";
 import { PORTAL_RECALL_SPELL_IDS, type PortalTiesDocument } from "../src/sdk/portal-ties.js";
-import {
+import travelTask, {
   enforceTravelBurdenGuard,
+  evaluateOutdoorLongRunGate,
+  loadIndoorCellTopology,
+  OUTDOOR_ESTIMATED_RUN_SPEED_MPS,
+  OUTDOOR_METERS_PER_CLICK,
+  parseWatchPolicy,
   pickupWorldEntity,
   resolveIndoorCellDestination,
   resolveTravelEntityTarget,
@@ -108,6 +114,97 @@ describe("selectTownNetworkWingAnchors", () => {
     // Arrival wing (North) is deferred to the end so unexplored wings are swept first.
     expect(anchors[anchors.length - 1]?.landblockId).toBe(0x00070156);
     expect(anchors.map((a) => a.landblockId)).toContain(0x00070110);
+  });
+
+  it("avoids known portal cells when picking cardinal Town Network wing anchors", () => {
+    const mkCell = (cellId: number, x: number, y: number, neighbors: number[]) =>
+      ({
+        cellId,
+        origin: { x, y, z: 0 },
+        floorPoint: { x, y, z: 0 },
+        portals: neighbors.map((otherCellId) => ({
+          otherCellId,
+          traversal: "walk",
+          walkable: true,
+        })),
+      }) as unknown as LiveApiSchemas["CellTopologyView"];
+
+    const cells = [
+      mkCell(0x00070100, 0, 0, [0x00070110, 0x00070111]),
+      mkCell(0x00070110, 0, -40, [0x00070100, 0x00070111]),
+      mkCell(0x00070111, 0, -50, [0x00070110]), // Extreme cell hosting a portal pad
+    ];
+    const anchors = selectTownNetworkWingAnchors(
+      cells,
+      makeWorldPos(0x00070100, 0, 0, 0),
+      new Set([0x00070111]),
+    );
+    expect(anchors.map((a) => a.landblockId)).not.toContain(0x00070111);
+    expect(anchors.map((a) => a.landblockId)).toContain(0x00070110);
+  });
+
+  it("stops immediately without a bogus second escalation when Town Network sweep hits unexpected-teleport", async () => {
+    const mkCell = (cellId: number, x: number, y: number, neighbors: number[]) =>
+      ({
+        cellId,
+        origin: { x, y, z: 0 },
+        floorPoint: { x, y, z: 0 },
+        portals: neighbors.map((otherCellId) => ({
+          otherCellId,
+          traversal: "walk",
+          walkable: true,
+        })),
+      }) as unknown as LiveApiSchemas["CellTopologyView"];
+
+    const cells = [
+      mkCell(0x00070133, 0, 0, [0x0007013c]),
+      mkCell(0x0007013c, 0, -40, [0x00070133]),
+    ];
+    let pos = makeWorldPos(0x00070133, 0, 0, 0);
+    let outdoorCoords: LiveApiSchemas["OutdoorCoordsView"] | null = null;
+    let corrId = 0;
+
+    const ctx = makeTaskContext({
+      preset: "tui",
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ position: pos, outdoorCoords })),
+        getWorldCells: vi.fn(async () => ({ cells })),
+        getEntities: vi.fn(async () => []),
+        command: vi.fn(async (cmd: LiveApiSchemas["ApiCommand"]) => {
+          if (cmd.kind === "steer") {
+            corrId += 1;
+            return { accepted: true, correlationId: corrId, latestEventSeq: 1 };
+          }
+          return { accepted: true, latestEventSeq: 1 };
+        }),
+        getEvents: vi.fn(async () => {
+          // Simulate unexpectedly teleporting out to Westwatch Outpost during the wing sweep.
+          pos = makeWorldPos(0x23da002c, 10, 10, 0);
+          outdoorCoords = { lat: 72.7, lon: -73.4, alt: 0, label: "72.7N, 73.4W" };
+          return {
+            events: [
+              {
+                seq: 2,
+                event: {
+                  kind: "navigation-finished",
+                  finished: { correlationId: corrId, outcome: "teleported" },
+                },
+              },
+            ],
+            nextSeq: 2,
+            droppedBefore: null,
+          };
+        }),
+      },
+    });
+
+    const result = await travelTask.run(ctx, { to: "Plateau Village" });
+    expect(result.summary).toContain("unexpected teleport");
+    expect(result.summary).not.toContain("No portal matching");
+    expect(ctx.escalate).toHaveBeenCalledTimes(1);
+    const escalateCall = vi.mocked(ctx.escalate).mock.calls[0];
+    expect(escalateCall?.[0]).toContain("unexpected-teleport");
+    expect(escalateCall?.[0]).not.toContain("Searched Town Network wings");
   });
 });
 
@@ -375,6 +472,155 @@ describe("pickupWorldEntity", () => {
     });
     await expect(pickupWorldEntity(pausedCtx, book)).rejects.toBeInstanceOf(PausedInterruptedError);
   });
+
+  it("routes pickup to a free side pack when Pack0 is full (including Spell Foci)", async () => {
+    const selfGuid = 0x5006d71c;
+    const sackGuid = 0x816eda93;
+    const command = vi.fn(async () => ({
+      accepted: true,
+      settled: true,
+      timedOut: false,
+      outcome: { kind: "inventory", settledBy: "updated" },
+    }));
+    const ctx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ guid: selfGuid })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [
+            {
+              guid: selfGuid,
+              name: "Player",
+              itemCapacity: 2,
+              pendingItemCount: 0,
+              items: [
+                {
+                  guid: 1,
+                  name: "Staff",
+                  category: "weapon",
+                  container: selfGuid,
+                  isRare: false,
+                  useCapability: "unavailable",
+                },
+                {
+                  guid: 2,
+                  name: "Foci of Artifice",
+                  category: "item",
+                  container: selfGuid,
+                  isRare: false,
+                  useCapability: "unavailable",
+                },
+              ],
+            },
+            { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+          ],
+        })),
+        command,
+      },
+    });
+
+    const res = await pickupWorldEntity(ctx, book);
+    expect(command).toHaveBeenCalledWith(
+      { kind: "inventory", item: 0x80000a67, target: { kind: "pickup", container: sackGuid } },
+      { until: "settled", timeoutMs: 6_000 },
+      ctx.signal,
+    );
+    expect(res).toEqual({ picked: true, container: sackGuid });
+  });
+
+  it("retries once into a free side pack on bare 'Inventory save failed' and flags inventoryFull when all bags are full", async () => {
+    const selfGuid = 0x5006d71c;
+    const sackGuid = 0x816eda93;
+    const targets: Array<number | null> = [];
+    const retryCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ guid: selfGuid })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [
+            { guid: selfGuid, name: "Player", itemCapacity: 2, pendingItemCount: 0, items: [] },
+            { guid: sackGuid, name: "Sack", itemCapacity: 24, pendingItemCount: 0, items: [] },
+          ],
+        })),
+        command: vi.fn(async (cmd: { target?: { container?: number | null } }) => {
+          const c = cmd.target?.container ?? null;
+          targets.push(c);
+          return c === null
+            ? {
+                accepted: true,
+                settled: true,
+                timedOut: false,
+                outcome: {
+                  kind: "inventory",
+                  settledBy: "rejected",
+                  error: "Inventory save failed for 0x81A08730",
+                },
+              }
+            : {
+                accepted: true,
+                settled: true,
+                timedOut: false,
+                outcome: { kind: "inventory", settledBy: "updated" },
+              };
+        }),
+      },
+    });
+
+    const excluded = new Set<number>();
+    expect(await pickupWorldEntity(retryCtx, book, { excludedContainers: excluded })).toEqual({
+      picked: true,
+      container: sackGuid,
+    });
+    expect(excluded.has(selfGuid)).toBe(true);
+    expect(await pickupWorldEntity(retryCtx, book, { excludedContainers: excluded })).toEqual({
+      picked: true,
+      container: sackGuid,
+    });
+    expect(targets).toEqual([null, sackGuid, sackGuid]);
+
+    const fullCtx = makeTaskContext({
+      client: {
+        getSelf: vi.fn(async () => makeSelfView({ guid: selfGuid })),
+        getInventory: vi.fn(async () => ({
+          openWorldContainer: null,
+          containers: [
+            {
+              guid: selfGuid,
+              name: "Player",
+              itemCapacity: 1,
+              pendingItemCount: 0,
+              items: [
+                {
+                  guid: 1,
+                  name: "Staff",
+                  category: "weapon",
+                  container: selfGuid,
+                  isRare: false,
+                  useCapability: "unavailable",
+                },
+              ],
+            },
+          ],
+        })),
+        command: vi.fn(async () => ({
+          accepted: true,
+          settled: true,
+          timedOut: false,
+          outcome: {
+            kind: "inventory",
+            settledBy: "rejected",
+            error: "Inventory save failed for 0x81A08730",
+          },
+        })),
+      },
+    });
+
+    expect(await pickupWorldEntity(fullCtx, book)).toEqual({
+      picked: false,
+      error: "No open inventory slots",
+      inventoryFull: true,
+    });
+  });
 });
 
 describe("enforceTravelBurdenGuard", () => {
@@ -447,5 +693,110 @@ describe("enforceTravelBurdenGuard", () => {
       "warn",
     );
     expect(fleeCtx.escalate).not.toHaveBeenCalled();
+  });
+});
+
+describe("travel loadIndoorCellTopology", () => {
+  it("escalates cleanly with current landblock when requested landblock is not resident in collision scene", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getWorldCells: vi.fn(async () => {
+          throw new LiveApiError(
+            404,
+            "not_found",
+            "landblock 2315452415 is not currently resident in the collision scene",
+          );
+        }),
+        getSelf: vi.fn(async () => makeSelfView({ position: makeWorldPos(0x01e30349, 10, 0, 0) })),
+      },
+    });
+
+    const topo = await loadIndoorCellTopology(ctx, 0x8a02ffff, 0x8a0201dd);
+    expect(topo).toBeNull();
+    expect(ctx.escalate).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Landblock 0x8A02FFFF is not currently loaded (currently in 0x01E30000)",
+      ),
+    );
+    expect(ctx.escalate).toHaveBeenCalledWith(expect.stringContaining("0x8A0201DD"));
+  });
+
+  it("rethrows unrelated errors instead of swallowing them", async () => {
+    const ctx = makeTaskContext({
+      client: {
+        getWorldCells: vi.fn(async () => {
+          throw new LiveApiError(500, "internal", "boom");
+        }),
+      },
+    });
+    await expect(loadIndoorCellTopology(ctx, 0x8a02ffff, 0x8a0201dd)).rejects.toThrow("boom");
+    expect(ctx.escalate).not.toHaveBeenCalled();
+  });
+});
+
+describe("travel parseWatchPolicy", () => {
+  it("honors both --on-spot stop and --no-enter for --seek-portal", () => {
+    expect(parseWatchPolicy({ "seek-portal": "Surface" })).toEqual({
+      kind: "seek-portal",
+      query: "Surface",
+      enter: true,
+    });
+    expect(parseWatchPolicy({ "seek-portal": "Surface", "on-spot": "stop" })).toEqual({
+      kind: "seek-portal",
+      query: "Surface",
+      enter: false,
+    });
+    expect(parseWatchPolicy({ "seek-portal": "Surface", "no-enter": true })).toEqual({
+      kind: "seek-portal",
+      query: "Surface",
+      enter: false,
+    });
+  });
+});
+
+describe("travel evaluateOutdoorLongRunGate", () => {
+  it("blocks outdoor runs exceeding OUTDOOR_LONG_RUN_MAX_METERS with clicks, km, and ETA", () => {
+    // Same landblock row, 15 landblocks east = 15 * 192m = 2,880m (> 2,400m).
+    const from = makeWorldPos(0x80800001, 0, 0, 0);
+    const to = makeWorldPos(0x8f800001, 0, 0, 0);
+    const res = evaluateOutdoorLongRunGate(from, to);
+    expect(res.blocked).toBe(true);
+    if (!res.blocked) return;
+    expect(res.distanceM).toBe(2_880);
+    expect(res.clicks).toBe(Number((2_880 / OUTDOOR_METERS_PER_CLICK).toFixed(1)));
+    expect(res.km).toBe(2.88);
+    expect(res.etaSec).toBe(Math.round(2_880 / OUTDOOR_ESTIMATED_RUN_SPEED_MPS));
+    expect(res.warning).toContain("12 clicks");
+    expect(res.warning).toContain("2.88 km");
+    expect(res.warning).toContain("--allow-long-run");
+  });
+
+  it("allows short outdoor runs, indoor destinations, and --allow-long-run overrides", () => {
+    const from = makeWorldPos(0x80800001, 0, 0, 0);
+    const near = makeWorldPos(0x8a800001, 0, 0, 0); // 10 * 192m = 1,920m <= 2,400m
+    const far = makeWorldPos(0x8f800001, 0, 0, 0);
+    const indoor = makeWorldPos(0x8f800101, 0, 0, 0);
+
+    expect(evaluateOutdoorLongRunGate(from, near)).toEqual({ blocked: false });
+    expect(evaluateOutdoorLongRunGate(from, indoor)).toEqual({ blocked: false });
+    expect(evaluateOutdoorLongRunGate(indoor, far)).toEqual({ blocked: false });
+    expect(evaluateOutdoorLongRunGate(from, far, { allowLongRun: true })).toEqual({
+      blocked: false,
+    });
+  });
+});
+
+describe("travel --to coordinate misuse guard", () => {
+  it("rejects outdoor coordinates passed to --to with a --coords hint", async () => {
+    const escalate = vi.fn();
+    const ctx = makeTaskContext({
+      escalate,
+      client: {
+        getSelf: vi.fn(async () => makeSelfView()),
+      },
+    });
+    const res = await travelTask.run(ctx, { to: "5.9N, 69.0W", combat: "clear" });
+    expect(res.summary).toContain("--coords");
+    expect(escalate).toHaveBeenCalledWith(expect.stringContaining('Use --coords "5.9N, 69.0W"'));
   });
 });

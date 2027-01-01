@@ -26,14 +26,14 @@ Always verify exact quest prerequisites, min/max level gates, and repeat timers 
 
 ## Primary Attributes (`Attributes`)
 
-| Attribute        | Vitals / Core Effect                                  | Hidden Damage Mod        | Key Derived Skills                                                                   |
-| ---------------- | ----------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------ |
-| **Strength**     | Burden cap (`150 × Str` BU)                           | Heavy, Light, 2H, Thrown | Heavy/Light/2H, Dirty Fighting, Recklessness, Shield, Jump, Weapon Tink              |
-| **Endurance**    | `Health = End/2`, `Stamina = End`, regen/drain resist | —                        | Summoning, Armor Tink                                                                |
-| **Coordination** | Weapon accuracy, defenses, crafting                   | Bow, Crossbow, Finesse   | Missile, Finesse, Dual Wield, MeleeD/MissileD, Healing, Fletching, Alchemy, Lockpick |
-| **Quickness**    | **Melee/missile attack speed**, run speed             | —                        | Run, MeleeD, MissileD, Finesse, Recklessness, Sneak Attack                           |
-| **Focus**        | Spellcraft, tinkering, lore                           | —                        | All 5 Magic schools, MagicD, ManaC, Arcane Lore, all 4 Tinkering, crafting           |
-| **Self**         | `Mana = Self`                                         | —                        | All 5 Magic schools, MagicD, ManaC, Summoning                                        |
+| Attribute        | Vitals / Core Effect                                  | Hidden Damage Mod        | Key Derived Skills                                                                                                                                      |
+| ---------------- | ----------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Strength**     | Burden cap (`150 × Str` BU)                           | Heavy, Light, 2H, Thrown | Heavy/Light/2H, Dirty Fighting, Recklessness, Shield, Jump, Weapon Tink (**also cheap burden relief on low-Str casters/archers when `burden >= 0.80`**) |
+| **Endurance**    | `Health = End/2`, `Stamina = End`, regen/drain resist | —                        | Summoning, Armor Tink                                                                                                                                   |
+| **Coordination** | Weapon accuracy, defenses, crafting                   | Bow, Crossbow, Finesse   | Missile, Finesse, Dual Wield, MeleeD/MissileD, Healing, Fletching, Alchemy, Lockpick                                                                    |
+| **Quickness**    | **Melee/missile attack speed**, run speed             | —                        | Run, MeleeD, MissileD, Finesse, Recklessness, Sneak Attack                                                                                              |
+| **Focus**        | Spellcraft, tinkering, lore                           | —                        | All 5 Magic schools, MagicD, ManaC, Arcane Lore, all 4 Tinkering, crafting                                                                              |
+| **Self**         | `Mana = Self`                                         | —                        | All 5 Magic schools, MagicD, ManaC, Summoning                                                                                                           |
 
 ## Active EoR Skills (`Skills`)
 

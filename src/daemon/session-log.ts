@@ -8,6 +8,21 @@ import type {
   TaskBeatCategory,
 } from "../protocol/types.js";
 import { DEATH_DEDUPE_MS } from "../sdk/audit-session.js";
+import {
+  COMBAT_OUTCOME_DEDUPE_MS,
+  COMBAT_OUTCOMES_FLUSH_INTERVAL_MS,
+  type CombatOutcomeCounters,
+  type CombatOutcomeEventPayload,
+  type CombatOutcomeFlushReason,
+  classifyCombatChatMessage,
+  createEmptyCombatOutcomeCounters,
+  hasAnyCombatOutcome,
+  isSpellFizzleErrorNotice,
+  MAX_OUTCOME_TARGET_ENTRIES,
+  TARGETED_CAST_MATCH_WINDOW_MS,
+  topTargetCounts,
+  ZERO_OUTCOME_CAST_WINDOW_MS,
+} from "../sdk/combat-outcomes.js";
 import { formatHexId, landblockBlock } from "../sdk/spatial.js";
 
 /** Allowed categories for behind-the-scenes Brain notes logged to the session timeline. */
@@ -113,6 +128,7 @@ export type SessionEvent =
       beat: "kill" | "crit" | "heavy-hit";
       message: string;
     })
+  | (SessionEventBase & { kind: "combat-outcomes" } & CombatOutcomeEventPayload)
   | (SessionEventBase & {
       kind: "task-beat";
       task: string;
@@ -380,6 +396,21 @@ function isAmbientChatterMessage(channel: string, text: string): boolean {
  * Captures timecoded story beats, combat/nav/jump friction, Brain wakeups, and automatic
  * task-file diffs between retries into `.bot/sessions/<timestamp>-<label>.jsonl`.
  */
+const BUFFBOT_TELL_TTL_MS = 3 * 60_000;
+/** Duration (ms) after an inbound buffbot cast during which the stall watchdog treats the Brain as active. */
+export const BUFFBOT_CAST_REFRESH_MS = 60_000;
+const INBOUND_CAST_ON_YOU_RE = /^(.+?)\s+cast\s+.+\s+on you(?:,\s+refreshing\s+.+)?\.?$/i;
+
+function extractOutboundPlayerTellTarget(command?: Record<string, unknown>): string | null {
+  if (command?.kind !== "chat") return null;
+  const action = command.action as Record<string, unknown> | undefined;
+  if (action?.kind !== "tell") return null;
+  const target = action.target as Record<string, unknown> | undefined;
+  if (target?.kind !== "player" || typeof target.name !== "string") return null;
+  const trimmed = target.name.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export class SessionRecorder {
   private readonly rootDir: string;
   private readonly sessionsDir: string;
@@ -407,6 +438,36 @@ export class SessionRecorder {
   private lastErrorKey = "";
   private lastErrorAt = 0;
   private lastDeathAt: number | null = null;
+  private lastBrainActivityMs = 0;
+  private lastInboundBuffAt = 0;
+  private readonly recentTellTargets = new Map<string, number>();
+
+  private outcomeCounters: CombatOutcomeCounters = createEmptyCombatOutcomeCounters();
+  private outcomeAirborneZero = 0;
+  private outcomeResistedTargets = new Map<string, number>();
+  private outcomeEvadedTargets = new Map<string, number>();
+  private outcomeLastCombatMode: string | null = null;
+  private outcomeLastBurden: number | null = null;
+  private outcomeMinHpPct: number | null = null;
+  private outcomeMinManaPct: number | null = null;
+  private lastOutcomeFlushAt = 0;
+  private lastTargetedSpellCastAt: number | null = null;
+  private pendingOffensiveCasts: Array<{ ts: number; airborne: boolean }> = [];
+  private lastResistOutAt = 0;
+  private lastResistInAt = 0;
+  private lastSpellHitOutAt = 0;
+  private lastSpellHitInAt = 0;
+  private lastFizzleAt = 0;
+
+  /** Latest timestamp (epoch ms) of a Brain-driven action (CLI command, task launch/finish/fail, note, or local say). */
+  getLastBrainActivityAt(): number {
+    return this.lastBrainActivityMs;
+  }
+
+  /** Latest timestamp (epoch ms) of an inbound magic cast from a player recently messaged via CLI tell (e.g. buffbot). */
+  getLastInboundBuffAt(): number {
+    return this.lastInboundBuffAt;
+  }
 
   constructor(options: SessionRecorderOptions) {
     this.rootDir = options.rootDir;
@@ -434,6 +495,7 @@ export class SessionRecorder {
     this.startedAt = ts;
     this.eventCount = 0;
     this.struggleCount = 0;
+    this.resetCombatOutcomeAccumulators();
     this.filePath = path.join(this.sessionsDir, `${baseName}.jsonl`);
     this.framesDir = path.join(this.sessionsDir, `${baseName}-frames`);
 
@@ -466,6 +528,18 @@ export class SessionRecorder {
   }
 
   private append(event: SessionEvent): SessionEvent {
+    if (
+      event.kind === "brain-note" ||
+      event.kind === "bot-say" ||
+      event.kind === "cli-action" ||
+      event.kind === "user-prompt" ||
+      event.kind === "task-start" ||
+      event.kind === "task-finish" ||
+      (event.kind === "command-result" && event.caller === "cli") ||
+      (event.kind === "struggle" && event.category === "task-failed")
+    ) {
+      this.lastBrainActivityMs = Math.max(this.lastBrainActivityMs, event.ts);
+    }
     try {
       fs.appendFileSync(this.filePath, `${JSON.stringify(event)}\n`, "utf8");
       this.eventCount += 1;
@@ -544,6 +618,7 @@ export class SessionRecorder {
 
   finalizeCurrentSession(): void {
     if (!this.filePath) return;
+    this.flushCombatOutcomes("shutdown");
     this.flushCodeEdits("session-end");
     this.append({
       ...this.stamp(),
@@ -553,6 +628,131 @@ export class SessionRecorder {
       eventCount: this.eventCount,
       struggleCount: this.struggleCount,
     });
+  }
+
+  /** Clear per-character transient trackers on logout or character switch. */
+  resetCharacterTrackers(): void {
+    this.resetCombatOutcomeAccumulators();
+    this.lastLandblockBlock = null;
+    this.lastPositionZ = null;
+    this.inLowHpDip = false;
+    this.lastDeathAt = null;
+    this.lastInboundBuffAt = 0;
+    this.recentTellTargets.clear();
+  }
+
+  private resetCombatOutcomeAccumulators(): void {
+    this.outcomeCounters = createEmptyCombatOutcomeCounters();
+    this.outcomeAirborneZero = 0;
+    this.outcomeResistedTargets.clear();
+    this.outcomeEvadedTargets.clear();
+    this.outcomeLastCombatMode = null;
+    this.outcomeLastBurden = null;
+    this.outcomeMinHpPct = null;
+    this.outcomeMinManaPct = null;
+    this.lastOutcomeFlushAt = 0;
+    this.lastTargetedSpellCastAt = null;
+    this.pendingOffensiveCasts = [];
+    this.lastResistOutAt = 0;
+    this.lastResistInAt = 0;
+    this.lastSpellHitOutAt = 0;
+    this.lastSpellHitInAt = 0;
+    this.lastFizzleAt = 0;
+  }
+
+  private noteOutcomeContext(self: CompactSelfSummary | null, ts: number): void {
+    if (this.lastOutcomeFlushAt === 0) {
+      this.lastOutcomeFlushAt = ts;
+    }
+    if (!self) return;
+    this.outcomeLastCombatMode = self.combatMode;
+    if (typeof self.burden === "number" && Number.isFinite(self.burden)) {
+      this.outcomeLastBurden = self.burden;
+    }
+  }
+
+  private recordFizzleOutcome(self: CompactSelfSummary | null, nowMs: number): boolean {
+    if (nowMs - this.lastFizzleAt <= COMBAT_OUTCOME_DEDUPE_MS) return false;
+    this.lastFizzleAt = nowMs;
+    this.noteOutcomeContext(self, nowMs);
+    this.outcomeCounters.fizzled += 1;
+    this.resolvePendingOffensiveCast();
+    return true;
+  }
+
+  private incrementTargetMap(map: Map<string, number>, rawName: string): void {
+    const clean = rawName.trim();
+    if (!clean) return;
+    if (!map.has(clean) && map.size >= MAX_OUTCOME_TARGET_ENTRIES * 2) return;
+    map.set(clean, (map.get(clean) ?? 0) + 1);
+  }
+
+  private resolvePendingOffensiveCast(): void {
+    if (this.pendingOffensiveCasts.length > 0) {
+      this.pendingOffensiveCasts.shift();
+    }
+  }
+
+  private expirePendingOffensiveCasts(nowMs: number): void {
+    while (this.pendingOffensiveCasts.length > 0) {
+      const head = this.pendingOffensiveCasts[0];
+      if (!head || nowMs - head.ts < ZERO_OUTCOME_CAST_WINDOW_MS) break;
+      this.pendingOffensiveCasts.shift();
+      this.outcomeCounters.zeroOutcomeCasts += 1;
+      if (head.airborne) {
+        this.outcomeAirborneZero += 1;
+      }
+      if (this.lastOutcomeFlushAt === 0) {
+        this.lastOutcomeFlushAt = nowMs;
+      }
+    }
+  }
+
+  private topTargetRecord(map: Map<string, number>): Record<string, number> | undefined {
+    if (map.size === 0) return undefined;
+    return topTargetCounts(Object.fromEntries(map.entries()));
+  }
+
+  /** Flush aggregated combat-outcome counters into `session.jsonl` when non-empty. */
+  flushCombatOutcomes(reason: CombatOutcomeFlushReason): SessionEvent | null {
+    const nowMs = this.now();
+    this.expirePendingOffensiveCasts(nowMs);
+    if (!hasAnyCombatOutcome(this.outcomeCounters)) {
+      // Prevent vital dips sampled during non-combat tasks (e.g. `buff` mana drain) from
+      // leaking into the next combat task's `combat-outcomes` summary.
+      if (reason === "task-finish" || reason === "task-fail" || reason === "shutdown") {
+        this.outcomeLastCombatMode = null;
+        this.outcomeLastBurden = null;
+        this.outcomeMinHpPct = null;
+        this.outcomeMinManaPct = null;
+      }
+      return null;
+    }
+    const resistedTargets = this.topTargetRecord(this.outcomeResistedTargets);
+    const evadedTargets = this.topTargetRecord(this.outcomeEvadedTargets);
+    const event = this.append({
+      ...this.stamp(),
+      kind: "combat-outcomes",
+      reason,
+      ...this.outcomeCounters,
+      ...(this.outcomeAirborneZero > 0 ? { airborneZeroOutcome: this.outcomeAirborneZero } : {}),
+      ...(resistedTargets ? { resistedTargets } : {}),
+      ...(evadedTargets ? { evadedTargets } : {}),
+      ...(this.outcomeLastCombatMode ? { lastCombatMode: this.outcomeLastCombatMode } : {}),
+      ...(this.outcomeLastBurden !== null ? { lastBurden: this.outcomeLastBurden } : {}),
+      ...(this.outcomeMinHpPct !== null ? { minHpPct: this.outcomeMinHpPct } : {}),
+      ...(this.outcomeMinManaPct !== null ? { minManaPct: this.outcomeMinManaPct } : {}),
+    });
+    this.outcomeCounters = createEmptyCombatOutcomeCounters();
+    this.outcomeAirborneZero = 0;
+    this.outcomeResistedTargets.clear();
+    this.outcomeEvadedTargets.clear();
+    this.outcomeLastCombatMode = null;
+    this.outcomeLastBurden = null;
+    this.outcomeMinHpPct = null;
+    this.outcomeMinManaPct = null;
+    this.lastOutcomeFlushAt = nowMs;
+    return event;
   }
 
   async mark(label: string, note?: string): Promise<SessionEvent> {
@@ -649,6 +849,12 @@ export class SessionRecorder {
     accepted?: boolean;
     timedOut?: boolean;
   }): SessionEvent {
+    if (entry.caller === "cli" && entry.status < 400) {
+      const tellTarget = extractOutboundPlayerTellTarget(entry.command);
+      if (tellTarget) {
+        this.recentTellTargets.set(tellTarget, this.now() + BUFFBOT_TELL_TTL_MS);
+      }
+    }
     return this.append({
       ...this.stamp(),
       kind: "command-result",
@@ -769,6 +975,7 @@ export class SessionRecorder {
   }
 
   recordTaskFinish(task: string, summary: string, data?: Record<string, unknown>): SessionEvent {
+    this.flushCombatOutcomes("task-finish");
     const base = this.stamp();
     this.scheduleKeyframe(`finish-${task}`, `frame:${task}`, base.tMs);
     return this.append({
@@ -781,6 +988,7 @@ export class SessionRecorder {
   }
 
   recordTaskFail(task: string, error: string, lastCommand?: string | null): SessionEvent {
+    this.flushCombatOutcomes("task-fail");
     return this.append({
       ...this.stamp(),
       kind: "struggle",
@@ -849,13 +1057,83 @@ export class SessionRecorder {
     envelope: LiveApiSchemas["ApiEventEnvelope"],
     self: CompactSelfSummary | null,
     position?: LiveApiSchemas["WorldPosition"] | null,
+    airborne?: boolean,
   ): void {
     const event = envelope.event;
+    const nowMs = this.now();
+    this.expirePendingOffensiveCasts(nowMs);
+    const maybeFlushPeriodic = (): void => {
+      if (
+        this.lastOutcomeFlushAt > 0 &&
+        hasAnyCombatOutcome(this.outcomeCounters) &&
+        nowMs - this.lastOutcomeFlushAt >= COMBAT_OUTCOMES_FLUSH_INTERVAL_MS
+      ) {
+        this.flushCombatOutcomes("periodic");
+      }
+    };
 
     switch (event.kind) {
       case "chat": {
         const text = event.message.trim();
         if (!text) return;
+        if (event.channel === "magic" && this.recentTellTargets.size > 0) {
+          const castMatch = INBOUND_CAST_ON_YOU_RE.exec(text);
+          if (castMatch?.[1]) {
+            const casterKey = castMatch[1].trim().toLowerCase();
+            const expiry = this.recentTellTargets.get(casterKey);
+            if (expiry !== undefined) {
+              if (nowMs <= expiry) {
+                this.recentTellTargets.set(casterKey, nowMs + BUFFBOT_CAST_REFRESH_MS);
+                this.lastInboundBuffAt = Math.max(this.lastInboundBuffAt, nowMs);
+              } else {
+                this.recentTellTargets.delete(casterKey);
+              }
+            }
+          }
+        }
+        // Count combat outcomes BEFORE `isAmbientChatterMessage` so `resistedIn` is never dropped.
+        const outcome = classifyCombatChatMessage(event.channel, text);
+        if (outcome) {
+          this.noteOutcomeContext(self, nowMs);
+          if (outcome.kind === "env-hit") {
+            this.outcomeCounters.envHit += 1;
+            this.resolvePendingOffensiveCast();
+          } else if (outcome.kind === "resist-out") {
+            if (nowMs - this.lastResistOutAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastResistOutAt = nowMs;
+              this.outcomeCounters.resistedOut += 1;
+              this.incrementTargetMap(this.outcomeResistedTargets, outcome.targetName);
+              this.resolvePendingOffensiveCast();
+            }
+          } else if (outcome.kind === "resist-in") {
+            if (nowMs - this.lastResistInAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastResistInAt = nowMs;
+              this.outcomeCounters.resistedIn += 1;
+            }
+          } else if (outcome.kind === "fizzle") {
+            this.recordFizzleOutcome(self, nowMs);
+          } else if (outcome.kind === "spell-hit-out") {
+            if (nowMs - this.lastSpellHitOutAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastSpellHitOutAt = nowMs;
+              this.outcomeCounters.landedOut += 1;
+              this.resolvePendingOffensiveCast();
+            }
+          } else if (outcome.kind === "spell-hit-in") {
+            if (nowMs - this.lastSpellHitInAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastSpellHitInAt = nowMs;
+              this.outcomeCounters.landedIn += 1;
+            }
+          } else if (outcome.kind === "components-consumed") {
+            if (
+              this.lastTargetedSpellCastAt !== null &&
+              nowMs - this.lastTargetedSpellCastAt <= TARGETED_CAST_MATCH_WINDOW_MS
+            ) {
+              this.pendingOffensiveCasts.push({ ts: nowMs, airborne: airborne === true });
+              this.lastTargetedSpellCastAt = null;
+            }
+          }
+          maybeFlushPeriodic();
+        }
         const progCategory = classifyProgressionMessage(text);
         if (progCategory) {
           this.append({
@@ -890,6 +1168,14 @@ export class SessionRecorder {
             }
           }
         }
+        return;
+      }
+
+      case "spell-cast-target-updated": {
+        if (event.target != null && (!self || event.target >>> 0 !== self.guid >>> 0)) {
+          this.lastTargetedSpellCastAt = nowMs;
+        }
+        maybeFlushPeriodic();
         return;
       }
 
@@ -996,12 +1282,17 @@ export class SessionRecorder {
 
       case "error-notice": {
         const key = `${event.source}:${event.message}`;
-        const ts = this.now();
+        const ts = nowMs;
         if (key === this.lastErrorKey && ts - this.lastErrorAt < 2_500) {
           return;
         }
         this.lastErrorKey = key;
         this.lastErrorAt = ts;
+        if (isSpellFizzleErrorNotice(event.weenieError, event.message)) {
+          if (this.recordFizzleOutcome(self, nowMs)) {
+            maybeFlushPeriodic();
+          }
+        }
         this.append({
           ...this.stamp(),
           kind: "struggle",
@@ -1015,6 +1306,11 @@ export class SessionRecorder {
       case "combat-feedback": {
         const d = event.detail;
         if (d.kind === "killer-notification") {
+          // ACE (`SpellProjectile.cs:798`, `Player_Combat.cs:159`) skips damage chat /
+          // `attacker-notification` on lethal blows and emits only `killer-notification`.
+          this.noteOutcomeContext(self, nowMs);
+          this.outcomeCounters.landedOut += 1;
+          this.resolvePendingOffensiveCast();
           this.append({
             ...this.stamp(),
             kind: "combat-beat",
@@ -1037,23 +1333,72 @@ export class SessionRecorder {
             category: "death",
             summary: d.deathMessage,
           });
-        } else if (d.kind === "attacker-notification" && d.criticalHit) {
-          this.append({
-            ...this.stamp(),
-            kind: "combat-beat",
-            beat: "crit",
-            message: `Critical hit on ${d.defenderName} for ${d.damage} ${d.damageType}`,
-          });
-        } else if (
-          d.kind === "defender-notification" &&
-          (d.healthPercent >= HEAVY_HIT_HP_FRACTION || (d.criticalHit && d.damage >= 15))
-        ) {
-          this.append({
-            ...this.stamp(),
-            kind: "combat-beat",
-            beat: "heavy-hit",
-            message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% of max HP)`,
-          });
+        } else if (d.kind === "evasion-attacker") {
+          this.noteOutcomeContext(self, nowMs);
+          this.outcomeCounters.evadedOut += 1;
+          this.incrementTargetMap(this.outcomeEvadedTargets, d.defenderName);
+        } else if (d.kind === "evasion-defender") {
+          this.noteOutcomeContext(self, nowMs);
+          this.outcomeCounters.evadedIn += 1;
+        } else if (d.kind === "spell-resisted") {
+          this.noteOutcomeContext(self, nowMs);
+          if (d.selfResisted) {
+            if (nowMs - this.lastResistInAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastResistInAt = nowMs;
+              this.outcomeCounters.resistedIn += 1;
+            }
+          } else if (nowMs - this.lastResistOutAt > COMBAT_OUTCOME_DEDUPE_MS) {
+            this.lastResistOutAt = nowMs;
+            this.outcomeCounters.resistedOut += 1;
+            const parsed = classifyCombatChatMessage("magic", d.message);
+            if (parsed?.kind === "resist-out") {
+              this.incrementTargetMap(this.outcomeResistedTargets, parsed.targetName);
+            }
+            this.resolvePendingOffensiveCast();
+          }
+        } else if (d.kind === "spell-damage") {
+          this.noteOutcomeContext(self, nowMs);
+          const classified = classifyCombatChatMessage("magic", d.message);
+          const isIncoming =
+            classified?.kind === "spell-hit-in"
+              ? true
+              : classified?.kind === "spell-hit-out"
+                ? false
+                : !/^\s*(?:(?:Critical hit|Overpower|Sneak Attack)!\s+)*you(?:r)?\b/i.test(
+                    d.message,
+                  ) && /\byou\b/i.test(d.message);
+          if (isIncoming) {
+            if (nowMs - this.lastSpellHitInAt > COMBAT_OUTCOME_DEDUPE_MS) {
+              this.lastSpellHitInAt = nowMs;
+              this.outcomeCounters.landedIn += 1;
+            }
+          } else if (nowMs - this.lastSpellHitOutAt > COMBAT_OUTCOME_DEDUPE_MS) {
+            this.lastSpellHitOutAt = nowMs;
+            this.outcomeCounters.landedOut += 1;
+            this.resolvePendingOffensiveCast();
+          }
+        } else if (d.kind === "attacker-notification") {
+          this.noteOutcomeContext(self, nowMs);
+          this.outcomeCounters.landedOut += 1;
+          if (d.criticalHit) {
+            this.append({
+              ...this.stamp(),
+              kind: "combat-beat",
+              beat: "crit",
+              message: `Critical hit on ${d.defenderName} for ${d.damage} ${d.damageType}`,
+            });
+          }
+        } else if (d.kind === "defender-notification") {
+          this.noteOutcomeContext(self, nowMs);
+          this.outcomeCounters.landedIn += 1;
+          if (d.healthPercent >= HEAVY_HIT_HP_FRACTION || (d.criticalHit && d.damage >= 15)) {
+            this.append({
+              ...this.stamp(),
+              kind: "combat-beat",
+              beat: "heavy-hit",
+              message: `${d.attackerName} hit for ${d.damage} ${d.damageType}${d.criticalHit ? " (CRIT)" : ""} (${Math.round(d.healthPercent * 100)}% of max HP)`,
+            });
+          }
         } else if (d.kind === "attack-done" && !d.ok) {
           // Holtburger normalizes normal sequence ends (kills, stops) to `ok: true`
           // (`repeat-ready` / `sequence-ended`); log only genuine interruptions/failures.
@@ -1066,12 +1411,26 @@ export class SessionRecorder {
             details: { outcome: d.outcome, error: d.error ?? null },
           });
         }
+        maybeFlushPeriodic();
         return;
       }
 
       case "vitals-updated": {
         if (self && self.healthMax > 0) {
           const hpFrac = self.health / self.healthMax;
+          const hpPct = Number((hpFrac * 100).toFixed(1));
+          if (hpPct >= 0 && (this.outcomeMinHpPct === null || hpPct < this.outcomeMinHpPct)) {
+            this.outcomeMinHpPct = hpPct;
+          }
+          if (self.manaMax > 0) {
+            const manaPct = Number(((self.mana / self.manaMax) * 100).toFixed(1));
+            if (
+              manaPct >= 0 &&
+              (this.outcomeMinManaPct === null || manaPct < this.outcomeMinManaPct)
+            ) {
+              this.outcomeMinManaPct = manaPct;
+            }
+          }
           if (!this.inLowHpDip && hpFrac > 0 && hpFrac < 0.35) {
             this.inLowHpDip = true;
             this.append({
@@ -1094,6 +1453,7 @@ export class SessionRecorder {
             this.checkLocationChange(position.landblockId, position.coords.z, self);
           }
         }
+        maybeFlushPeriodic();
         return;
       }
 

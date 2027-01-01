@@ -4,6 +4,7 @@ import path from "node:path";
 import type {
   BotPausedPayload,
   DaemonStatus,
+  IdleState,
   LiveApiSchemas,
   RunTaskRequest,
   WaitResponse,
@@ -11,17 +12,23 @@ import type {
 import {
   buildLoadoutDigest,
   buildProgressionDigest,
+  collectArmorBuffTimerWarnings,
   collectLaunchWarnings,
+  ESSENCE_ITEM_NAME_RE,
   findMissingArmorCoverage,
   formatHighBurdenWarning,
   formatInventorySlotsWarning,
+  formatLoosePyrealsWarning,
+  formatLowSpellComponentsWarning,
   type LaunchWarningsSummary,
+  loadArmorBuffTimestamps,
   summarizeInventorySlots,
 } from "../sdk/audit-loadout.js";
 import { buildSessionDigest, readSessionJsonlEvents } from "../sdk/audit-session.js";
 import { buildSessionTimeline } from "../sdk/audit-timeline.js";
 import type { LiveApiClient } from "../sdk/client.js";
 import { resolveClientProfile } from "../sdk/client-profile.js";
+import { classifyThreatHostiles, resolveRampHostileLos } from "../sdk/combat-threats.js";
 import {
   buildCriticBrief,
   type CriticFinding,
@@ -38,12 +45,19 @@ import { HUD_MARKER_CAPACITY, upsertWorldMarkers } from "../sdk/hud-overlay.js";
 import { tryLoadLootRules } from "../sdk/loot-rules.js";
 import {
   hasAnyPortalTie,
+  hasNoRecallOrTieRestriction,
   loadPortalTies,
   PORTAL_TIE_SPELL_SLOTS,
   recordPortalTie,
 } from "../sdk/portal-ties.js";
 import { inspectServerKnowledge } from "../sdk/server-knowledge.js";
-import { formatHexId, isIndoorLandblock, landblockBlock, parseUint32Id } from "../sdk/spatial.js";
+import {
+  formatHexId,
+  isIndoorLandblock,
+  landblockBlock,
+  parseUint32Id,
+  SAFE_INDOOR_HUB_BLOCKS,
+} from "../sdk/spatial.js";
 import {
   buildSreBrief,
   checkDaemonStaleness,
@@ -88,6 +102,9 @@ const ALWAYS_ALLOWED_COMMAND_KINDS = new Set<string>([
   "hud-play-cue",
 ]);
 
+/** Maximum horizontal radius (m) scanned for nearby hostiles before allowing `./bot idle`. */
+const IDLE_HOSTILE_GUARD_RANGE_M = 30;
+
 interface DaemonServerDeps {
   rootDir?: string;
   apiUrl: string;
@@ -101,6 +118,9 @@ interface DaemonServerDeps {
   supervisor: TaskSupervisor;
   hud?: HudController;
   sessionLog?: SessionRecorder;
+  getIdleState?: () => IdleState | null;
+  setIdleState?: (next: IdleState | null) => void;
+  onActivityDetected?: (source: string) => void;
   onRecallDispatched?: () => void;
   onStrategistTriggered?: (atMs: number) => void;
   onSreTriggered?: (atMs: number) => void;
@@ -116,6 +136,42 @@ const MAX_STRATEGIST_APPRAISE_BATCH = 12;
 
 function isStrategistBackpackGear(item: LiveApiSchemas["InventoryItemView"]): boolean {
   return STRATEGIST_GEAR_CATEGORIES.has(item.category) || STRATEGIST_GEAR_NAME_RE.test(item.name);
+}
+
+/** Fetch cached `EntityDetail` records for inventory summoning essences (zero extra wire packets). */
+async function fetchCachedEssenceDetails(
+  deps: DaemonServerDeps,
+  inventory: LiveApiSchemas["InventoryView"] | null,
+): Promise<StrategistGearDetail[]> {
+  const candidates: LiveApiSchemas["InventoryItemView"][] = [];
+  for (const container of inventory?.containers ?? []) {
+    if (inventory?.openWorldContainer === container.guid) continue;
+    for (const item of container.items ?? []) {
+      if (ESSENCE_ITEM_NAME_RE.test(item.name)) {
+        candidates.push(item);
+      }
+    }
+  }
+  const raw = await Promise.all(
+    candidates.map((item) =>
+      deps.client.getEntityDetail(item.guid, { properties: true }).catch(() => null),
+    ),
+  );
+  const details: StrategistGearDetail[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    const detail = raw[i];
+    if (!item || !detail) continue;
+    details.push(
+      projectStrategistGearDetail(detail, {
+        location: "backpack",
+        container: item.container,
+        category: item.category,
+        isRare: item.isRare,
+      }),
+    );
+  }
+  return details;
 }
 
 function listRecentSessionFiles(
@@ -191,6 +247,7 @@ function buildStatus(deps: DaemonServerDeps, ipcPort: number): DaemonStatus {
     startedAt: deps.startedAt,
     mode: deps.supervisor.mode,
     pauseReasons: deps.supervisor.getPauseReasons(),
+    idle: deps.getIdleState?.() ?? null,
     multiplayer: deps.supervisor.multiplayer,
     lifecycle: deps.bridge.info?.lifecycle ?? "unknown",
     characterName: deps.bridge.info?.characterName ?? null,
@@ -211,7 +268,7 @@ interface DaemonIdentityInfo {
   characterGuid?: number | null;
 }
 
-function formatIdentityCharacterKey(identity: StateIdentity): string | null {
+export function formatIdentityCharacterKey(identity: StateIdentity): string | null {
   const world = identity.worldName?.trim().toLowerCase() || "";
   const name = identity.characterName?.trim().toLowerCase() || "";
   const guid =
@@ -287,13 +344,23 @@ async function fetchCachedAuditState(deps: DaemonServerDeps) {
  * echoed directly on `POST /daemon/run` so Tactical never misses burden, bag, or buff alerts.
  */
 async function collectTaskLaunchWarnings(deps: DaemonServerDeps): Promise<LaunchWarningsSummary> {
-  const [self, inventory, enchantments, knownSpells] = await Promise.all([
+  const [self, inventory, enchantments, knownSpells, sheet] = await Promise.all([
     deps.client.getSelf().catch(() => null),
     deps.client.getInventory().catch(() => null),
     deps.client.getEnchantments().catch(() => null),
     deps.client.getSpells({ known: true }).catch(() => null),
+    deps.client.getSelfSheet().catch(() => null),
   ]);
-  return collectLaunchWarnings({ self, inventory, enchantments, knownSpells });
+  const identity = resolveDaemonIdentity(deps.bridge.info, null, self);
+  const armorBuffTimestamps = loadArmorBuffTimestamps(createStateStore({ identity }));
+  return collectLaunchWarnings({
+    self,
+    inventory,
+    enchantments,
+    knownSpells,
+    sheet,
+    armorBuffTimestamps,
+  });
 }
 
 async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unknown> {
@@ -351,12 +418,21 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
       );
     }),
   );
+  const identity = resolveDaemonIdentity(info, null, self);
+  const stateStore = createStateStore({ identity });
+  const armorBuffTimestamps = loadArmorBuffTimestamps(stateStore);
   const warnings = detectEquipmentSkillWarnings(
     sheet,
     equipment,
     weaponDetails,
     knownSpells,
     enchantments,
+  );
+  warnings.push(
+    ...collectArmorBuffTimerWarnings(armorBuffTimestamps, {
+      sheet,
+      equipmentDetails,
+    }),
   );
   const missingCoverage = findMissingArmorCoverage(equipmentDetails);
   if (missingCoverage.length > 0) {
@@ -374,6 +450,14 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
   const slotsWarning = formatInventorySlotsWarning(inventorySlots);
   if (slotsWarning) {
     warnings.push(slotsWarning);
+  }
+  const pyrealsWarning = formatLoosePyrealsWarning(inventory);
+  if (pyrealsWarning) {
+    warnings.push(pyrealsWarning);
+  }
+  const lowComponentsWarning = formatLowSpellComponentsWarning(inventory);
+  if (lowComponentsWarning) {
+    warnings.push(lowComponentsWarning);
   }
   const worldEntities = entities.filter((e) => selfGuid === null || e.guid !== selfGuid);
   const compactEntities = worldEntities.map((e) => {
@@ -405,8 +489,6 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     };
   });
 
-  const identity = resolveDaemonIdentity(info, null, self);
-  const stateStore = createStateStore({ identity });
   const serverKnowledge = inspectServerKnowledge(
     identity.worldName,
     deps.rootDir ? { repoRoot: deps.rootDir } : undefined,
@@ -425,6 +507,7 @@ async function buildSnapshot(deps: DaemonServerDeps, full: boolean): Promise<unk
     automationPaused: info.automationPaused,
     mode: deps.supervisor.mode,
     pauseReasons: deps.supervisor.getPauseReasons(),
+    idle: deps.getIdleState?.() ?? null,
     multiplayer: deps.supervisor.multiplayer,
     activeTask: deps.supervisor.activeTask,
     ...(activeStrategy
@@ -570,6 +653,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           timedOut: result.timedOut,
           mode: deps.supervisor.mode,
           pauseReasons: deps.supervisor.getPauseReasons(),
+          idle: deps.getIdleState?.() ?? null,
           activeTask: deps.supervisor.activeTask,
           multiplayer: deps.supervisor.multiplayer,
           events: result.events,
@@ -601,6 +685,7 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         if (typeof body.why === "string" && body.why.trim().length > 0) {
           deps.sessionLog?.recordNote("commentary", body.why.trim());
         }
+        deps.onActivityDetected?.(`run:${body.task}`);
         try {
           const [activeTask, launchHealth] = await Promise.all([
             deps.supervisor.runTask(body.task, body.args ?? {}),
@@ -662,6 +747,97 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           ok: true,
           ...result,
           mode: deps.supervisor.mode,
+        });
+        return;
+      }
+
+      if (pathname === "/daemon/idle" && method === "POST") {
+        const body = await readJsonBody<{
+          reason?: unknown;
+          quiet?: unknown;
+          clear?: unknown;
+        }>(req, res);
+        if (!body) return;
+        if (body.clear === true) {
+          deps.setIdleState?.(null);
+          sendJson(res, 200, { ok: true, idle: deps.getIdleState?.() ?? null });
+          return;
+        }
+        if (deps.supervisor.activeTask !== null) {
+          sendJson(res, 409, {
+            ok: false,
+            error: `Cannot enter idle mode while task "${deps.supervisor.activeTask.name}" is running — stop or wait for it first.`,
+          });
+          return;
+        }
+        const reason =
+          typeof body.reason === "string" && body.reason.trim().length > 0
+            ? body.reason.trim()
+            : "Idle — waiting on owner";
+        const quiet = body.quiet === true;
+        const warnings: string[] = [];
+
+        // Guard against parking under fire or within aggro range of live hostiles.
+        if (deps.bridge.connected && deps.bridge.info?.lifecycle === "in-world") {
+          const [self, combatState, monsters] = await Promise.all([
+            deps.client.getSelf().catch(() => null),
+            deps.client.getCombat().catch(() => null),
+            deps.client
+              .getEntities({
+                category: "monster",
+                maxDistance: IDLE_HOSTILE_GUARD_RANGE_M,
+                limit: 30,
+                includeFacts: true,
+                worldOnly: true,
+              })
+              .catch(() => [] as LiveApiSchemas["EntitySummary"][]),
+          ]);
+          const lb = self?.position?.landblockId ?? null;
+          const indoor = lb !== null && isIndoorLandblock(lb);
+          const recentAttackers = new Set(combatState?.recentAttackers ?? []);
+          const selfZ = self?.position?.coords.z ?? 0;
+          const losMap =
+            self?.position && monsters.length > 0
+              ? await resolveRampHostileLos(deps.client, monsters, self.position, {
+                  targetingOnly: false,
+                  recentAttackers,
+                  limit: 16,
+                })
+              : null;
+          const threat = classifyThreatHostiles(monsters, selfZ, {
+            indoor,
+            recentAttackers,
+            maxDistance: IDLE_HOSTILE_GUARD_RANGE_M,
+            ...(losMap ? { losMap } : {}),
+          });
+          if (
+            recentAttackers.size > 0 ||
+            threat.isThreatened ||
+            threat.visibleHostiles.length > 0
+          ) {
+            const threatNames = Array.from(
+              new Set([...threat.immediateAttackers, ...threat.visibleHostiles].map((m) => m.name)),
+            ).slice(0, 3);
+            const label = threatNames.length > 0 ? threatNames.join(", ") : "recent attacker(s)";
+            sendJson(res, 409, {
+              ok: false,
+              error: `Unsafe to enter idle mode: hostile threat nearby (${label}). Clear threats, move to safety, or recall to lifestone first.`,
+            });
+            return;
+          }
+          if (indoor && lb !== null && !SAFE_INDOOR_HUB_BLOCKS.has(landblockBlock(lb))) {
+            warnings.push(
+              "Parked in an indoor dungeon cell — respawns are possible; standby-defense remains armed and will wake you if attacked, or recall to lifestone/town for long AFK.",
+            );
+          }
+        }
+
+        const nextIdle: IdleState = { reason, quiet, enteredAt: Date.now() };
+        deps.setIdleState?.(nextIdle);
+        sendJson(res, 200, {
+          ok: true,
+          idle: deps.getIdleState?.() ?? nextIdle,
+          ...(warnings.length > 0 ? { warnings } : {}),
         });
         return;
       }
@@ -1113,21 +1289,27 @@ export function createDaemonServer(deps: DaemonServerDeps): {
           readSessionJsonlEvents(recentSessionFiles, lastReviewedTs),
           lastReviewedTs,
         );
+        const essenceDetails = await fetchCachedEssenceDetails(deps, inventory);
         const inventorySlots = summarizeInventorySlots(inventory, self?.guid ?? null);
+        const armorBuffTimestamps = loadArmorBuffTimestamps(store);
         const loadoutDigest = buildLoadoutDigest({
           self,
           sheet,
+          inventory,
           inventorySlots,
           equipmentDetails,
           backpackGearDetails,
+          essenceDetails,
           enchantments,
           knownSpells,
+          armorBuffTimestamps,
         });
         const progressionDigest = buildProgressionDigest({
           sheet,
           inventory,
           equipmentDetails,
           backpackGearDetails,
+          essenceDetails,
           knownSpells,
           loadoutDigest,
           sessionDigest,
@@ -1297,19 +1479,25 @@ export function createDaemonServer(deps: DaemonServerDeps): {
         const events = readSessionJsonlEvents(recentSessionFiles, sinceTs);
         const sessionDigest = buildSessionDigest(events, sinceTs);
         const timeline = buildSessionTimeline(events, sinceTs);
+        const essenceDetails = await fetchCachedEssenceDetails(deps, inventory);
         const inventorySlots = summarizeInventorySlots(inventory, self?.guid ?? null);
+        const armorBuffTimestamps = loadArmorBuffTimestamps(store);
         const loadoutDigest = buildLoadoutDigest({
           self,
           sheet,
+          inventory,
           inventorySlots,
           equipmentDetails,
+          essenceDetails,
           enchantments,
           knownSpells,
+          armorBuffTimestamps,
         });
         const progressionDigest = buildProgressionDigest({
           sheet,
           inventory,
           equipmentDetails,
+          essenceDetails,
           knownSpells,
           loadoutDigest,
           sessionDigest,
@@ -1495,7 +1683,7 @@ function extractCastSpellTargetGuid(cmd: Record<string, unknown>): number | null
 }
 
 /** Mirror API-driven Tie spell casts and portal/lifestone interactions into `character/portal-ties`. */
-async function trackPortalTieFromCommand(
+export async function trackPortalTieFromCommand(
   deps: DaemonServerDeps,
   commandKind: string,
   cmd: Record<string, unknown>,
@@ -1526,6 +1714,7 @@ async function trackPortalTieFromCommand(
   const outdoorCoords = self?.outdoorCoords ?? null;
 
   if (spellSlot !== null) {
+    if (spellSlot !== "lifestone" && hasNoRecallOrTieRestriction(detail)) return;
     recordPortalTie(store, spellSlot, {
       label: detail.name,
       landblockId,
@@ -1543,6 +1732,7 @@ async function trackPortalTieFromCommand(
       source: "portal",
     });
   } else if (detail.category === "portal") {
+    if (hasNoRecallOrTieRestriction(detail)) return;
     recordPortalTie(store, "lastRecallablePortal", {
       label: detail.name,
       landblockId,
@@ -1700,6 +1890,9 @@ async function proxyToLiveApi(
         };
         sendJson(res, 423, pausedBody);
         return;
+      }
+      if (caller !== "worker") {
+        deps.onActivityDetected?.(`cmd:${commandKind ?? "unknown"}`);
       }
 
       if (caller === "worker") {

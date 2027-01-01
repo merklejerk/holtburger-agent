@@ -1,3 +1,4 @@
+import { formatCombatOutcomesCompact } from "./combat-outcomes.js";
 import { isSummonRejectNotice } from "./loadout.js";
 
 /** Default maximum chronological playback lines produced by `buildSessionTimeline`. */
@@ -9,6 +10,7 @@ interface TimelineEntry {
   ts: number;
   priority: "high" | "normal";
   text: string;
+  isCombatOutcome?: boolean;
 }
 
 const CLI_BURST_GROUP_GAP_MS = 15_000;
@@ -73,6 +75,7 @@ export function buildSessionTimeline(
   const entries: TimelineEntry[] = [];
   let baseTs: number | null = null;
   let prevRelevantTs: number | null = null;
+  let activeTask = false;
   let pendingCli: {
     startTs: number;
     lastTs: number;
@@ -114,7 +117,7 @@ export function buildSessionTimeline(
       kind === "user-prompt" ||
       kind === "struggle";
     if (isActivityEvent) {
-      if (prevRelevantTs !== null && ts - prevRelevantTs >= TIMELINE_IDLE_GAP_MS) {
+      if (!activeTask && prevRelevantTs !== null && ts - prevRelevantTs >= TIMELINE_IDLE_GAP_MS) {
         flushCliBurst();
         entries.push({
           ts: prevRelevantTs + 1,
@@ -123,6 +126,11 @@ export function buildSessionTimeline(
         });
       }
       prevRelevantTs = ts;
+    }
+    if (kind === "task-start") {
+      activeTask = true;
+    } else if (kind === "task-finish" || (kind === "struggle" && ev.category === "task-failed")) {
+      activeTask = false;
     }
 
     if (pendingCli && ts - pendingCli.lastTs > CLI_BURST_GROUP_GAP_MS) {
@@ -284,6 +292,44 @@ export function buildSessionTimeline(
       continue;
     }
 
+    if (kind === "combat-outcomes") {
+      const evadedOut = typeof ev.evadedOut === "number" ? ev.evadedOut : 0;
+      const evadedIn = typeof ev.evadedIn === "number" ? ev.evadedIn : 0;
+      const resistedOut = typeof ev.resistedOut === "number" ? ev.resistedOut : 0;
+      const resistedIn = typeof ev.resistedIn === "number" ? ev.resistedIn : 0;
+      const fizzled = typeof ev.fizzled === "number" ? ev.fizzled : 0;
+      const envHit = typeof ev.envHit === "number" ? ev.envHit : 0;
+      const landedOut = typeof ev.landedOut === "number" ? ev.landedOut : 0;
+      const landedIn = typeof ev.landedIn === "number" ? ev.landedIn : 0;
+      const zeroOutcomeCasts = typeof ev.zeroOutcomeCasts === "number" ? ev.zeroOutcomeCasts : 0;
+      const formatted = formatCombatOutcomesCompact({
+        evadedOut,
+        evadedIn,
+        resistedOut,
+        resistedIn,
+        fizzled,
+        envHit,
+        landedOut,
+        landedIn,
+        zeroOutcomeCasts,
+        ...(typeof ev.airborneZeroOutcome === "number"
+          ? { airborneZeroOutcome: ev.airborneZeroOutcome }
+          : {}),
+        ...(typeof ev.lastCombatMode === "string" ? { lastCombatMode: ev.lastCombatMode } : {}),
+        ...(typeof ev.lastBurden === "number" ? { lastBurden: ev.lastBurden } : {}),
+      });
+      if (formatted) {
+        flushCliBurst();
+        entries.push({
+          ts,
+          priority: envHit > 0 || zeroOutcomeCasts > 0 || fizzled >= 3 ? "high" : "normal",
+          text: formatted,
+          isCombatOutcome: true,
+        });
+      }
+      continue;
+    }
+
     if (kind === "dialog") {
       const channel = typeof ev.channel === "string" ? ev.channel : "";
       const message = typeof ev.message === "string" ? ev.message : "";
@@ -311,16 +357,25 @@ export function buildSessionTimeline(
   let selected = entries;
   let omitted = 0;
   if (entries.length > limit) {
-    // Keep high-priority lines first (up to budget - 1), then fill remaining slots with most recent normal lines.
+    // Always preserve the latest combat-outcomes line, then high-priority lines (newest first),
+    // then fill remaining slots with normal lines anchored at both start and end of the window.
     const highIndices = new Set<number>();
+    let latestOutcomeIdx: number | null = null;
     for (let i = 0; i < entries.length; i++) {
       if (entries[i]?.priority === "high") highIndices.add(i);
+      if (entries[i]?.isCombatOutcome) latestOutcomeIdx = i;
     }
     const keptIndices = new Set<number>();
-    const highList = [...highIndices];
     const maxBudget = Math.max(1, limit - 1); // reserve 1 line for omission marker
-    for (const idx of highList.slice(-maxBudget)) {
-      keptIndices.add(idx);
+    if (latestOutcomeIdx !== null) {
+      keptIndices.add(latestOutcomeIdx);
+    }
+    const highList = [...highIndices].filter((idx) => !keptIndices.has(idx));
+    const highRemaining = maxBudget - keptIndices.size;
+    if (highRemaining > 0) {
+      for (const idx of highList.slice(-highRemaining)) {
+        keptIndices.add(idx);
+      }
     }
     const remaining = maxBudget - keptIndices.size;
     if (remaining > 0) {
@@ -328,11 +383,17 @@ export function buildSessionTimeline(
       for (let i = 0; i < entries.length; i++) {
         if (!keptIndices.has(i)) normalIndices.push(i);
       }
-      // Take evenly spaced normal indices so both beginning and end of window stay represented.
-      const step = normalIndices.length / remaining;
-      for (let k = 0; k < remaining; k++) {
-        const picked = normalIndices[Math.min(normalIndices.length - 1, Math.floor(k * step))];
-        if (picked !== undefined) keptIndices.add(picked);
+      if (normalIndices.length <= remaining) {
+        for (const idx of normalIndices) keptIndices.add(idx);
+      } else if (remaining === 1) {
+        const last = normalIndices[normalIndices.length - 1];
+        if (last !== undefined) keptIndices.add(last);
+      } else {
+        for (let k = 0; k < remaining; k++) {
+          const picked =
+            normalIndices[Math.round((k * (normalIndices.length - 1)) / (remaining - 1))];
+          if (picked !== undefined) keptIndices.add(picked);
+        }
       }
     }
     omitted = entries.length - keptIndices.size;

@@ -326,6 +326,11 @@ export function makeTaskContext(options?: {
         getCombat: vi.fn(async () => ({ recentAttackers: [] })),
         getEntities: vi.fn(async () => []),
         getEquipment: vi.fn(async () => ({ items: [] })),
+        getInventory: vi.fn(async () => ({
+          containers: [],
+          items: [],
+          openWorldContainer: null,
+        })),
         getEvents: vi.fn(async () => ({ events: [], nextSeq: 0, droppedBefore: null })),
         command: vi.fn(async () => ({ accepted: true })),
         ...options?.client,

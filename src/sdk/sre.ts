@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { DaemonStalenessInfo } from "../protocol/types.js";
+import { hasNonPassiveSessionActivity, type SessionDigest } from "./audit-session.js";
 import { parseCadenceEnvMs } from "./strategy.js";
 
 export type { DaemonStalenessInfo };
@@ -23,6 +24,18 @@ export function isSreTriggerReason(value: string): value is SreTriggerReason {
 /** Parse `HOLTBURGER_SRE_CADENCE_MS`, preserving explicit `0` as opt-out. */
 export function resolveSreCadenceMs(raw: string | undefined): number {
   return parseCadenceEnvMs(raw, DEFAULT_SRE_CADENCE_MS);
+}
+
+/**
+ * Activity gate preventing idle town stretches (ambient bot/trade dialog and spell-expiration
+ * messages) from wasting periodic SRE check-ins when no open SRE findings or harness activity exist.
+ */
+export function shouldRunSreCadenceCheckin(
+  digest: Pick<SessionDigest, "gameplay" | "anomalies">,
+  openSreFindingCount: number,
+  events: readonly Record<string, unknown>[],
+): boolean {
+  return openSreFindingCount > 0 || hasNonPassiveSessionActivity(digest, events);
 }
 
 export interface SreBriefInput {
@@ -158,6 +171,11 @@ export interface SreWorktreeStatus {
   daemonRestartRequired: boolean;
 }
 
+const DAEMON_WATCHED_PREFIXES = ["src/daemon/", "src/protocol/", "src/sdk/"] as const;
+const DAEMON_WATCHED_DIRS = DAEMON_WATCHED_PREFIXES.map((p) =>
+  path.join(...p.replace(/\/$/, "").split("/")),
+);
+
 export function getSreWorktreeStatus(rootDir: string): SreWorktreeStatus {
   const worktreePath = getSreWorktreePath(rootDir);
   if (!fs.existsSync(path.join(worktreePath, ".git"))) {
@@ -178,8 +196,8 @@ export function getSreWorktreeStatus(rootDir: string): SreWorktreeStatus {
     .map((s) => s.trim())
     .filter(Boolean);
   const all = [...changedFiles, ...untrackedFiles];
-  const daemonRestartRequired = all.some(
-    (f) => f.startsWith("src/daemon/") || f.startsWith("src/protocol/"),
+  const daemonRestartRequired = all.some((f) =>
+    DAEMON_WATCHED_PREFIXES.some((prefix) => f.startsWith(prefix)),
   );
   return {
     exists: true,
@@ -248,12 +266,6 @@ export function applySreWorktreePatch(rootDir: string): ApplySrePatchResult {
     message: `Applied ${status.changedFiles.length + status.untrackedFiles.length} file(s) from SRE worktree (unstaged).`,
   };
 }
-
-const DAEMON_WATCHED_DIRS = [
-  path.join("src", "daemon"),
-  path.join("src", "protocol"),
-  path.join("src", "sdk"),
-] as const;
 
 /** Compare running daemon boot time against local source mtimes so stale daemons never hide. */
 export function checkDaemonStaleness(rootDir: string, startedAtMs: number): DaemonStalenessInfo {

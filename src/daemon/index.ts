@@ -1,12 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DaemonRecord, LiveApiSchemas } from "../protocol/types.js";
+import type { DaemonRecord, IdleState, LiveApiSchemas } from "../protocol/types.js";
+import {
+  buildEquippedItemNameSet,
+  loadArmorBuffTimestamps,
+  parseArmorBuffExpiryMessage,
+  recordArmorBuffExpiry,
+} from "../sdk/audit-loadout.js";
 import {
   BRAIN_STALL_WATCHDOG_MS,
   buildSessionDigest,
   DEATH_DEDUPE_MS,
   readSessionJsonlEvents,
+  stepBrainStallWatchdog,
+  stepIdleCheckWatchdog,
 } from "../sdk/audit-session.js";
 import { LiveApiClient } from "../sdk/client.js";
 import { resolveClientProfile } from "../sdk/client-profile.js";
@@ -15,29 +23,38 @@ import {
   buildCriticBrief,
   type CriticFinding,
   type CriticTriggerReason,
+  filterOpenFindingsForOwner,
   loadCriticFindings,
   resolveCriticCadenceMs,
   shouldRunCriticCheckin,
 } from "../sdk/critic.js";
-import { isIndoorLandblock, landblockBlock } from "../sdk/spatial.js";
+import {
+  FACILITY_HUB_BLOCK,
+  isIndoorLandblock,
+  landblockBlock,
+  TOWN_NETWORK_BLOCK,
+} from "../sdk/spatial.js";
 import {
   buildSreBrief,
   getSreWorktreePath,
   resolveSreCadenceMs,
   type SreTriggerReason,
+  shouldRunSreCadenceCheckin,
 } from "../sdk/sre.js";
 import { createStateStore } from "../sdk/state.js";
 import {
   buildStrategistBrief,
+  resolveIdleCheckMs,
   resolveStrategistCadenceMs,
   type StrategistTriggerReason,
+  shouldRunStrategistCadenceCheckin,
   tryLoadBuildDocument,
   tryLoadStrategyDocument,
 } from "../sdk/strategy.js";
 import { extractHudGoals, HudController } from "./hud.js";
 import { InboxQueue, parseFellowshipTrigger, parseLocalControlCommand } from "./inbox.js";
 import { LiveApiBridge } from "./live-api-bridge.js";
-import { createDaemonServer } from "./server.js";
+import { createDaemonServer, formatIdentityCharacterKey } from "./server.js";
 import { SessionRecorder } from "./session-log.js";
 import { createStreamEmoteController } from "./stream-emotes.js";
 import { TaskSupervisor } from "./supervisor.js";
@@ -187,9 +204,31 @@ async function main(): Promise<void> {
   let lastCriticCheckinAt = startedAt;
   let lastCriticReviewedTs = startedAt;
   let pendingHighCriticStrategist: string | null = null;
+  let idleState: IdleState | null = null;
+  let idleCheckSinceMs: number | null = null;
+  let idleCheckAttempts = 0;
+  let idleCheckLastNotifiedAtMs = 0;
   const strategistBeats: StrategistBeatState = {
     sawNonHubDungeon: false,
     lastTownReturnAt: 0,
+  };
+
+  const resetIdleCheckTracker = (): void => {
+    idleCheckSinceMs = null;
+    idleCheckAttempts = 0;
+    idleCheckLastNotifiedAtMs = 0;
+  };
+
+  const setIdleState = (next: IdleState | null): void => {
+    idleState = next;
+    resetIdleCheckTracker();
+  };
+
+  const clearIdleOnActivity = (): void => {
+    resetIdleCheckTracker();
+    if (idleState !== null) {
+      setIdleState(null);
+    }
   };
 
   const resetCharacterSessionTrackers = (
@@ -207,6 +246,9 @@ async function main(): Promise<void> {
     standbyDefense.consecutiveStalls = 0;
     coldStartNudged = false;
     pendingHighCriticStrategist = null;
+    idleState = null;
+    resetIdleCheckTracker();
+    sessionLog.resetCharacterTrackers();
     strategistBeats.sawNonHubDungeon = false;
     strategistBeats.lastTownReturnAt = 0;
     if (nextGuid === null) {
@@ -356,6 +398,7 @@ async function main(): Promise<void> {
         pushStrategistCheckin,
         pushCriticCheckin,
         resetCharacterSessionTrackers,
+        clearIdleOnActivity,
       );
     },
   });
@@ -371,6 +414,9 @@ async function main(): Promise<void> {
     supervisor,
     hud,
     sessionLog,
+    getIdleState: () => idleState,
+    setIdleState,
+    onActivityDetected: clearIdleOnActivity,
     onRecallDispatched: () => {
       standbyDefense.suppressUntil = Date.now() + 18_000;
     },
@@ -425,30 +471,98 @@ async function main(): Promise<void> {
   );
   const sreCadenceMs = resolveSreCadenceMs(process.env.HOLTBURGER_SRE_CADENCE_MS);
   const criticCadenceMs = resolveCriticCadenceMs(process.env.HOLTBURGER_CRITIC_CADENCE_MS);
+  const idleCheckMs = resolveIdleCheckMs(process.env.HOLTBURGER_IDLE_CHECK_MS);
+  let lastCadenceEvalSig: string | null = null;
   const strategistTimer =
-    strategistCadenceMs > 0 || sreCadenceMs > 0 || criticCadenceMs > 0
+    strategistCadenceMs > 0 || sreCadenceMs > 0 || criticCadenceMs > 0 || idleCheckMs > 0
       ? setInterval(() => {
-          if (
-            shuttingDown ||
-            !liveBridge.connected ||
-            liveBridge.info?.lifecycle !== "in-world" ||
-            supervisor.isPaused()
-          ) {
+          const now = Date.now();
+          const inWorldActive =
+            !shuttingDown &&
+            liveBridge.connected &&
+            liveBridge.info?.lifecycle === "in-world" &&
+            !supervisor.isPaused();
+
+          // Always step `idle-check-due` before the paused/non-in-world early return so pause,
+          // logout, or disconnect cleanly resets the idle baseline without false-firing on resume.
+          if (idleCheckMs > 0) {
+            const nextIdleCheck = stepIdleCheckWatchdog({
+              active: inWorldActive && supervisor.activeTask === null && idleState === null,
+              nowMs: now,
+              idleSinceMs: idleCheckSinceMs,
+              lastActivityMs: Math.max(
+                startedAt,
+                sessionLog.getLastBrainActivityAt(),
+                sessionLog.getLastInboundBuffAt(),
+                supervisor.lastTaskFinishedAt,
+              ),
+              attempts: idleCheckAttempts,
+              lastNotifiedAtMs: idleCheckLastNotifiedAtMs,
+              initialDelayMs: idleCheckMs,
+            });
+            idleCheckSinceMs = nextIdleCheck.idleSinceMs;
+            idleCheckAttempts = nextIdleCheck.attempts;
+            idleCheckLastNotifiedAtMs = nextIdleCheck.lastNotifiedAtMs;
+            if (nextIdleCheck.shouldNotify) {
+              const mins = Math.max(1, Math.round(nextIdleCheck.elapsedMs / 60_000));
+              inbox.push({
+                kind: "idle-check-due",
+                source: { kind: "system" },
+                idleMs: nextIdleCheck.elapsedMs,
+                attempt: nextIdleCheck.attempts,
+                detail: `No active task or action for ${mins}m — resume work if accidentally stalled, or run \`./bot idle "<reason>"\` [--quiet] if intentionally parked (goal complete / waiting on owner).`,
+              });
+            }
+          }
+
+          if (!inWorldActive) {
             return;
           }
-          const store = createStateStore({
-            identity: {
-              worldName: liveBridge.info?.worldName ?? null,
-              characterName: liveBridge.self?.name ?? liveBridge.info?.characterName ?? null,
-              characterGuid: liveBridge.self?.guid ?? liveBridge.info?.characterGuid ?? null,
-            },
-          });
+
+          // Quiet idle mode mutes all passive background cadences until woken by activity/owner.
+          if (idleState?.quiet) {
+            return;
+          }
+
+          const identity = {
+            worldName: liveBridge.info?.worldName ?? null,
+            characterName: liveBridge.self?.name ?? liveBridge.info?.characterName ?? null,
+            characterGuid: liveBridge.self?.guid ?? liveBridge.info?.characterGuid ?? null,
+          };
+          const store = createStateStore({ identity });
           const strategy = tryLoadStrategyDocument(store);
           const build = tryLoadBuildDocument(store);
           const lastReviewedTs = strategy?.lastReviewedTs ?? 0;
-          const now = Date.now();
 
-          if (strategistCadenceMs > 0) {
+          // Stat the active session JSONL once per tick so idle checks never re-parse unchanged logs 3x/min.
+          const sessionFile = sessionLog.getStatus().filePath;
+          let fileSig: string | null = null;
+          if (sessionFile) {
+            try {
+              const st = fs.statSync(sessionFile);
+              fileSig = `${sessionFile}:${st.size}:${st.mtimeMs}`;
+            } catch {
+              fileSig = null;
+            }
+          }
+          const findingsPath = path.join(rootDir, ".bot", "critic-findings.json");
+          let findingsSig = "none";
+          try {
+            const fst = fs.statSync(findingsPath);
+            findingsSig = `${fst.size}:${fst.mtimeMs}`;
+          } catch {
+            findingsSig = "none";
+          }
+          const combinedSig = `${fileSig ?? "none"}|${findingsSig}`;
+          let cachedAllFindings: CriticFinding[] | null = null;
+          const getFindings = (): CriticFinding[] => {
+            if (cachedAllFindings === null) {
+              cachedAllFindings = loadCriticFindings(rootDir);
+            }
+            return cachedAllFindings;
+          };
+
+          if (strategistCadenceMs > 0 && idleState === null) {
             if (!coldStartNudged && strategy === null && build === null) {
               pushStrategistCheckin(
                 "cold-start",
@@ -457,52 +571,54 @@ async function main(): Promise<void> {
               );
             } else {
               const baseline = Math.max(lastStrategistCheckinAt, lastReviewedTs);
-              if (now - baseline >= strategistCadenceMs) {
-                pushStrategistCheckin(
-                  "cadence",
-                  `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic fallback check-in due`,
-                  now,
-                );
+              if (now - baseline >= strategistCadenceMs && combinedSig !== lastCadenceEvalSig) {
+                const characterKey = formatIdentityCharacterKey(identity) ?? undefined;
+                const openStrategistFindingCount = filterOpenFindingsForOwner(
+                  getFindings(),
+                  "strategist",
+                  characterKey,
+                ).length;
+                const events = sessionFile ? readSessionJsonlEvents([sessionFile], baseline) : [];
+                const digest = buildSessionDigest(events, baseline);
+                if (shouldRunStrategistCadenceCheckin(digest, openStrategistFindingCount, events)) {
+                  pushStrategistCheckin(
+                    "cadence",
+                    `Periodic ${Math.round(strategistCadenceMs / 60_000)}m strategic fallback check-in due`,
+                    now,
+                  );
+                }
               }
             }
           }
 
-          if (sreCadenceMs > 0) {
-            const sessionFile = sessionLog.getStatus().filePath;
-            if (sessionFile) {
-              const sinceLastSre = now - lastSreCheckinAt;
-              const cadenceDue = sinceLastSre >= sreCadenceMs;
-              let fileSig: string | null = null;
-              try {
-                const st = fs.statSync(sessionFile);
-                fileSig = `${sessionFile}:${st.size}:${st.mtimeMs}`;
-              } catch {
-                fileSig = null;
-              }
-              const logChanged = fileSig !== null && fileSig !== lastSreLogSig;
-              if (logChanged || cadenceDue) {
-                lastSreLogSig = fileSig;
-                const reviewSinceTs = lastSreReviewedTs;
-                const digest = buildSessionDigest(
-                  readSessionJsonlEvents([sessionFile], reviewSinceTs),
+          if (sreCadenceMs > 0 && sessionFile) {
+            const sinceLastSre = now - lastSreCheckinAt;
+            const cadenceDue = sinceLastSre >= sreCadenceMs;
+            const logChanged = fileSig !== null && fileSig !== lastSreLogSig;
+            const shouldCheckCadence = cadenceDue && combinedSig !== lastCadenceEvalSig;
+            if (logChanged || shouldCheckCadence) {
+              lastSreLogSig = fileSig;
+              const reviewSinceTs = lastSreReviewedTs;
+              const events = readSessionJsonlEvents([sessionFile], reviewSinceTs);
+              const digest = buildSessionDigest(events, reviewSinceTs);
+              // Advance strictly past `latestTs` (`+ 1`) because `readSessionJsonlEvents` uses
+              // inclusive `parsed.ts >= sinceTs`; otherwise a single spike event re-triggers forever.
+              const nextReviewedTs =
+                digest.window.latestTs > 0
+                  ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
+                  : Math.max(reviewSinceTs, now);
+              if (digest.shouldTriggerSre && sinceLastSre >= SRE_SPIKE_COOLDOWN_MS) {
+                lastSreReviewedTs = nextReviewedTs;
+                pushSreCheckin(
+                  "anomaly-spike",
+                  `Detected repeated harness/API anomalies: ${digest.sreReasons.join("; ")}`,
+                  now,
                   reviewSinceTs,
+                  digest.sreReasons,
                 );
-                // Advance strictly past `latestTs` (`+ 1`) because `readSessionJsonlEvents` uses
-                // inclusive `parsed.ts >= sinceTs`; otherwise a single spike event re-triggers forever.
-                const nextReviewedTs =
-                  digest.window.latestTs > 0
-                    ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
-                    : Math.max(reviewSinceTs, now);
-                if (digest.shouldTriggerSre && sinceLastSre >= SRE_SPIKE_COOLDOWN_MS) {
-                  lastSreReviewedTs = nextReviewedTs;
-                  pushSreCheckin(
-                    "anomaly-spike",
-                    `Detected repeated harness/API anomalies: ${digest.sreReasons.join("; ")}`,
-                    now,
-                    reviewSinceTs,
-                    digest.sreReasons,
-                  );
-                } else if (cadenceDue) {
+              } else if (shouldCheckCadence) {
+                const openSreFindingCount = filterOpenFindingsForOwner(getFindings(), "sre").length;
+                if (shouldRunSreCadenceCheckin(digest, openSreFindingCount, events)) {
                   lastSreReviewedTs = nextReviewedTs;
                   pushSreCheckin(
                     "cadence",
@@ -516,28 +632,32 @@ async function main(): Promise<void> {
             }
           }
 
-          if (criticCadenceMs > 0 && now - lastCriticCheckinAt >= criticCadenceMs) {
-            const sessionFile = sessionLog.getStatus().filePath;
-            if (sessionFile) {
-              const reviewSinceTs = lastCriticReviewedTs;
-              const digest = buildSessionDigest(
-                readSessionJsonlEvents([sessionFile], reviewSinceTs),
+          if (
+            criticCadenceMs > 0 &&
+            sessionFile &&
+            now - lastCriticCheckinAt >= criticCadenceMs &&
+            combinedSig !== lastCadenceEvalSig
+          ) {
+            const reviewSinceTs = lastCriticReviewedTs;
+            const digest = buildSessionDigest(
+              readSessionJsonlEvents([sessionFile], reviewSinceTs),
+              reviewSinceTs,
+            );
+            if (shouldRunCriticCheckin(digest)) {
+              lastCriticReviewedTs =
+                digest.window.latestTs > 0
+                  ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
+                  : Math.max(reviewSinceTs, now);
+              pushCriticCheckin(
+                "cadence",
+                `Periodic ${Math.round(criticCadenceMs / 60_000)}m active-play Critic timeline audit due`,
+                now,
                 reviewSinceTs,
               );
-              if (shouldRunCriticCheckin(digest)) {
-                lastCriticReviewedTs =
-                  digest.window.latestTs > 0
-                    ? Math.max(reviewSinceTs, digest.window.latestTs + 1)
-                    : Math.max(reviewSinceTs, now);
-                pushCriticCheckin(
-                  "cadence",
-                  `Periodic ${Math.round(criticCadenceMs / 60_000)}m active-play Critic timeline audit due`,
-                  now,
-                  reviewSinceTs,
-                );
-              }
             }
           }
+
+          lastCadenceEvalSig = combinedSig;
         }, 60_000)
       : null;
   strategistTimer?.unref();
@@ -546,28 +666,30 @@ async function main(): Promise<void> {
   let unwatchedIdleSinceMs: number | null = null;
   let brainStallAlerted = false;
   const stallWatchdogTimer = setInterval(() => {
-    if (
+    const active = !(
       shuttingDown ||
       !liveBridge.connected ||
       liveBridge.info?.lifecycle !== "in-world" ||
       supervisor.isPaused() ||
       supervisor.activeTask !== null ||
       inbox.activeWaiterCount > 0
-    ) {
-      unwatchedIdleSinceMs = null;
-      brainStallAlerted = false;
-      return;
-    }
-    const now = Date.now();
-    if (unwatchedIdleSinceMs === null) {
-      unwatchedIdleSinceMs = now;
-      return;
-    }
-    const elapsedMs = now - unwatchedIdleSinceMs;
-    if (!brainStallAlerted && elapsedMs >= BRAIN_STALL_WATCHDOG_MS) {
-      brainStallAlerted = true;
-      const secs = Math.round(elapsedMs / 1000);
-      sessionLog.recordBrainStall(elapsedMs);
+    );
+    const next = stepBrainStallWatchdog({
+      active,
+      nowMs: Date.now(),
+      unwatchedIdleSinceMs,
+      lastBrainActivityMs: Math.max(
+        sessionLog.getLastBrainActivityAt(),
+        sessionLog.getLastInboundBuffAt(),
+      ),
+      alerted: brainStallAlerted,
+      thresholdMs: BRAIN_STALL_WATCHDOG_MS,
+    });
+    unwatchedIdleSinceMs = next.unwatchedIdleSinceMs;
+    brainStallAlerted = next.alerted;
+    if (next.shouldAlert) {
+      const secs = Math.round(next.elapsedMs / 1000);
+      sessionLog.recordBrainStall(next.elapsedMs);
       void Promise.allSettled([
         hud.toast(`Brain stall: no ./bot wait listener armed for ${secs}s`, "warn"),
         hud.printLocal(
@@ -634,8 +756,6 @@ const DEATH_WINDOW_MS = 15 * 60_000;
 const DEATH_NUDGE_COOLDOWN_MS = 3 * 60_000;
 const TOWN_RETURN_DEBOUNCE_MS = 8 * 60_000;
 const SRE_SPIKE_COOLDOWN_MS = 10 * 60_000;
-const TOWN_NETWORK_BLOCK = 0x00070000;
-const FACILITY_HUB_BLOCK = 0x8a020000;
 
 interface StrategistBeatState {
   sawNonHubDungeon: boolean;
@@ -661,9 +781,15 @@ async function handleLiveApiEvent(
     sinceTs: number,
   ) => void,
   resetCharacterSessionTrackers: (nextGuid: number | null) => void,
+  clearIdleOnActivity: () => void,
 ): Promise<void> {
   const event = envelope.event;
-  sessionLog.recordLiveApiEvent(envelope, bridge.getSelfSummary(), bridge.self?.position ?? null);
+  sessionLog.recordLiveApiEvent(
+    envelope,
+    bridge.getSelfSummary(),
+    bridge.self?.position ?? null,
+    bridge.self?.airborne === true,
+  );
 
   switch (event.kind) {
     case "user-message": {
@@ -674,6 +800,7 @@ async function handleLiveApiEvent(
       }
       sessionLog.recordUserPrompt("local", event.text);
       sessionLog.recordBrainWake("user-message", event.text);
+      clearIdleOnActivity();
       // Do not echo raw user prompts onto the viewer HUD panel.
       await supervisor.setThinking("");
       inbox.push({
@@ -704,6 +831,7 @@ async function handleLiveApiEvent(
       }
       sessionLog.recordUserPrompt("fellowship", commandText, event.speaker.name);
       sessionLog.recordBrainWake("fellowship-message", `${event.speaker.name}: ${commandText}`);
+      clearIdleOnActivity();
       // Do not echo raw remote fellowship commands onto the viewer HUD panel.
       await supervisor.setThinking("");
       inbox.push({
@@ -823,6 +951,7 @@ async function handleLiveApiEvent(
           return;
         }
         standbyDefense.lastTriggeredAt = now;
+        clearIdleOnActivity();
         await supervisor
           .runTask("combat", { defensive: true, single: true, range: "20" }, "standby-defense")
           .catch(() => {});
@@ -853,6 +982,7 @@ async function handleLiveApiEvent(
       deathTracker.recentCount =
         now - deathTracker.lastDeathAt <= DEATH_WINDOW_MS ? deathTracker.recentCount + 1 : 1;
       deathTracker.lastDeathAt = now;
+      clearIdleOnActivity();
 
       if (now - deathTracker.lastNudgeAt < DEATH_NUDGE_COOLDOWN_MS) {
         return;
@@ -880,12 +1010,37 @@ async function handleLiveApiEvent(
     }
 
     case "chat": {
-      if (/^You (?:have reached|are now) level \d+/i.test(event.message.trim())) {
+      const text = event.message.trim();
+      if (/^You (?:have reached|are now) level \d+/i.test(text)) {
         pushStrategistCheckin(
           "level-up",
-          `Character leveled up: ${event.message.trim()} — review unspent XP/credits, gear band, and next hunting zone.`,
+          `Character leveled up: ${text} — review unspent XP/credits, gear band, and next hunting zone.`,
           Date.now(),
         );
+      }
+      if (event.channel === "magic") {
+        const expired = parseArmorBuffExpiryMessage(text);
+        if (expired) {
+          const store = createStateStore({
+            identity: {
+              worldName: bridge.info?.worldName ?? null,
+              characterName: bridge.self?.name ?? bridge.info?.characterName ?? null,
+              characterGuid: bridge.self?.guid ?? bridge.info?.characterGuid ?? null,
+            },
+          });
+          // Short-circuit before fetching equipment during 50-70 line armor expiry sweeps when
+          // this family/tier is already marked expired (or superseded by a newer cast).
+          const existing = loadArmorBuffTimestamps(store)?.[expired.family];
+          const alreadyHandled =
+            existing !== undefined &&
+            (expired.tier < existing.tier ||
+              (expired.tier === existing.tier && typeof existing.expiredAtMs === "number"));
+          if (!alreadyHandled) {
+            const equipment = await bridge.client.getEquipment().catch(() => null);
+            const equippedNames = buildEquippedItemNameSet(equipment);
+            recordArmorBuffExpiry(store, expired, Date.now(), equippedNames);
+          }
+        }
       }
       return;
     }

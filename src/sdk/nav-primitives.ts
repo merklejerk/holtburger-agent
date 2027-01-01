@@ -190,10 +190,13 @@ export function normalizePlaceName(name: string): string {
     .trim();
 }
 
+const SETTLEMENT_SUFFIX_RE = /\s+(?:village|town|city|outpost)$/;
+
 /**
  * Pick the best-matching portal entity for a destination query (e.g. `"arwic"`, `"town network"`,
- * or a 32-bit hex/numeric GUID such as `"0x78A02091"`).
- * Ranks exact GUID match > exact normalized name > prefix > substring, breaking ties by distance.
+ * `"Plateau Village"`, or a 32-bit hex/numeric GUID such as `"0x78A02091"`).
+ * Ranks exact GUID match > exact normalized name > prefix > substring > stripped settlement-suffix
+ * exact match (e.g. `"Plateau Village"` -> `"Plateau Portal"`), breaking ties by distance.
  */
 export function matchPortalEntity(
   portals: readonly LiveApiSchemas["EntitySummary"][],
@@ -209,6 +212,8 @@ export function matchPortalEntity(
 
   const needle = normalizePlaceName(query);
   if (!needle) return null;
+  const baseNeedle = needle.replace(SETTLEMENT_SUFFIX_RE, "").trim();
+  const hasBaseNeedle = baseNeedle.length > 0 && baseNeedle !== needle;
 
   const scored: Array<{ rank: number; dist: number; entity: LiveApiSchemas["EntitySummary"] }> = [];
   for (const entity of portals) {
@@ -218,6 +223,7 @@ export function matchPortalEntity(
     if (norm === needle) rank = 0;
     else if (norm.startsWith(needle)) rank = 1;
     else if (norm.includes(needle) || entity.name.toLowerCase().includes(needle)) rank = 2;
+    else if (hasBaseNeedle && norm === baseNeedle) rank = 3;
     if (rank !== null) {
       scored.push({ rank, dist: entity.distanceToSelf ?? Number.POSITIVE_INFINITY, entity });
     }
@@ -1796,13 +1802,16 @@ const NOCLIP_INDOOR_PORTAL_MAX_DZ_M = 4.0;
 /**
  * Slice a long outdoor straight-line leg into `<= maxStepM` segments so `LocalSteeringGoal::MoveTo`
  * stays under `MAX_STEERING_TARGET_DISTANCE_M` (384m) and tracks streaming landblocks cleanly.
+ * Only indoor *destinations* bypass slicing: indoor town-building exits (e.g. `0xBC9F01xx` to a
+ * distant outdoor coordinate) share their parent landblock's XY frame and would otherwise fail
+ * with `steering target exceeds maximum 384m range`.
  */
 export function computeOutdoorStepTarget(
   from: LiveApiSchemas["WorldPosition"],
   to: LiveApiSchemas["WorldPosition"],
   maxStepM = NOCLIP_OUTDOOR_MAX_STEP_M,
 ): { target: LiveApiSchemas["WorldPosition"]; isIntermediate: boolean } {
-  if (isIndoorLandblock(from.landblockId) || isIndoorLandblock(to.landblockId)) {
+  if (isIndoorLandblock(to.landblockId)) {
     return { target: to, isIntermediate: false };
   }
   const a = outdoorGlobalXY(from);
@@ -1833,6 +1842,105 @@ export async function sampleOutdoorTerrainPosition(
     .preview({ kind: "outdoor-coords", coords: null, position: pos }, ctx.signal)
     .catch(() => null);
   return preview?.kind === "outdoor-coords" ? preview.position : pos;
+}
+
+/**
+ * Compute ordered walkable ramp/floor waypoints between two same-landblock indoor positions
+ * via BFS over `CellPortalView` entries where `walkable === true && !isOutdoor`.
+ * Downsamples intermediate collinear cells so noclip `MoveTo` follows real ramps cleanly instead
+ * of attempting doomed vertical straight-line hops through solid floors/ceilings.
+ */
+export function findIndoorWalkableWaypoints(
+  cells: readonly LiveApiSchemas["CellTopologyView"][],
+  fromPos: LiveApiSchemas["WorldPosition"],
+  toPos: LiveApiSchemas["WorldPosition"],
+  options?: { avoidCellIds?: ReadonlySet<number>; simplify?: boolean },
+): LiveApiSchemas["WorldPosition"][] {
+  if (!isIndoorLandblock(fromPos.landblockId) || !isIndoorLandblock(toPos.landblockId)) {
+    return [];
+  }
+  const block = landblockBlock(fromPos.landblockId);
+  if (landblockBlock(toPos.landblockId) !== block) {
+    return [];
+  }
+  const byId = new Map<number, LiveApiSchemas["CellTopologyView"]>();
+  for (const cell of cells) {
+    byId.set(toUint32(cell.cellId), cell);
+  }
+  const startId = toUint32(fromPos.landblockId);
+  const goalId = toUint32(toPos.landblockId);
+  if (startId === goalId || !byId.has(startId) || !byId.has(goalId)) {
+    return [];
+  }
+
+  const runBfs = (avoid: ReadonlySet<number> | undefined): Map<number, number> | null => {
+    const visited = new Set<number>([startId]);
+    const parent = new Map<number, number>();
+    const queue: number[] = [startId];
+    while (queue.length > 0) {
+      const curId = queue.shift();
+      if (curId === undefined) break;
+      if (curId === goalId) return parent;
+      const cur = byId.get(curId);
+      if (!cur) continue;
+      for (const portal of cur.portals) {
+        if (!portal.walkable || portal.isOutdoor || portal.otherCellId == null) continue;
+        const nextId = toUint32(portal.otherCellId);
+        if (visited.has(nextId) || !byId.has(nextId)) continue;
+        if (nextId !== goalId && avoid?.has(nextId)) continue;
+        visited.add(nextId);
+        parent.set(nextId, curId);
+        queue.push(nextId);
+      }
+    }
+    return null;
+  };
+
+  // Prefer a path strictly avoiding portal cells; fall back only when no portal-free route exists.
+  const avoid =
+    options?.avoidCellIds && options.avoidCellIds.size > 0 ? options.avoidCellIds : undefined;
+  const parent = (avoid ? runBfs(avoid) : null) ?? runBfs(undefined);
+  if (!parent) {
+    return [];
+  }
+
+  const chain: number[] = [];
+  for (let cur: number | undefined = goalId; cur !== undefined && cur !== startId; ) {
+    chain.push(cur);
+    cur = parent.get(cur);
+  }
+  chain.reverse();
+  // Exclude the goal cell itself; caller finishes with the exact `toPos` destination.
+  chain.pop();
+
+  const rawWaypoints: LiveApiSchemas["WorldPosition"][] = [];
+  for (const cellId of chain) {
+    const cell = byId.get(cellId);
+    if (!cell?.floorPoint) continue;
+    rawWaypoints.push({
+      landblockId: cellId,
+      coords: { x: cell.floorPoint.x, y: cell.floorPoint.y, z: cell.floorPoint.z },
+      rotation: IDENTITY_ROTATION,
+    });
+  }
+  if (options?.simplify === false || rawWaypoints.length <= 2) {
+    return rawWaypoints;
+  }
+
+  const simplified: LiveApiSchemas["WorldPosition"][] = [];
+  let prev = fromPos;
+  for (let i = 0; i < rawWaypoints.length; i++) {
+    const wp = rawWaypoints[i];
+    if (!wp) continue;
+    const isLast = i === rawWaypoints.length - 1;
+    const dz = Math.abs(wp.coords.z - prev.coords.z);
+    const dist = worldDistance(prev, wp) ?? 0;
+    if (isLast || dz >= 1.5 || dist >= 6.0) {
+      simplified.push(wp);
+      prev = wp;
+    }
+  }
+  return simplified;
 }
 
 export interface PortalDetourOptions {
@@ -1914,7 +2022,7 @@ function findNearestPortalOnSegment(
     const along = relX * ux + relY * uy;
     if (along <= 0.5 || along >= segLen - 0.5) continue;
 
-    if (skipNearEndpoint && Math.hypot(bXY.x - portal.xy.x, bXY.y - portal.xy.y) <= clearanceM) {
+    if (skipNearEndpoint && Math.hypot(bXY.x - portal.xy.x, bXY.y - portal.xy.y) <= 1.0) {
       continue;
     }
 
@@ -2054,6 +2162,8 @@ function pickIndoorCellPortalDetour(
 function pickLateralPortalDetour(
   from: LiveApiSchemas["WorldPosition"],
   fromXY: { x: number; y: number },
+  toXY: { x: number; y: number },
+  toZ: number,
   hit: SegmentPortalHit,
   indoor: boolean,
   activePortals: readonly ActivePortal[],
@@ -2067,6 +2177,8 @@ function pickLateralPortalDetour(
     { side: -preferredSide, dist: clearanceM + 2.5 },
     { side: preferredSide, dist: clearanceM + 5.0 },
     { side: -preferredSide, dist: clearanceM + 5.0 },
+    { side: preferredSide, dist: clearanceM + 8.5 },
+    { side: -preferredSide, dist: clearanceM + 8.5 },
   ];
 
   const toWorldPos = (xy: { x: number; y: number }): LiveApiSchemas["WorldPosition"] =>
@@ -2078,30 +2190,120 @@ function pickLateralPortalDetour(
         }
       : offsetOutdoorPosition(from, xy.x - fromXY.x, xy.y - fromXY.y, hit.portal.z);
 
+  // Single candidate clearance evaluator shared across wide, from-anchored, and tight-ring passes.
+  const evaluateCandidate = (
+    candXY: { x: number; y: number },
+    reqClearanceM: number,
+    isIndoor: boolean,
+    checkTo: boolean,
+  ): "both" | "from" | "point" | "reject" => {
+    if (Math.hypot(candXY.x - fromXY.x, candXY.y - fromXY.y) < 1.5) return "reject";
+    if (isAvoidedDetourXY(candXY, isIndoor, avoidPositions)) return "reject";
+    if (!isPointClearOfPortals(candXY, hit.portal.z, isIndoor, activePortals, reqClearanceM)) {
+      return "reject";
+    }
+    const clearsFrom =
+      findNearestPortalOnSegment(
+        fromXY,
+        from.coords.z,
+        candXY,
+        hit.portal.z,
+        isIndoor,
+        activePortals,
+        reqClearanceM,
+        false,
+      ) === null;
+    if (!clearsFrom) return "point";
+    if (!checkTo) return "both";
+    const clearsTo =
+      findNearestPortalOnSegment(
+        candXY,
+        hit.portal.z,
+        toXY,
+        toZ,
+        isIndoor,
+        activePortals,
+        reqClearanceM,
+        true,
+      ) === null;
+    return clearsTo ? "both" : "from";
+  };
+
+  let fallbackFromClear: { x: number; y: number } | null = null;
   let fallbackClearPoint: { x: number; y: number } | null = null;
   for (const { side, dist } of candidateOffsets) {
     const candXY = {
       x: hit.portal.xy.x + hit.px * side * dist,
       y: hit.portal.xy.y + hit.py * side * dist,
     };
-    if (Math.hypot(candXY.x - fromXY.x, candXY.y - fromXY.y) < 1.5) continue;
-    if (isAvoidedDetourXY(candXY, indoor, avoidPositions)) continue;
-    if (!isPointClearOfPortals(candXY, hit.portal.z, indoor, activePortals, clearanceM)) continue;
+    const verdict = evaluateCandidate(candXY, clearanceM, indoor, true);
+    if (verdict === "reject") continue;
     if (!fallbackClearPoint) fallbackClearPoint = candXY;
-    if (
-      findNearestPortalOnSegment(
-        fromXY,
-        from.coords.z,
-        candXY,
-        hit.portal.z,
-        indoor,
-        activePortals,
-        clearanceM,
-        false,
-      ) === null
-    ) {
-      return toWorldPos(candXY);
+    if (verdict === "both") return toWorldPos(candXY);
+    if (verdict === "from" && !fallbackFromClear) fallbackFromClear = candXY;
+  }
+
+  // When standing right in front of an outdoor portal (`hit.along < clearanceM + 2`), any lateral
+  // offset at the portal's own along-track coordinate cuts diagonally across its trigger radius.
+  // Try stepping laterally (and gently backing away) from `fromXY` with full segment clearance first.
+  const tryFromAnchoredOutdoorDetour = (reqClearanceM: number): { x: number; y: number } | null => {
+    const segDx = toXY.x - fromXY.x;
+    const segDy = toXY.y - fromXY.y;
+    const segLen = Math.hypot(segDx, segDy);
+    if (segLen < 1e-3) return null;
+    const ux = segDx / segLen;
+    const uy = segDy / segLen;
+    const backDists = [0, Math.max(2.0, reqClearanceM - hit.along + 1.5)];
+    let bestFromOnly: { x: number; y: number } | null = null;
+    for (const backDist of backDists) {
+      for (const side of [preferredSide, -preferredSide] as const) {
+        for (const dist of [reqClearanceM, reqClearanceM + 2.5, reqClearanceM + 5.0]) {
+          const candXY = {
+            x: fromXY.x - ux * backDist + hit.px * side * dist,
+            y: fromXY.y - uy * backDist + hit.py * side * dist,
+          };
+          const verdict = evaluateCandidate(candXY, reqClearanceM, false, true);
+          if (verdict === "both") return candXY;
+          if (verdict === "from" && !bestFromOnly) bestFromOnly = candXY;
+        }
+      }
     }
+    return bestFromOnly;
+  };
+
+  let triedAnchoredFull = false;
+  if (!indoor && hit.along < clearanceM + 2.0) {
+    triedAnchoredFull = true;
+    const anchored = tryFromAnchoredOutdoorDetour(clearanceM);
+    if (anchored) return toWorldPos(anchored);
+  }
+
+  if (fallbackFromClear) {
+    return toWorldPos(fallbackFromClear);
+  }
+
+  // Dense outdoor portal rings (e.g. ~15 settlement portals spaced tightly around a town hub):
+  // when no wide detour clears every neighboring portal, try a tighter safe clearance (>= 4.0m,
+  // still >2x AC's ~1.5m trigger radius) so we weave between portals instead of clipping one.
+  if (!indoor) {
+    const tightClearanceM = Math.max(4.0, clearanceM * 0.55);
+    for (const side of [preferredSide, -preferredSide] as const) {
+      for (const dist of [tightClearanceM + 0.5, tightClearanceM + 1.5]) {
+        const candXY = {
+          x: hit.portal.xy.x + hit.px * side * dist,
+          y: hit.portal.xy.y + hit.py * side * dist,
+        };
+        if (evaluateCandidate(candXY, tightClearanceM, false, false) === "both") {
+          return toWorldPos(candXY);
+        }
+      }
+    }
+    if (!triedAnchoredFull) {
+      const anchoredFull = tryFromAnchoredOutdoorDetour(clearanceM);
+      if (anchoredFull) return toWorldPos(anchoredFull);
+    }
+    const anchoredTight = tryFromAnchoredOutdoorDetour(tightClearanceM);
+    if (anchoredTight) return toWorldPos(anchoredTight);
   }
 
   const chosen = fallbackClearPoint ?? {
@@ -2170,6 +2372,8 @@ export function computePortalDetourWaypoint(
   return pickLateralPortalDetour(
     from,
     fromXY,
+    toXY,
+    to.coords.z,
     hit,
     indoor,
     activePortals,

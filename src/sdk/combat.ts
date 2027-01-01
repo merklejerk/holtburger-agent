@@ -1,12 +1,23 @@
 import type { LiveApiSchemas } from "../protocol/types.js";
 import { LiveApiError } from "./client.js";
 import {
+  COMBAT_OUTCOME_DEDUPE_MS,
+  classifyCombatChatMessage,
+  isSpellFizzleErrorNotice,
+  MISSILE_ENV_HIT_RE,
+  SPELL_RESIST_CASTER_RE,
+  TARGETED_CAST_MATCH_WINDOW_MS,
+  ZERO_OUTCOME_CAST_WINDOW_MS,
+} from "./combat-outcomes.js";
+import {
   buildCornerScanRays,
   CORNER_RAY_COUNT,
   chooseClearStrafeDirection,
+  chooseSafeNoclipStrafeDestination,
   collectIndoorSafeCandidates,
   computeAttackerCentroid,
   evaluateMeleeCornerRays,
+  findIndoorVoidFloorRecovery,
   findLoSCoverDestination,
   isFacingTarget,
   pickCornerEscapePoint,
@@ -15,6 +26,7 @@ import {
   assessNearbyThreats,
   checkTargetsLineOfSight,
   rankHostileCandidates,
+  SAME_FLOOR_MAX_DZ,
 } from "./combat-threats.js";
 import {
   type CombatStyle,
@@ -25,6 +37,7 @@ import {
   isSummonRejectNotice,
   type LoadoutSwapSession,
   resolveEffectiveCombatLoadout,
+  SUMMON_BLOCKED_MOVE_M,
   SUMMON_NO_ROOM_BACKOFF_MS,
   SUMMON_REJECT_WINDOW_MS,
   SUMMON_TRANSIENT_FAIL_RE,
@@ -41,7 +54,13 @@ import {
   type SurvivalConfig,
   VitalVelocityTracker,
 } from "./reflex.js";
-import { formatHexId, isIndoorLandblock, toUint32, worldDistance } from "./spatial.js";
+import {
+  formatHexId,
+  isIndoorLandblock,
+  landblockBlock,
+  toUint32,
+  worldDistance,
+} from "./spatial.js";
 import { extractSkillLevels, filterSpellsBySkill, pickBestSpell } from "./spell-helpers.js";
 import { ensureCombatMode, PausedInterruptedError, type TaskContext } from "./task-runtime.js";
 import {
@@ -82,15 +101,23 @@ export const MISSILE_ENV_HIT_REPOSITION_THRESHOLD = 2;
 /** Total environment-blocked shots with no target damage before suppressing an obstructed missile target. */
 export const MISSILE_ENV_HIT_ABORT_THRESHOLD = 5;
 const MISSILE_ENV_HIT_VERTICAL_DZ_M = 3.5;
-const MISSILE_ENV_HIT_RE = /your missile attack hit the environment/i;
 const OUT_OF_AMMO_RE = /you are out of ammunition/i;
+const MISSING_COMPONENTS_RE = /you don't have all the components/i;
+const OUT_OF_MANA_RE = /you don'?t have enough mana to cast/i;
+/** Consecutive `You dont have enough mana to cast.` notices (while below `OUT_OF_MANA_MAX_FRAC`) before magic combat stalls early. */
+export const OUT_OF_MANA_STALL_COUNT = 4;
+/** Mana fraction ceiling below which `OUT_OF_MANA_STALL_COUNT` may trigger an early OOM stall. */
+export const OUT_OF_MANA_MAX_FRAC = 0.15;
+/** Pause between `cast-spell` retries after an OOM notice so passive regen or reflexes can recover mana without spamming. */
+export const OUT_OF_MANA_RETRY_BACKOFF_MS = 2_000;
+/** Consecutive silent component-burning offensive casts before repositioning even if a pet is chipping target HP. */
+export const ZERO_OUTCOME_REPOSITION_STREAK = 3;
 /** Default initial missile aim accuracy sent on `begin-combat`. */
 export const DEFAULT_MISSILE_ACCURACY = 0.85;
 /** Consecutive missile evades against the current target before raising accuracy to `1.0`. */
 export const MISSILE_MISS_ACCURACY_STEP_THRESHOLD = 2;
 /** Draw/cast time lost when a survival reflex cancels an in-flight attack, refunded to stall watchdog. */
 export const REFLEX_CANCEL_RECOVERY_MS = 1_500;
-const SPELL_RESIST_CASTER_RE = /\bcast by\s+(.+?)\.?$/i;
 const COVER_HP_THRESHOLD = 0.6;
 const HOLLOW_COVER_HP_THRESHOLD = 0.75;
 const HOLLOW_HEAL_THRESHOLD = 0.85;
@@ -107,6 +134,17 @@ export const LOW_HP_LOS_MISS_STREAK_LIMIT = 6;
 /** Per-target cooldown (ms) between LoS re-acquire nudge/approach attempts. */
 export const LOS_REACQUIRE_COOLDOWN_MS = 4_000;
 const LOS_REACQUIRE_STRAFE_PULSE_MS = 350;
+/** Backoff (ms) between lazy `GET /v1/world/cells` refresh retries after an empty or failed fetch. */
+const TOPOLOGY_REFRESH_RETRY_MS = 5_000;
+/** Cooldown (ms) between consecutive zero-progress / zero-outcome magic reposition nudges. */
+export const NO_PROGRESS_REPOSITION_COOLDOWN_MS = 5_000;
+/** Short retry backoff (ms) when a reposition attempt found no valid step so retries are not locked out for a full cooldown. */
+export const NO_PROGRESS_FAILED_RETRY_MS = 1_500;
+/** Minimum no-progress window (ms) before an airborne magic ground-reset nudge may interrupt casts. */
+export const AIRBORNE_MAGIC_NO_PROGRESS_MS = 5_000;
+/** Kill interval at which combat warns that corpses are accumulating unlooted in an active room. */
+export const UNLOOTED_CORPSE_WARN_KILLS = 6;
+const ZERO_PROGRESS_NUDGE_PULSE_MS = 600;
 /** Default watchdog window with no kills or target HP drops before combat escalates as `"stalled"`. */
 export const DEFAULT_NO_PROGRESS_TIMEOUT_MS = 20_000;
 /** Consecutive `attack-done: ActionCancelled` events (with zero swings commenced/landed) before melee stalls early. */
@@ -120,8 +158,11 @@ const MELEE_ARRIVAL_DIST_M = 1.8;
 const MELEE_APPROACH_THRESHOLD_M = 2.8;
 const MISSILE_ARRIVAL_DIST_M = 20;
 const MISSILE_APPROACH_THRESHOLD_M = 24;
+const MAGIC_APPROACH_THRESHOLD_M = 24;
+const MAGIC_APPROACH_ARRIVAL_DIST_M = 19;
 const APPROACH_STALL_MIN_CLOSING_M = 0.5;
-const APPROACH_STALL_MAX_TICKS = 4;
+/** Elapsed wall-clock time (ms) without closing `APPROACH_STALL_MIN_CLOSING_M` before treating direct `steer(approach)` as stalled. */
+export const APPROACH_STALL_TIMEOUT_MS = 3_000;
 const PHYSICAL_STEER_THROTTLE_MS = 900;
 
 /** Infer default combat style from the character's current stance and equipped gear. */
@@ -190,6 +231,7 @@ export interface EngageCombatResult {
     | "stalled"
     | "obstructed"
     | "flee-needed"
+    | "teleported"
     | "died"
     | "aborted";
   lastTargetGuid: number | null;
@@ -212,6 +254,16 @@ export interface EngageCombatResult {
     lastAttackError?: string;
     /** Survival reflex actions executed since the last real kill or target HP drop. */
     reflexInterrupts?: number;
+    /** Target switches recorded since the last kill or target HP drop (non-zero indicates thrashing/ping-pong). */
+    targetSwitchesSinceProgress?: number;
+    /** Configured maximum engagement range (m) for this combat session. */
+    maxRangeM?: number;
+    /** `You dont have enough mana to cast.` rejections observed before stalling. */
+    outOfManaCount?: number;
+    /** Current mana when the stall fired. */
+    mana?: number;
+    /** Maximum mana when the stall fired. */
+    manaMax?: number;
   };
 }
 
@@ -521,8 +573,9 @@ export function recordObservedCasterThreat(
       continue;
     }
     if (detail.kind === "spell-damage") {
-      // Ignore outgoing spell messages (e.g. "You burn...", "Your spell...").
-      if (/^\s*you(?:r)?\b/i.test(detail.message) || !/\byou\b/i.test(detail.message)) {
+      // Reuse ACE-verified chat classifier so own critical/overpower spell hits ("Critical hit! You...")
+      // are never misclassified as incoming hostile casts.
+      if (classifyCombatChatMessage("magic", detail.message)?.kind !== "spell-hit-in") {
         continue;
       }
       nextLastIncomingSpellAt = Math.max(nextLastIncomingSpellAt, env.timestampMs);
@@ -569,6 +622,173 @@ export function findLatestOutOfAmmoTs(
     }
   }
   return latest;
+}
+
+/**
+ * Pure reducer over `errors`/`chat` envelopes returning the latest timestamp of a
+ * `"You don't have all the components."` notice at or after `sinceTs`, or `null`.
+ */
+export function findLatestMissingComponentsTs(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  sinceTs: number,
+): number | null {
+  let latest: number | null = null;
+  for (const env of events) {
+    if (env.timestampMs < sinceTs) continue;
+    if (
+      (env.event.kind === "error-notice" && MISSING_COMPONENTS_RE.test(env.event.message)) ||
+      (env.event.kind === "chat" &&
+        env.event.channel === "system" &&
+        MISSING_COMPONENTS_RE.test(env.event.message))
+    ) {
+      latest = latest === null ? env.timestampMs : Math.max(latest, env.timestampMs);
+    }
+  }
+  return latest;
+}
+
+/**
+ * Pure reducer over `errors`/`chat` envelopes counting new `"You dont have enough mana to cast."`
+ * notices strictly after `afterTs`.
+ */
+export function countOutOfManaEvents(
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  afterTs: number,
+): { count: number; latestTs: number } {
+  let count = 0;
+  let latestTs = afterTs;
+  for (const env of events) {
+    if (env.timestampMs <= afterTs) continue;
+    if (
+      (env.event.kind === "error-notice" && OUT_OF_MANA_RE.test(env.event.message)) ||
+      (env.event.kind === "chat" &&
+        env.event.channel === "magic" &&
+        OUT_OF_MANA_RE.test(env.event.message))
+    ) {
+      count += 1;
+      latestTs = Math.max(latestTs, env.timestampMs);
+    }
+  }
+  return { count, latestTs };
+}
+
+/** Per-session tracker pairing targeted spell casts and component burns against outgoing outcomes. */
+export interface MagicOutcomeWatchState {
+  lastTargetedCastAt: number | null;
+  pendingCasts: number[];
+  zeroOutcomeStreak: number;
+  /** Last resolution timestamps by outcome kind so paired `chat` + `combat-feedback` events never double-shift `pendingCasts`. */
+  lastResolvedAt?: Partial<Record<"hit" | "resist" | "fizzle", number>>;
+}
+
+/** Return payload from `updateMagicOutcomeWatch`, distinguishing resolved casts from outgoing resists. */
+export interface MagicOutcomeWatchResult {
+  didResolve: boolean;
+  /** Target names extracted from outgoing resist events in this batch (chat or combat-feedback). */
+  resistedTargetNames: string[];
+  /** True when an outgoing `spell-resisted` combat-feedback event lacked a parseable target name. */
+  hasUnnamedResist: boolean;
+}
+
+/**
+ * Pure reducer updating `MagicOutcomeWatchState` from live combat/chat/error/magic events.
+ * Detects consecutive silent zero-outcome offensive casts even when a summoned pet is chipping
+ * target HP and resetting the generic HP-progress watchdog.
+ */
+export function updateMagicOutcomeWatch(
+  watch: MagicOutcomeWatchState,
+  events: readonly LiveApiSchemas["ApiEventEnvelope"][],
+  selfGuid: number,
+  sinceTs: number,
+  nowMs: number,
+): MagicOutcomeWatchResult {
+  let didResolve = false;
+  const resistedTargetNames: string[] = [];
+  let hasUnnamedResist = false;
+  if (!watch.lastResolvedAt) {
+    watch.lastResolvedAt = {};
+  }
+  const lastResolvedAt = watch.lastResolvedAt;
+  const resolveCast = (kind: "hit" | "resist" | "fizzle" | "kill", ts: number): void => {
+    if (kind !== "kill") {
+      const prev = lastResolvedAt[kind];
+      if (prev !== undefined && Math.abs(ts - prev) <= COMBAT_OUTCOME_DEDUPE_MS) {
+        return;
+      }
+      lastResolvedAt[kind] = ts;
+    }
+    if (watch.pendingCasts.length > 0) {
+      watch.pendingCasts.shift();
+    }
+    watch.zeroOutcomeStreak = 0;
+    didResolve = true;
+  };
+
+  for (const env of events) {
+    if (env.timestampMs < sinceTs) continue;
+    const ev = env.event;
+    if (ev.kind === "spell-cast-target-updated") {
+      if (ev.target != null && ev.target >>> 0 !== selfGuid >>> 0) {
+        watch.lastTargetedCastAt = env.timestampMs;
+      }
+      continue;
+    }
+    if (ev.kind === "chat") {
+      const outcome = classifyCombatChatMessage(ev.channel, ev.message);
+      if (!outcome) continue;
+      if (outcome.kind === "components-consumed") {
+        if (
+          watch.lastTargetedCastAt !== null &&
+          env.timestampMs - watch.lastTargetedCastAt <= TARGETED_CAST_MATCH_WINDOW_MS
+        ) {
+          watch.pendingCasts.push(env.timestampMs);
+          watch.lastTargetedCastAt = null;
+        }
+      } else if (outcome.kind === "resist-out") {
+        resistedTargetNames.push(outcome.targetName);
+        resolveCast("resist", env.timestampMs);
+      } else if (outcome.kind === "spell-hit-out") {
+        resolveCast("hit", env.timestampMs);
+      } else if (outcome.kind === "fizzle") {
+        resolveCast("fizzle", env.timestampMs);
+      }
+      continue;
+    }
+    if (ev.kind === "error-notice") {
+      if (isSpellFizzleErrorNotice(ev.weenieError, ev.message)) {
+        resolveCast("fizzle", env.timestampMs);
+      }
+      continue;
+    }
+    if (ev.kind === "combat-feedback") {
+      const d = ev.detail;
+      if (d.kind === "killer-notification") {
+        resolveCast("kill", env.timestampMs);
+      } else if (d.kind === "spell-resisted" && !d.selfResisted) {
+        const classified = classifyCombatChatMessage("magic", d.message);
+        if (classified?.kind === "resist-out") {
+          resistedTargetNames.push(classified.targetName);
+        } else {
+          hasUnnamedResist = true;
+        }
+        resolveCast("resist", env.timestampMs);
+      } else if (d.kind === "spell-damage") {
+        const classified = classifyCombatChatMessage("magic", d.message);
+        if (classified?.kind === "spell-hit-out") {
+          resolveCast("hit", env.timestampMs);
+        }
+      }
+    }
+  }
+
+  while (watch.pendingCasts.length > 0) {
+    const head = watch.pendingCasts[0];
+    if (head === undefined || nowMs - head < ZERO_OUTCOME_CAST_WINDOW_MS) break;
+    watch.pendingCasts.shift();
+    watch.zeroOutcomeStreak += 1;
+  }
+
+  return { didResolve, resistedTargetNames, hasUnnamedResist };
 }
 
 /**
@@ -684,6 +904,47 @@ export function shouldStrafeRangedTarget(
   return activeAttackers.some((a) => observedCasterKeys.has(targetIneffectiveKey(a)));
 }
 
+/** Issue a bounded, raycast-verified `move-to` step on noclip clients instead of blind `drive-pulse`. */
+async function issueNoclipCombatStep(
+  ctx: TaskContext,
+  targetGuid: number | null,
+  destination: LiveApiSchemas["WorldPosition"],
+): Promise<boolean> {
+  if (targetGuid !== null) {
+    await ctx.client
+      .command(
+        {
+          kind: "snap-facing",
+          target: targetGuid,
+          targetPosition: null,
+          heading: null,
+        },
+        { until: "accepted" },
+        ctx.signal,
+      )
+      .catch(() => {});
+  }
+  const res = await ctx.client
+    .command(
+      {
+        kind: "steer",
+        goal: {
+          kind: "move-to",
+          destination,
+          arrivalDistance: 0.6,
+          gait: "run",
+          finalHeading: null,
+        },
+        maxDurationMs: 3_000,
+        stuckTimeoutMs: 2_000,
+      },
+      { until: "accepted" },
+      ctx.signal,
+    )
+    .catch(() => null);
+  return Boolean(res?.accepted);
+}
+
 /** Issue a non-blocking path-checked combat `steer` (`until: "accepted"`) while keeping casts active. */
 async function issueCombatSteer(
   ctx: TaskContext,
@@ -784,9 +1045,9 @@ interface CombatSessionConfig {
   readonly survivalConfig: SurvivalConfig;
   readonly hudPrefix: string;
   readonly style: CombatStyle;
-  readonly knownSpells: LiveApiSchemas["SpellDefinitionView"][];
+  knownSpells: LiveApiSchemas["SpellDefinitionView"][];
   readonly skillLevels: ReadonlyMap<string, number> | undefined;
-  readonly topology: LiveApiSchemas["WorldCellsView"] | null;
+  topology: LiveApiSchemas["WorldCellsView"] | null;
   readonly anchorPos: LiveApiSchemas["WorldPosition"] | null;
   readonly disableLoadoutSwap: boolean;
   readonly disableSummon: boolean;
@@ -827,6 +1088,7 @@ interface ProgressWatchdogState {
   lastProgressAt: number;
   lastRealProgressAt: number;
   reflexInterrupts: number;
+  targetSwitchesSinceProgress: number;
   lastTargetEngagedAt: number;
   lastMeleeReengageAt: number;
   lastObservedTargetHp: { guid: number; hp: number } | null;
@@ -837,6 +1099,8 @@ interface CombatSessionState {
   visitedCellIds: Set<number>;
   obstructedCooldowns: Map<number, number>;
   losMissStreaks: Map<number, number>;
+  /** Consecutive rejected `cast-spell` commands per target (kept separate from raycast LoS misses). */
+  castRejectStreaks: Map<number, number>;
   losReacquireCooldowns: Map<number, number>;
   lastLosMap: Map<number, boolean>;
   engagedGuids: Set<number>;
@@ -851,6 +1115,11 @@ interface CombatSessionState {
   missileEnvNudgeCooldownUntil: number;
   lastOutOfAmmoTs: number;
   outOfAmmoPending: boolean;
+  lastMissingComponentsTs: number;
+  lastOutOfManaTs: number;
+  outOfManaCount: number;
+  outOfManaBackoffUntil: number;
+  magicOutcomeWatch: MagicOutcomeWatchState;
   /** Last finite total carried+equipped ammo snapshot for missile `arrowsUsed` deltas. */
   lastAmmoCount: number | null;
   /** Cumulative finite arrows expended across confirmed kills in this session. */
@@ -874,12 +1143,18 @@ interface CombatSessionState {
   orbitSign: 1 | -1;
   lastOrbitFlipAt: number;
   lastSteerAt: number;
+  /** True on noclip magic after issuing a combat `move-to` step until a spell cast fires, preventing strafe starvation. */
+  magicSteerPendingCast: boolean;
   /** Timestamp of the most recent successful corner-escape `steer`, protected from `drive-pulse` clobbering. */
   lastEscapeSteerAt: number;
+  /** Timestamp of the most recent zero-progress/airborne reposition nudge. */
+  lastZeroProgressNudgeAt: number;
+  /** Earliest timestamp to retry lazy indoor topology refresh after an empty/failed response. */
+  topologyRetryAfterMs: number;
   cornerBack: CornerBackState;
   pullRetreating: boolean;
-  /** Tracks consecutive physical-approach ticks without closing distance (e.g. target across a pit/ledge). */
-  approachStall: { guid: number; lastDist: number; ticks: number } | null;
+  /** Tracks elapsed time without closing distance during direct `steer(approach)` (e.g. target around a corner or across a pit/ledge). */
+  approachStall: { guid: number; lastDist: number; lastProgressAt: number } | null;
   watchdog: ProgressWatchdogState;
   cancelWatch: CancelWatchState;
 }
@@ -901,9 +1176,28 @@ function recordCombatProgress(
   state.watchdog.lastProgressAt = now;
   state.watchdog.lastRealProgressAt = now;
   state.watchdog.reflexInterrupts = 0;
+  state.watchdog.targetSwitchesSinceProgress = 0;
   state.watchdog.lastMeleeReengageAt = 0;
   state.watchdog.lastObservedTargetHp = observedHp;
   resetCancelWatch(state, now);
+}
+
+/**
+ * Advance the stall watchdog clock when an outgoing spell reached the current target and was
+ * resisted (proving cast tile/LoS are valid). Capped at `lastRealProgressAt + noProgressTimeoutMs`
+ * so a 100%-resist or magic-immune target still stalls at `2 * noProgressTimeoutMs`.
+ */
+function creditMagicResistProgress(
+  state: CombatSessionState,
+  nowMs: number,
+  noProgressTimeoutMs: number,
+): void {
+  if (noProgressTimeoutMs <= 0) return;
+  const maxLastProgressAt = state.watchdog.lastRealProgressAt + noProgressTimeoutMs;
+  const next = Math.min(nowMs, maxLastProgressAt);
+  if (next > state.watchdog.lastProgressAt) {
+    state.watchdog.lastProgressAt = next;
+  }
 }
 
 /**
@@ -965,10 +1259,18 @@ async function fetchCombatFeedbackPage(
 ): Promise<LiveApiSchemas["ApiEventEnvelope"][] | null> {
   // Lazily advance to the live event head on first polled tick so pre-fight history is never replayed.
   if (state.cancelWatch.seq === null) {
+    const info =
+      typeof ctx.client.getInfo === "function"
+        ? await ctx.client.getInfo(ctx.signal).catch(() => null)
+        : null;
+    if (info && typeof info.latestEventSeq === "number" && info.latestEventSeq > 0) {
+      state.cancelWatch.seq = info.latestEventSeq;
+      return null;
+    }
     let cursor = 0;
     for (;;) {
       const page = await ctx.client
-        .getEvents({ since: cursor, topics: "combat,chat", limit: 500 }, ctx.signal)
+        .getEvents({ since: cursor, topics: "combat,chat,errors,magic", limit: 500 }, ctx.signal)
         .catch(() => null);
       if (!page) return null;
       const next = page.nextSeq;
@@ -982,7 +1284,10 @@ async function fetchCombatFeedbackPage(
     return null;
   }
   const page = await ctx.client
-    .getEvents({ since: state.cancelWatch.seq, topics: "combat,chat", limit: 100 }, ctx.signal)
+    .getEvents(
+      { since: state.cancelWatch.seq, topics: "combat,chat,errors,magic", limit: 100 },
+      ctx.signal,
+    )
     .catch(() => null);
   if (!page) return null;
   state.cancelWatch.seq = page.nextSeq;
@@ -1217,8 +1522,20 @@ async function checkTargetKilled(
     kills: state.kills,
     ...(arrowsUsed !== undefined ? { arrowsUsed } : {}),
   });
+  if (
+    !cfg.singleOnly &&
+    cfg.maxKills === Number.POSITIVE_INFINITY &&
+    state.kills % UNLOOTED_CORPSE_WARN_KILLS === 0
+  ) {
+    ctx.beat?.(
+      "combat",
+      `${state.kills} kills accumulated without an unthreatened loot break — consider --count ${UNLOOTED_CORPSE_WARN_KILLS} or pulling back before corpses despawn`,
+      { unlootedKills: state.kills },
+    );
+  }
   state.engagedGuids.delete(prevGuid);
   state.losMissStreaks.delete(prevGuid);
+  state.castRejectStreaks.delete(prevGuid);
   state.losReacquireCooldowns.delete(prevGuid);
   state.currentTargetGuid = null;
   state.currentTargetName = null;
@@ -1316,40 +1633,66 @@ async function attemptReacquireEngagedLos(
   const dist = primary.distanceToSelf ?? Number.POSITIVE_INFINITY;
 
   if (dist <= ENGAGED_STICKY_CLOSE_DIST_M && primary.position) {
-    const strafe = await chooseClearStrafeDirection(
-      ctx,
-      self.position,
-      primary.position,
-      state.orbitSign,
-    );
-    state.orbitSign = strafe.nextSign;
-    if (strafe.lateral) {
-      await ctx.client
-        .command(
-          {
-            kind: "snap-facing",
-            target: primary.guid,
-            targetPosition: null,
-            heading: null,
-          },
-          { until: "accepted" },
-          ctx.signal,
-        )
-        .catch(() => {});
-      await ctx.client
-        .command(
-          {
-            kind: "drive-pulse",
-            lateral: strafe.lateral,
-            longitudinal: null,
-            turning: null,
-            durationMs: LOS_REACQUIRE_STRAFE_PULSE_MS,
-            gait: "run",
-          },
-          { until: "accepted" },
-          ctx.signal,
-        )
-        .catch(() => {});
+    let stepped = false;
+    if (ctx.profile.movement === "noclip") {
+      if (!self.busy && !self.navigation) {
+        const safeStep = await chooseSafeNoclipStrafeDestination(
+          ctx,
+          self.position,
+          primary.position,
+          state.orbitSign,
+          { allowBackpedal: false, requireTargetLos: false },
+        );
+        state.orbitSign = safeStep.nextSign;
+        if (safeStep.destination) {
+          stepped = await issueNoclipCombatStep(ctx, primary.guid, safeStep.destination);
+          if (stepped) {
+            state.lastSteerAt = now;
+            if (cfg.style === "magic") {
+              state.magicSteerPendingCast = true;
+            }
+          }
+        }
+      }
+    } else {
+      const strafe = await chooseClearStrafeDirection(
+        ctx,
+        self.position,
+        primary.position,
+        state.orbitSign,
+      );
+      state.orbitSign = strafe.nextSign;
+      if (strafe.lateral) {
+        await ctx.client
+          .command(
+            {
+              kind: "snap-facing",
+              target: primary.guid,
+              targetPosition: null,
+              heading: null,
+            },
+            { until: "accepted" },
+            ctx.signal,
+          )
+          .catch(() => {});
+        await ctx.client
+          .command(
+            {
+              kind: "drive-pulse",
+              lateral: strafe.lateral,
+              longitudinal: null,
+              turning: null,
+              durationMs: LOS_REACQUIRE_STRAFE_PULSE_MS,
+              gait: "run",
+            },
+            { until: "accepted" },
+            ctx.signal,
+          )
+          .catch(() => {});
+        stepped = true;
+      }
+    }
+    if (stepped) {
       await ctx.sleep(LOS_REACQUIRE_STRAFE_PULSE_MS + 30);
       const freshSelf = await ctx.client.getSelf(ctx.signal).catch(() => self);
       const recheck = await checkTargetsLineOfSight(ctx, [primary], freshSelf.position).catch(
@@ -1389,6 +1732,33 @@ async function attemptReacquireEngagedLos(
 }
 
 /**
+ * Return true when `target` is actively targeting/attacking self at close same-floor range
+ * (`<= ENGAGED_STICKY_CLOSE_DIST_M`, `|dz| <= SAME_FLOOR_MAX_DZ`). Such targets must never be
+ * bulk-blacklisted into `"No hostiles in range."` by a single clipped chest-height raycast.
+ */
+function isCloseRangeActiveAttacker(
+  target: LiveApiSchemas["EntitySummary"],
+  selfPosition: LiveApiSchemas["WorldPosition"] | null | undefined,
+  recentAttackers: ReadonlySet<number>,
+): boolean {
+  const isAttacker = target.isTargetingSelf || recentAttackers.has(target.guid);
+  if (!isAttacker) return false;
+  if (
+    target.distanceToSelf === null ||
+    target.distanceToSelf === undefined ||
+    target.distanceToSelf > ENGAGED_STICKY_CLOSE_DIST_M
+  ) {
+    return false;
+  }
+  if (selfPosition && target.position) {
+    if (Math.abs(target.position.coords.z - selfPosition.coords.z) > SAME_FLOOR_MAX_DZ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Pick the highest-priority target and verify ranged/magic chest-height LoS.
  * Newly acquired targets require clear LoS immediately (zero-tick tolerance) so we never cast into
  * floors/walls at mobs on other dungeon levels; already-engaged targets keep sticky retention
@@ -1414,26 +1784,49 @@ async function selectCombatTarget(
       ? entities.filter((e) => e.guid === cfg.explicitGuid)
       : entities;
 
-  const isExplicit = cfg.explicitGuid !== null || Boolean(cfg.explicitName);
+  // Only expand acquisition range to PVS (90m) when chasing a single explicit GUID.
+  // A name filter (`--target "Tusker Redeemer" --range 22`) must honor `cfg.maxRange` so pack
+  // clearing never pulls distant mobs across the dungeon into a range/approach ping-pong loop.
+  const isExplicitGuid = cfg.explicitGuid !== null;
   const ranked = rankHostileCandidates(candidateEntities, {
     selfGuid: self.guid,
     preferredGuid,
     preferredName: cfg.explicitName,
-    maxDistance: isExplicit ? Math.max(cfg.maxRange, EXPLICIT_TARGET_SCAN_RADIUS_M) : cfg.maxRange,
+    maxDistance: isExplicitGuid
+      ? Math.max(cfg.maxRange, EXPLICIT_TARGET_SCAN_RADIUS_M)
+      : cfg.maxRange,
     obstructedCooldowns: state.obstructedCooldowns,
     ...(cfg.excludeGuids ? { excludeGuids: cfg.excludeGuids } : {}),
     defensiveOnly: cfg.defensiveOnly,
     recentAttackers,
   });
 
-  const primary = ranked[0] ?? null;
+  let primary = ranked[0] ?? null;
   if (!primary) {
     return null;
   }
 
+  // Never stay locked onto a far off-floor target (unless chasing one explicit GUID) while close
+  // same-floor matching attackers are actively hitting us in melee range.
+  if (
+    !isExplicitGuid &&
+    self.position &&
+    primary.position &&
+    (primary.distanceToSelf ?? 0) > ENGAGED_STICKY_CLOSE_DIST_M &&
+    Math.abs(primary.position.coords.z - self.position.coords.z) > SAME_FLOOR_MAX_DZ
+  ) {
+    const closeAttacker = ranked.find((c) =>
+      isCloseRangeActiveAttacker(c, self.position, recentAttackers),
+    );
+    if (closeAttacker) {
+      state.currentTargetGuid = null;
+      primary = closeAttacker;
+    }
+  }
+
   // Verify chest-height LoS (including closed doors) for all combat styles so we never waste
   // time steering into floors/walls/closed doors at mobs on other dungeon levels. For explicit
-  // targets behind a door/corner, navigate into range (opening doors) instead of dropping them.
+  // GUID targets behind a door/corner, navigate into range (opening doors) instead of dropping them.
   const batch = ranked.slice(0, 16);
   const losMap = await checkTargetsLineOfSight(ctx, batch, self.position);
   state.lastLosMap = losMap;
@@ -1443,10 +1836,19 @@ async function selectCombatTarget(
   }
 
   const isAlreadyEngaged = primary.guid === state.currentTargetGuid;
+  if (
+    !isAlreadyEngaged &&
+    !isExplicitGuid &&
+    isCloseRangeActiveAttacker(primary, self.position, recentAttackers)
+  ) {
+    // Engage close same-floor active attackers even if a single chest ray clipped (e.g. airborne
+    // landing jitter or ramp lip); real wall blocks still rotate out via LoS/cast miss streaks.
+    return primary;
+  }
   const stickyEngaged = isAlreadyEngaged && isStickyEngagedTarget(primary);
   if (isAlreadyEngaged) {
     const missLimit =
-      stickyEngaged || (isExplicit && recentAttackers.has(primary.guid))
+      stickyEngaged || (isExplicitGuid && recentAttackers.has(primary.guid))
         ? LOW_HP_LOS_MISS_STREAK_LIMIT
         : ENGAGED_LOS_MISS_STREAK_LIMIT;
     const streak = (state.losMissStreaks.get(primary.guid) ?? 0) + 1;
@@ -1456,7 +1858,7 @@ async function selectCombatTarget(
     }
     // Attempt LoS re-acquire (lateral nudge / approach) on explicit, sticky, or actively-attacking
     // targets before blacklisting them onto OBSTRUCTED_COOLDOWN_MS.
-    if (self.position && (isExplicit || stickyEngaged || recentAttackers.has(primary.guid))) {
+    if (self.position && (isExplicitGuid || stickyEngaged || recentAttackers.has(primary.guid))) {
       const reacquire = await attemptReacquireEngagedLos(ctx, self, primary, cfg, state);
       if (reacquire.status === "reacquired") {
         return primary;
@@ -1467,7 +1869,7 @@ async function selectCombatTarget(
     }
   }
 
-  if (isExplicit) {
+  if (isExplicitGuid) {
     if (!isAlreadyEngaged) {
       const approached = await tryApproachObstructedTarget(
         ctx,
@@ -1501,6 +1903,22 @@ async function selectCombatTarget(
       }
       return candidate;
     }
+  }
+
+  // If no candidate has clear chest-height LoS, still engage any close same-floor active attacker
+  // (whose ray may have clipped on landing jitter or a ramp lip) before returning null.
+  const closeFallback = batch.find(
+    (candidate) =>
+      candidate.guid !== primary.guid &&
+      isCloseRangeActiveAttacker(candidate, self.position, recentAttackers),
+  );
+  if (closeFallback) {
+    state.losMissStreaks.delete(closeFallback.guid);
+    state.obstructedCooldowns.set(primary.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
+    if (isAlreadyEngaged) {
+      state.currentTargetGuid = null;
+    }
+    return closeFallback;
   }
 
   // Outdoors on rolling hills, a terrain crest can block chest-height LoS to every in-range
@@ -1539,6 +1957,9 @@ async function selectCombatTarget(
   }
   for (const candidate of batch) {
     if (candidate.guid === primary.guid) continue;
+    if (!isExplicitGuid && isCloseRangeActiveAttacker(candidate, self.position, recentAttackers)) {
+      continue;
+    }
     if (losMap.get(candidate.guid) === false) {
       state.obstructedCooldowns.set(candidate.guid, cooldownUntil);
     }
@@ -1588,7 +2009,9 @@ async function stepCombatMovement(
   // flanks stay blocked. Skip while actively pulling back to an anchor cell, and require a live
   // non-active `combatState` so a transient `getCombat()` error never cancels an in-flight swing or
   // shot (`Action cancelled.`) or fights `steer(approach)` when closing on a pack.
+  // Never back blindly into dungeon corners on noclip clients (no wall collision stops the pulse).
   const allowCornerBack =
+    ctx.profile.movement !== "noclip" &&
     (cfg.style === "melee" || !shouldStrafe) &&
     !(tactic === "pull" && state.pullRetreating && cfg.anchorPos !== null);
   if (
@@ -1745,16 +2168,71 @@ async function stepCombatMovement(
       if (h.guid === target.guid || activeAttackerGuids.has(h.guid) || !h.position) continue;
       unaggroedHostiles.push(h.position);
     }
+    const avoidance = { unaggroedHostiles, anchorPos: cfg.anchorPos };
+
+    if (ctx.profile.movement === "noclip") {
+      // Do not launch a noclip `move-to` steer while a cast animation roots the character
+      // in place or another steer is still running, or the steer stalls into a false `nav-stuck`
+      // timeout. On magic, alternate step -> cast -> step so strafing never starves casts.
+      const waitingForPostStepCast =
+        cfg.style === "magic" &&
+        !forceEnvReposition &&
+        state.magicSteerPendingCast &&
+        now >= state.outOfManaBackoffUntil;
+      if ((cfg.style === "magic" && self.busy) || !isIdleStanding || waitingForPostStepCast) {
+        return false;
+      }
+      const safeStep = await chooseSafeNoclipStrafeDestination(
+        ctx,
+        self.position,
+        target.position,
+        state.orbitSign,
+        {
+          allowBackpedal: closestThreatDist < 6.5 || forceEnvReposition,
+          requireTargetLos: true,
+          avoidance,
+        },
+      );
+      state.orbitSign = safeStep.nextSign;
+      if (safeStep.destination) {
+        const moved = await issueNoclipCombatStep(ctx, target.guid, safeStep.destination);
+        state.lastSteerAt = now;
+        if (moved && cfg.style === "magic") {
+          state.magicSteerPendingCast = true;
+        }
+        return moved;
+      }
+      if ((closestThreatDist < 6.5 || forceEnvReposition) && indoor) {
+        const escapeDest = pickCornerEscapePoint(
+          self.position,
+          target.position,
+          true,
+          cfg.topology,
+          state.visitedCellIds,
+          aliveHostiles,
+          state.orbitSign,
+        );
+        const escaped = Boolean(escapeDest && (await issueCombatSteer(ctx, escapeDest, true)));
+        if (escaped) {
+          state.lastEscapeSteerAt = now;
+          if (cfg.style === "magic") {
+            state.magicSteerPendingCast = true;
+          }
+        }
+        state.lastSteerAt = now;
+        return escaped;
+      }
+      state.lastSteerAt = now;
+      return false;
+    }
+
     const strafe = await chooseClearStrafeDirection(
       ctx,
       self.position,
       target.position,
       state.orbitSign,
       undefined,
-      {
-        unaggroedHostiles,
-        anchorPos: cfg.anchorPos,
-      },
+      avoidance,
     );
     state.orbitSign = strafe.nextSign;
     const wantBackpedal =
@@ -1850,21 +2328,26 @@ function resolveMagicSpell(
     if (target.healthFraction >= probe.healthFraction - 0.005) {
       probe.zeroDamageStreak++;
       if (probe.zeroDamageStreak >= 2) {
-        let bad = state.ineffectiveKindsByTarget.get(targetKey);
-        if (!bad) {
-          bad = new Set<DamageElement | "nether">();
-          state.ineffectiveKindsByTarget.set(targetKey, bad);
-        }
-        bad.add(curKind);
-        state.vulnedGuids.delete(target.guid);
-        state.lastDamageProbe = null;
-        chosen = selectOffensiveSpell(
+        const candidateBad = new Set(state.ineffectiveKindsByTarget.get(targetKey));
+        candidateBad.add(curKind);
+        const alt = selectOffensiveSpell(
           cfg.knownSpells,
           cfg.skillLevels,
           cfg.explicitSpell,
           targetIntel,
-          bad,
+          candidateBad,
         );
+        if (alt) {
+          state.ineffectiveKindsByTarget.set(targetKey, candidateBad);
+          state.vulnedGuids.delete(target.guid);
+          state.lastDamageProbe = null;
+          chosen = alt;
+        } else {
+          // Never poison a WCID when we have no alternate damage kind (e.g. Void-only mage
+          // eating two RNG resists in a row); doing so returns null every tick and thrashes
+          // across every matching mob. Genuine stalls still escalate via `noProgressTimeoutMs`.
+          probe.zeroDamageStreak = 0;
+        }
       }
     } else {
       probe.healthFraction = target.healthFraction;
@@ -1872,6 +2355,82 @@ function resolveMagicSpell(
     }
   }
   return chosen;
+}
+
+/**
+ * Issue a throttled `steer(approach)` when out of attack range and track closing progress by
+ * elapsed wall-clock time (never raw tick count, which trips within ~1s before a steer accelerates).
+ * For an explicit GUID target whose direct approach stalls, falls back to multi-cell pathing via
+ * `tryApproachObstructedTarget` before suppressing it onto `obstructedCooldowns`.
+ */
+async function stepApproachTarget(
+  ctx: TaskContext,
+  target: LiveApiSchemas["EntitySummary"],
+  dist: number,
+  arrivalDistance: number,
+  cfg: CombatSessionConfig,
+  state: CombatSessionState,
+): Promise<"ok" | "stalled"> {
+  const now = Date.now();
+  const prev = state.approachStall;
+  if (prev && prev.guid === target.guid && dist >= prev.lastDist - APPROACH_STALL_MIN_CLOSING_M) {
+    if (now - prev.lastProgressAt >= APPROACH_STALL_TIMEOUT_MS) {
+      state.approachStall = null;
+      await ctx.client
+        .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
+        .catch(() => {});
+      state.currentTargetGuid = null;
+      if (cfg.explicitGuid !== null && target.guid === cfg.explicitGuid) {
+        const approached = await tryApproachObstructedTarget(
+          ctx,
+          target,
+          {
+            arrivalDistance,
+            ignoreHostileBlockers: true,
+            allowPartialClose: true,
+          },
+          cfg,
+          state,
+        );
+        if (approached) {
+          state.currentTargetGuid = target.guid;
+          return "ok";
+        }
+        // `tryApproachObstructedTarget` restores `currentTargetGuid` when it detects death.
+        if (state.currentTargetGuid === target.guid) {
+          return "stalled";
+        }
+      }
+      state.obstructedCooldowns.set(target.guid, now + OBSTRUCTED_COOLDOWN_MS);
+      return "stalled";
+    }
+  } else {
+    if (prev && prev.guid === target.guid && dist < prev.lastDist - APPROACH_STALL_MIN_CLOSING_M) {
+      state.watchdog.lastProgressAt = now;
+      state.watchdog.lastRealProgressAt = now;
+    }
+    state.approachStall = { guid: target.guid, lastDist: dist, lastProgressAt: now };
+  }
+
+  if (now - state.lastSteerAt >= PHYSICAL_STEER_THROTTLE_MS) {
+    await ctx.client.command(
+      {
+        kind: "steer",
+        goal: {
+          kind: "approach",
+          target: target.guid,
+          arrivalDistance,
+          gait: "run",
+        },
+        maxDurationMs: 4_000,
+        stuckTimeoutMs: 2_000,
+      },
+      { until: "accepted" },
+      ctx.signal,
+    );
+    state.lastSteerAt = now;
+  }
+  return "ok";
 }
 
 /** Dispatch a magic attack (closing if `> 24m`, probing with a direct nuke before optional Elemental Vulnerability). */
@@ -1893,18 +2452,15 @@ async function stepMagicAttack(
     return;
   }
 
-  if (dist > 24) {
-    await ctx.client.command(
-      {
-        kind: "steer",
-        goal: { kind: "approach", target: target.guid, arrivalDistance: 19, gait: "run" },
-        maxDurationMs: 4_000,
-        stuckTimeoutMs: 2_000,
-      },
-      { until: "accepted" },
-      ctx.signal,
-    );
-    state.lastSteerAt = Date.now();
+  if (dist > MAGIC_APPROACH_THRESHOLD_M) {
+    await stepApproachTarget(ctx, target, dist, MAGIC_APPROACH_ARRIVAL_DIST_M, cfg, state);
+    return;
+  }
+  state.approachStall = null;
+
+  // On noclip clients, `cast-spell` roots the character in place; wait for any in-flight
+  // combat `move-to` steer to finish so casting does not stall it into a false `nav-stuck`.
+  if (ctx.profile.movement === "noclip" && self.navigation) {
     return;
   }
 
@@ -1955,15 +2511,24 @@ async function stepMagicAttack(
   );
 
   if (!castRes.accepted) {
-    const streak = (state.losMissStreaks.get(target.guid) ?? 0) + 1;
-    state.losMissStreaks.set(target.guid, streak);
-    if (streak >= 3) {
-      state.losMissStreaks.delete(target.guid);
+    const missLimit = isStickyEngagedTarget(target)
+      ? LOW_HP_LOS_MISS_STREAK_LIMIT
+      : ENGAGED_LOS_MISS_STREAK_LIMIT;
+    const streak = (state.castRejectStreaks.get(target.guid) ?? 0) + 1;
+    state.castRejectStreaks.set(target.guid, streak);
+    // Track cast rejections independently from raycast LoS misses so a single tick never
+    // double-increments (nor does a clear raycast wipe genuine cast rejections). Leave explicit
+    // GUID targets to `selectCombatTarget` obstruction handling instead of silently dropping them.
+    if (streak >= missLimit && cfg.explicitGuid === null) {
+      state.castRejectStreaks.delete(target.guid);
+      state.magicSteerPendingCast = false;
       state.obstructedCooldowns.set(target.guid, Date.now() + OBSTRUCTED_COOLDOWN_MS);
       state.currentTargetGuid = null;
     }
     return;
   }
+  state.castRejectStreaks.delete(target.guid);
+  state.magicSteerPendingCast = false;
 
   if (!hasProbedTarget) {
     state.probedGuids.add(target.guid);
@@ -2009,41 +2574,10 @@ async function stepPhysicalAttack(
   const arrivalDistance = cfg.style === "melee" ? MELEE_ARRIVAL_DIST_M : MISSILE_ARRIVAL_DIST_M;
   const approachThreshold =
     cfg.style === "melee" ? MELEE_APPROACH_THRESHOLD_M : MISSILE_APPROACH_THRESHOLD_M;
-  const now = Date.now();
   if (dist > approachThreshold) {
-    const prev = state.approachStall;
-    if (prev && prev.guid === target.guid && dist >= prev.lastDist - APPROACH_STALL_MIN_CLOSING_M) {
-      prev.ticks += 1;
-      if (prev.ticks >= APPROACH_STALL_MAX_TICKS) {
-        state.approachStall = null;
-        state.obstructedCooldowns.set(target.guid, now + OBSTRUCTED_COOLDOWN_MS);
-        state.currentTargetGuid = null;
-        await ctx.client
-          .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
-          .catch(() => {});
-        return;
-      }
-    } else {
-      state.approachStall = { guid: target.guid, lastDist: dist, ticks: 1 };
-    }
-
-    if (now - state.lastSteerAt >= PHYSICAL_STEER_THROTTLE_MS) {
-      await ctx.client.command(
-        {
-          kind: "steer",
-          goal: {
-            kind: "approach",
-            target: target.guid,
-            arrivalDistance,
-            gait: "run",
-          },
-          maxDurationMs: 4_000,
-          stuckTimeoutMs: 2_000,
-        },
-        { until: "accepted" },
-        ctx.signal,
-      );
-      state.lastSteerAt = now;
+    const approachStatus = await stepApproachTarget(ctx, target, dist, arrivalDistance, cfg, state);
+    if (approachStatus === "stalled") {
+      return;
     }
   } else {
     state.approachStall = null;
@@ -2159,6 +2693,7 @@ export async function engageCombat(
     ),
     obstructedCooldowns: new Map(),
     losMissStreaks: new Map(),
+    castRejectStreaks: new Map(),
     losReacquireCooldowns: new Map(),
     lastLosMap: new Map(),
     engagedGuids: new Set(cfg.explicitGuid !== null ? [cfg.explicitGuid] : []),
@@ -2172,6 +2707,15 @@ export async function engageCombat(
     missileEnvNudgeCooldownUntil: 0,
     lastOutOfAmmoTs: 0,
     outOfAmmoPending: false,
+    lastMissingComponentsTs: 0,
+    lastOutOfManaTs: sessionStartMs - 1,
+    outOfManaCount: 0,
+    outOfManaBackoffUntil: 0,
+    magicOutcomeWatch: {
+      lastTargetedCastAt: null,
+      pendingCasts: [],
+      zeroOutcomeStreak: 0,
+    },
     lastAmmoCount: style === "missile" ? await readCarriedAmmoCount(ctx) : null,
     totalArrowsUsed: null,
     lastSummonFailTs: 0,
@@ -2192,7 +2736,13 @@ export async function engageCombat(
     orbitSign: 1,
     lastOrbitFlipAt: sessionStartMs,
     lastSteerAt: 0,
+    magicSteerPendingCast: false,
     lastEscapeSteerAt: 0,
+    lastZeroProgressNudgeAt: 0,
+    topologyRetryAfterMs:
+      !indoorStart || (topology && topology.cells.length > 0)
+        ? 0
+        : sessionStartMs + TOPOLOGY_REFRESH_RETRY_MS,
     cornerBack: { cellId: null, count: 0, lastAt: 0, needsReengage: false },
     pullRetreating: false,
     approachStall: null,
@@ -2200,6 +2750,7 @@ export async function engageCombat(
       lastProgressAt: sessionStartMs,
       lastRealProgressAt: sessionStartMs,
       reflexInterrupts: 0,
+      targetSwitchesSinceProgress: 0,
       lastTargetEngagedAt: sessionStartMs,
       lastMeleeReengageAt: 0,
       lastObservedTargetHp: null,
@@ -2216,13 +2767,34 @@ export async function engageCombat(
   let exitReason: EngageCombatResult["reason"] = "cleared";
   let fleeReason: EngageCombatResult["fleeReason"];
   let stallDetails: EngageCombatResult["stallDetails"];
+  let sceneSwapRetries = 0;
+  const MAX_SCENE_SWAP_RETRIES = 4;
+  const SCENE_SWAP_ERROR_RE =
+    /absent from the collision scene|not currently resident|not currently in the world/i;
   const fleeOnOverwhelmed = options.fleeOnOverwhelmed === true;
   const maxActiveAttackers = options.maxActiveAttackers ?? DEFAULT_FLEE_ATTACKER_THRESHOLD;
   const velocityTracker = new VitalVelocityTracker();
   ctx.hud.setProgress([`${cfg.hudPrefix}Style: **${style}**`, "Scanning for hostiles..."]);
 
+  const shiftTimersForPause = (pauseStartMs: number): void => {
+    const pauseMs = Math.max(0, Date.now() - pauseStartMs);
+    if (pauseMs > 0) {
+      state.watchdog.lastProgressAt += pauseMs;
+      state.watchdog.lastRealProgressAt += pauseMs;
+      state.watchdog.lastTargetEngagedAt += pauseMs;
+    }
+    state.approachStall = null;
+    state.magicOutcomeWatch.pendingCasts = [];
+    state.magicOutcomeWatch.lastTargetedCastAt = null;
+    velocityTracker.reset();
+  };
+
   while (!ctx.signal.aborted) {
-    await ctx.checkpoint();
+    const beforeCheckpointMs = Date.now();
+    const cp = await ctx.checkpoint();
+    if (cp.resumedFromPause) {
+      shiftTimersForPause(beforeCheckpointMs);
+    }
     if (Date.now() >= cfg.deadlineMs) {
       exitReason = "timed-out";
       break;
@@ -2240,9 +2812,7 @@ export async function engageCombat(
             category: "monster",
             maxDistance: Math.max(
               cfg.maxRange,
-              cfg.explicitGuid !== null || cfg.explicitName !== null
-                ? EXPLICIT_TARGET_SCAN_RADIUS_M
-                : ADD_AVOID_SCAN_RADIUS_M,
+              cfg.explicitGuid !== null ? EXPLICIT_TARGET_SCAN_RADIUS_M : ADD_AVOID_SCAN_RADIUS_M,
             ),
             limit: 100,
             includeFacts: true,
@@ -2253,6 +2823,7 @@ export async function engageCombat(
         pollCombatFeedback ? fetchCombatFeedbackPage(ctx, state) : Promise.resolve(null),
       ]);
       const recentAttackers = new Set(combatState?.recentAttackers ?? []);
+      sceneSwapRetries = 0;
       if (
         self.health <= 0 ||
         (feedbackEvents !== null &&
@@ -2263,7 +2834,28 @@ export async function engageCombat(
       }
       const indoor = self.position ? isIndoorLandblock(self.position.landblockId) : false;
       if (self.position && indoor) {
+        const curBlock = landblockBlock(self.position.landblockId);
         state.visitedCellIds.add(toUint32(self.position.landblockId));
+        // Lazily load/refresh indoor cell topology when combat starts outdoors and moves into an
+        // overworld cell-based building/tower (e.g. 0xDA740037 -> 0xDA740103) or crosses blocks.
+        const topologyBlock =
+          cfg.topology?.landblockId != null ? landblockBlock(cfg.topology.landblockId) : null;
+        if (topologyBlock !== curBlock && Date.now() >= state.topologyRetryAfterMs) {
+          if (topologyBlock !== null) {
+            cfg.topology = null;
+          }
+          const refreshed = await ctx.client.getWorldCells(undefined, ctx.signal).catch(() => null);
+          if (
+            refreshed &&
+            refreshed.cells.length > 0 &&
+            landblockBlock(refreshed.landblockId) === curBlock
+          ) {
+            cfg.topology = refreshed;
+            state.topologyRetryAfterMs = 0;
+          } else {
+            state.topologyRetryAfterMs = Date.now() + TOPOLOGY_REFRESH_RETRY_MS;
+          }
+        }
       }
 
       const killsBefore = state.kills;
@@ -2303,6 +2895,8 @@ export async function engageCombat(
                   ((cfg.explicitGuid !== null && e.guid === cfg.explicitGuid) ||
                     (cfg.explicitGuid === null &&
                       explicitNameLower !== null &&
+                      recentAttackers.has(e.guid) &&
+                      (e.distanceToSelf ?? Number.POSITIVE_INFINITY) <= cfg.maxRange &&
                       e.name.toLowerCase().includes(explicitNameLower))),
               )
             : undefined;
@@ -2331,8 +2925,26 @@ export async function engageCombat(
         state.watchdog.lastTargetEngagedAt = now;
         state.watchdog.lastMeleeReengageAt = 0;
         state.missileMissStreak = 0;
+        state.missileAccuracy = DEFAULT_MISSILE_ACCURACY;
+        state.magicSteerPendingCast = false;
         state.lastMissileAccuracyEventTs = now;
         resetCancelWatch(state, now);
+        // Grant a fresh watchdog window when switching to a brand-new target so elapsed stall
+        // time from a prior mob never immediately stalls the new one; ping-ponging back to an
+        // already-engaged GUID intentionally keeps the running clock so thrash loops still escalate.
+        if (!state.engagedGuids.has(target.guid)) {
+          state.watchdog.lastProgressAt = now;
+          state.watchdog.lastRealProgressAt = now;
+          state.watchdog.reflexInterrupts = 0;
+          state.watchdog.targetSwitchesSinceProgress = 0;
+          state.outOfManaCount = 0;
+          state.outOfManaBackoffUntil = 0;
+          state.magicOutcomeWatch.zeroOutcomeStreak = 0;
+          state.magicOutcomeWatch.pendingCasts = [];
+          state.magicOutcomeWatch.lastTargetedCastAt = null;
+        } else {
+          state.watchdog.targetSwitchesSinceProgress += 1;
+        }
       }
       state.currentTargetGuid = target.guid;
       state.currentTargetName = target.name;
@@ -2364,8 +2976,46 @@ export async function engageCombat(
         state.cancelWatch.lastError = reduced.lastError;
         actionCancelledStall = reduced.triggered;
       }
+      if (style === "magic") {
+        if (self.manaMax > 0 && self.mana / self.manaMax >= OUT_OF_MANA_MAX_FRAC) {
+          state.outOfManaCount = 0;
+        }
+        const magicNowMs = Date.now();
+        if (feedbackEvents && feedbackEvents.length > 0) {
+          const oomRes = countOutOfManaEvents(feedbackEvents, state.lastOutOfManaTs);
+          if (oomRes.count > 0) {
+            state.lastOutOfManaTs = oomRes.latestTs;
+            state.outOfManaCount += oomRes.count;
+            state.outOfManaBackoffUntil = magicNowMs + OUT_OF_MANA_RETRY_BACKOFF_MS;
+          }
+        }
+        const watchRes = updateMagicOutcomeWatch(
+          state.magicOutcomeWatch,
+          feedbackEvents ?? [],
+          self.guid,
+          state.sessionStartMs,
+          magicNowMs,
+        );
+        if (watchRes.didResolve) {
+          state.outOfManaCount = 0;
+        }
+        const targetNameLower = target.name.trim().toLowerCase();
+        const currentTargetResisted =
+          watchRes.hasUnnamedResist ||
+          watchRes.resistedTargetNames.some((n) => n.trim().toLowerCase() === targetNameLower);
+        if (currentTargetResisted) {
+          creditMagicResistProgress(state, magicNowMs, cfg.noProgressTimeoutMs);
+        }
+      }
+      const oomStall =
+        style === "magic" &&
+        cfg.noProgressTimeoutMs > 0 &&
+        state.outOfManaCount >= OUT_OF_MANA_STALL_COUNT &&
+        self.manaMax > 0 &&
+        self.mana / self.manaMax < OUT_OF_MANA_MAX_FRAC;
       if (
         actionCancelledStall ||
+        oomStall ||
         (cfg.noProgressTimeoutMs > 0 &&
           Date.now() - state.watchdog.lastProgressAt >= cfg.noProgressTimeoutMs)
       ) {
@@ -2375,6 +3025,8 @@ export async function engageCombat(
             : null;
         const noProgressMs = Date.now() - state.watchdog.lastProgressAt;
         const lastAttackError = state.cancelWatch.lastError ?? "ActionCancelled";
+        const switches = state.watchdog.targetSwitchesSinceProgress;
+        const oomCount = state.outOfManaCount;
         stallDetails = {
           targetGuid: target.guid,
           targetName: target.name,
@@ -2383,6 +3035,15 @@ export async function engageCombat(
           combatMode: self.combatMode,
           lastTargetHp: target.healthFraction ?? null,
           noProgressMs,
+          maxRangeM: cfg.maxRange,
+          ...(switches > 0 ? { targetSwitchesSinceProgress: switches } : {}),
+          ...(oomCount > 0
+            ? {
+                outOfManaCount: oomCount,
+                mana: self.mana,
+                manaMax: self.manaMax,
+              }
+            : {}),
           ...(actionCancelledStall
             ? {
                 actionCancelledCount: state.cancelWatch.streak,
@@ -2399,11 +3060,14 @@ export async function engageCombat(
             : "?";
         const reflexSuffix =
           state.watchdog.reflexInterrupts > 0 ? `, reflex x${state.watchdog.reflexInterrupts}` : "";
+        const switchSuffix = switches > 0 ? `, switches=${switches}` : "";
+        const oomSuffix =
+          oomCount > 0 ? `, OOM x${oomCount} (MP ${self.mana}/${self.manaMax})` : "";
         ctx.beat?.(
           "combat",
           actionCancelledStall
-            ? `Combat stalled on ${target.name} (${formatHexId(target.guid)}): ${lastAttackError} x${state.cancelWatch.streak} (0 attacks landed) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix})`
-            : `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix})`,
+            ? `Combat stalled on ${target.name} (${formatHexId(target.guid)}): ${lastAttackError} x${state.cancelWatch.streak} (0 attacks landed) at ${stallDetails.distanceM}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix}${switchSuffix})`
+            : `Combat stalled on ${target.name} (${formatHexId(target.guid)}) at ${stallDetails.distanceM}m/${cfg.maxRange}m (dz=${deltaZ ?? "?"}, mode=${self.combatMode}, hp=${hpPctLabel}%${reflexSuffix}${switchSuffix}${oomSuffix})`,
           stallDetails,
         );
         exitReason = "stalled";
@@ -2429,9 +3093,13 @@ export async function engageCombat(
           state.loadoutSession.summonBlockedPos = self.position ?? null;
           state.loadoutSession.nextSummonReadyAt = Date.now() + SUMMON_NO_ROOM_BACKOFF_MS;
           state.loadoutSession.lastSummonAttempt = null;
-          ctx.beat?.("combat", "Summon spawn failed (no room) — pausing retries until moved 5m", {
-            summonFailTs,
-          });
+          ctx.beat?.(
+            "combat",
+            `Summon spawn failed (no room) — pausing retries for ${Math.round(SUMMON_NO_ROOM_BACKOFF_MS / 1_000)}s or until moved ${SUMMON_BLOCKED_MOVE_M}m`,
+            {
+              summonFailTs,
+            },
+          );
         }
         const attempt = state.loadoutSession.lastSummonAttempt;
         const rejectEv = findLatestSummonRejectEvent(
@@ -2469,6 +3137,27 @@ export async function engageCombat(
           state.observedCasterKeys.add(key);
         }
         state.lastIncomingSpellAt = threat.lastIncomingSpellAt;
+        if (style === "magic") {
+          const missingCompTs = findLatestMissingComponentsTs(feedbackEvents, state.sessionStartMs);
+          if (missingCompTs !== null && missingCompTs > state.lastMissingComponentsTs) {
+            state.lastMissingComponentsTs = missingCompTs;
+            const refreshed = await ctx.client
+              .getSpells({ known: true, hasComponents: true }, ctx.signal)
+              .catch(() => null);
+            if (refreshed !== null) {
+              cfg.knownSpells = refreshed;
+              ctx.beat?.("combat", "Out of spell components — refreshing castable spells", {
+                remainingSpells: refreshed.length,
+              });
+              if (
+                selectOffensiveSpell(cfg.knownSpells, cfg.skillLevels, cfg.explicitSpell) === null
+              ) {
+                exitReason = "no-spell";
+                break;
+              }
+            }
+          }
+        }
         if (style === "missile") {
           const prevStreak = state.missileEnvHitStreak;
           state.missileEnvHitStreak = countMissileEnvironmentHits(
@@ -2588,17 +3277,21 @@ export async function engageCombat(
         style === "missile" &&
         state.missileEnvHitStreak >= MISSILE_ENV_HIT_REPOSITION_THRESHOLD &&
         nowMs >= state.missileEnvNudgeCooldownUntil;
+      const hasCloseAttacker = activeAttackers.some((a) => (a.distanceToSelf ?? 999) < 6.5);
+      const approachingLongRangeMagic =
+        style === "magic" && dist > MAGIC_APPROACH_THRESHOLD_M && !hasCloseAttacker;
       const shouldStrafe =
         envBlockedReposition ||
-        shouldStrafeRangedTarget(
-          style,
-          cfg.requestedTactic,
-          target,
-          activeAttackers,
-          state.observedCasterKeys,
-          state.lastIncomingSpellAt,
-          nowMs,
-        );
+        (!approachingLongRangeMagic &&
+          shouldStrafeRangedTarget(
+            style,
+            cfg.requestedTactic,
+            target,
+            activeAttackers,
+            state.observedCasterKeys,
+            state.lastIncomingSpellAt,
+            nowMs,
+          ));
       const isMobile = tactic !== "stand" && style !== "melee" && shouldStrafe;
 
       const repositioned = await stepCombatMovement(
@@ -2711,6 +3404,10 @@ export async function engageCombat(
         nonBlocking: isMobile,
       });
       if (reflex.acted) {
+        if (/mana/i.test(reflex.action ?? "")) {
+          state.outOfManaCount = 0;
+          state.outOfManaBackoffUntil = 0;
+        }
         // Refund reflex recovery + cancelled draw time against the stall watchdog, bounded by a
         // 2x ceiling from lastRealProgressAt so a genuinely wall-stuck fight still escalates.
         state.watchdog.reflexInterrupts += 1;
@@ -2733,6 +3430,146 @@ export async function engageCombat(
         ]);
         await ctx.sleep(COMBAT_TICK_MS);
         continue;
+      }
+
+      // Ground-reset nudge (runs AFTER flee & survival reflexes so emergency healing/fleeing is
+      // never delayed): stepping off an airborne or dead-cast cell clears zero-damage magic casts.
+      const nudgeNow = Date.now();
+      const noProgressNowMs = nudgeNow - state.watchdog.lastProgressAt;
+      const isAirborne = self.airborne === true || self.contact === "airborne";
+      const isAirborneMagic =
+        style === "magic" &&
+        !self.busy &&
+        ctx.profile.movement !== "noclip" &&
+        dist <= MAGIC_APPROACH_THRESHOLD_M &&
+        isAirborne &&
+        noProgressNowMs >= AIRBORNE_MAGIC_NO_PROGRESS_MS;
+      const isNoclipAirborneVoidCheck =
+        style === "magic" &&
+        !self.busy &&
+        !self.navigation &&
+        indoor &&
+        ctx.profile.movement === "noclip" &&
+        dist <= MAGIC_APPROACH_THRESHOLD_M &&
+        isAirborne &&
+        noProgressNowMs >= AIRBORNE_MAGIC_NO_PROGRESS_MS;
+      const halfWatchdogReached =
+        cfg.noProgressTimeoutMs > 0 &&
+        !self.busy &&
+        dist <= MAGIC_APPROACH_THRESHOLD_M &&
+        noProgressNowMs >= Math.min(8_000, Math.floor(cfg.noProgressTimeoutMs / 2));
+      const zeroOutcomeStreak = state.magicOutcomeWatch.zeroOutcomeStreak;
+      const zeroOutcomeTriggered =
+        style === "magic" &&
+        !self.busy &&
+        dist <= MAGIC_APPROACH_THRESHOLD_M &&
+        zeroOutcomeStreak >= ZERO_OUTCOME_REPOSITION_STREAK;
+      const generalRepositionTriggered =
+        isAirborneMagic || halfWatchdogReached || zeroOutcomeTriggered;
+      const noclipBusyBlocked =
+        ctx.profile.movement === "noclip" &&
+        (self.busy || (self.navigation && !zeroOutcomeTriggered));
+      if (
+        style === "magic" &&
+        self.position &&
+        target.position &&
+        !noclipBusyBlocked &&
+        nudgeNow - state.lastZeroProgressNudgeAt >= NO_PROGRESS_REPOSITION_COOLDOWN_MS &&
+        (generalRepositionTriggered || isNoclipAirborneVoidCheck)
+      ) {
+        let nudged = false;
+        let voidRecovered = false;
+        if (ctx.profile.movement === "noclip") {
+          let stepDest: LiveApiSchemas["WorldPosition"] | null = null;
+          if (indoor && (isAirborne || generalRepositionTriggered)) {
+            stepDest = await findIndoorVoidFloorRecovery(ctx, self.position, cfg.topology, {
+              airborne: isAirborne,
+            });
+            if (stepDest) voidRecovered = true;
+          }
+          if (!stepDest && generalRepositionTriggered) {
+            const safeStep = await chooseSafeNoclipStrafeDestination(
+              ctx,
+              self.position,
+              target.position,
+              state.orbitSign,
+              {
+                allowBackpedal: true,
+                // After repeated silent zero-outcome burns, fall back to a wall-clear step in one RPC.
+                losPreference: zeroOutcomeTriggered ? "prefer" : "require",
+              },
+            );
+            state.orbitSign = safeStep.nextSign;
+            stepDest = safeStep.destination;
+          }
+          if (stepDest) {
+            nudged = await issueNoclipCombatStep(ctx, voidRecovered ? null : target.guid, stepDest);
+            if (nudged) {
+              state.magicSteerPendingCast = true;
+            }
+          }
+        } else {
+          const strafe = await chooseClearStrafeDirection(
+            ctx,
+            self.position,
+            target.position,
+            state.orbitSign,
+          );
+          state.orbitSign = strafe.nextSign;
+          const longitudinal: "forward" | "backward" | null = strafe.lateral
+            ? null
+            : dist > 2.5
+              ? "forward"
+              : strafe.canBackpedal
+                ? "backward"
+                : "forward";
+          await ctx.client
+            .command(
+              {
+                kind: "drive-pulse",
+                lateral: strafe.lateral,
+                longitudinal,
+                turning: null,
+                durationMs: ZERO_PROGRESS_NUDGE_PULSE_MS,
+                gait: "run",
+              },
+              { until: "accepted" },
+              ctx.signal,
+            )
+            .catch(() => {});
+          nudged = true;
+        }
+        if (nudged) {
+          state.lastZeroProgressNudgeAt = nudgeNow;
+        } else {
+          // Throttle failed probes (including airborne void checks) so noclip never spams 4 Hz raycasts.
+          state.lastZeroProgressNudgeAt =
+            nudgeNow - (NO_PROGRESS_REPOSITION_COOLDOWN_MS - NO_PROGRESS_FAILED_RETRY_MS);
+        }
+        if (nudged) {
+          state.lastSteerAt = nudgeNow;
+          if (zeroOutcomeTriggered) {
+            state.magicOutcomeWatch.zeroOutcomeStreak = 0;
+          }
+          ctx.beat?.(
+            "combat",
+            voidRecovered
+              ? `Clipped over uncovered void near ${target.name} (${formatHexId(target.guid)}) — stepping back to valid cell floor`
+              : zeroOutcomeTriggered
+                ? `No own-spell outcome x${zeroOutcomeStreak} on ${target.name} (${formatHexId(target.guid)}) — repositioning to clear stuck cast tile`
+                : `No HP progress on ${target.name} (${formatHexId(target.guid)}) (${isAirborneMagic ? "airborne" : `${Math.round(noProgressNowMs / 1000)}s`}) — repositioning to clear stuck cast tile`,
+            {
+              targetGuid: formatHexId(target.guid),
+              targetName: target.name,
+              airborne: isAirborne,
+              noProgressMs: noProgressNowMs,
+              ...(voidRecovered ? { voidRecovered: true } : {}),
+              ...(zeroOutcomeTriggered ? { zeroOutcomeStreak } : {}),
+            },
+          );
+          await ctx.sleep(ZERO_PROGRESS_NUDGE_PULSE_MS + 30);
+          continue;
+        }
       }
 
       if (!cfg.disableLoadoutSwap) {
@@ -2795,6 +3632,16 @@ export async function engageCombat(
       }
 
       if (style === "magic") {
+        // Give a freshly issued noclip combat `move-to` step one tick to clear before firing
+        // `cast-spell`, which roots the character in place and would stall the steer.
+        if (ctx.profile.movement === "noclip" && repositioned) {
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
+        if (Date.now() < state.outOfManaBackoffUntil) {
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
         await stepMagicAttack(ctx, self, target, targetIntel, dist, tactic, cfg, state);
         await ctx.sleep(COMBAT_TICK_MS);
       } else {
@@ -2876,23 +3723,44 @@ export async function engageCombat(
       }
     } catch (err) {
       if (err instanceof PausedInterruptedError) {
-        velocityTracker.reset();
+        shiftTimersForPause(beforeCheckpointMs);
         continue;
       }
-      if (err instanceof LiveApiError && /busy/i.test(err.message)) {
+      // Transient mid-tick target death/despawn (e.g., pet kill) or busy state:
+      // keep currentTargetGuid intact so next tick's kill-tracker records it cleanly.
+      if (
+        err instanceof LiveApiError &&
+        (/busy/i.test(err.message) || /not found in world state/i.test(err.message))
+      ) {
         await ctx.sleep(COMBAT_TICK_MS);
         continue;
+      }
+      // Concurrent teleport / landblock collision-scene swap (e.g. Portal Gem during standby-defense):
+      // exit cleanly on `portal-space`, or allow brief retries while the destination cell finishes loading.
+      if (err instanceof LiveApiError && SCENE_SWAP_ERROR_RE.test(err.message)) {
+        const info = await ctx.client.getInfo(ctx.signal).catch(() => null);
+        if (info?.lifecycle === "portal-space") {
+          exitReason = "teleported";
+          break;
+        }
+        if (sceneSwapRetries < MAX_SCENE_SWAP_RETRIES) {
+          sceneSwapRetries++;
+          await ctx.sleep(COMBAT_TICK_MS);
+          continue;
+        }
       }
       throw err;
     }
   }
 
-  await ctx.client
-    .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
-    .catch(() => {});
-  await ctx.client
-    .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
-    .catch(() => {});
+  if (exitReason !== "teleported") {
+    await ctx.client
+      .command({ kind: "stop-combat" }, { until: "accepted" }, ctx.signal)
+      .catch(() => {});
+    await ctx.client
+      .command({ kind: "stop-movement" }, { until: "accepted" }, ctx.signal)
+      .catch(() => {});
+  }
 
   if (ctx.signal.aborted) {
     exitReason = "aborted";

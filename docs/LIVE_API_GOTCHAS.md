@@ -4,6 +4,7 @@ On-demand reference for raw `./bot cmd '<ApiCommand JSON>'`, vendor trading, inv
 
 ## Vendor Trading (`vendor-trade`)
 
+- **Prefer `./bot run sell --vendor <guid> --items <guid1,guid2,...>`** against an open vendor — it automatically strips rejected item names, persists them per vendor in `world/vendor-rejections`, and retries the rest of the batch instead of failing atomically.
 - **Schema:** `{"kind":"vendor-trade","vendor":<u32>,"buys":[{"item":<u32>,"amount":<n>}],"sells":[<u32>,...]}` (field is `vendor`, not `vendorGuid`; `buys` entries use `item`, not `guid`; `sells` is `u32[]`, not `[{"item": ...}]`).
 - **`sells` sells whole stacks and rejects the whole batch on one unsupported item!** Never pass a multi-unit stack GUID (e.g., Trade Notes) directly to `sells`—first split the exact quantity via `{"kind":"inventory","item":<guid>,"target":{"kind":"split","amount":1,"container":null}}` and sell `outcome.createdItem.guid`.
 - Check `GET /v1/vendor` `merchandiseItemTypes` (mages reject weapons; shopkeepers reject some clothing like `Goggles`) and omit any named offending item on retry.
@@ -40,7 +41,7 @@ Always inspect `snapshot.clientProfile` (derived once from `GET /v1/info` `movem
   - **What TUI bypasses:** Closed, key-locked, pick-locked, and lever-locked doors; dynamic entity bodies/crowds; steep slopes; edge drops; jump puzzles; and walls between valid rooms. `nav.ts` uses direct `steer move-to` on TUI (zero `preview path` calls, so gravity-free movement never hits `StartOffMesh`), slicing >300m outdoor runs via `preview outdoor-coords` and sidestepping visible stray portals automatically.
   - **How TUI movement works under the hood:** Linear 3D interpolation ignores geometry/doors/entities, **committing positions to the server only when inside a valid EnvCell or outdoor landblock**. While traversing solid rock/void between rooms, your authoritative pose stays frozen on the departure side until re-entry (core extends `stuck_timeout` to `15s` in voids). Always target a real valid point (an entity's `position` or a room's `floorPoint` from `/v1/world/cells`).
   - **What ACE server STILL enforces on TUI:**
-    - **Locked chests/containers:** Still require keys or lockpicking from a valid floor pose beside the chest (`--then open`).
+    - **Locked chests/containers:** Still require keys or lockpicking from a valid floor pose beside the chest (`--then loot [--key <guid>]`).
     - **Combat LoS:** Walls and closed doors STILL block arrows and spells on the server — keep `includeDynamicDoors: true` on combat raycasts, and walk _through_ the closed door to establish real LoS!
     - **Entity interaction & stray portals:** You must be in a valid committed cell within use range to `use-entity`/loot/give, and avoid walking through unrelated walk-in portals.
   - **Unavailable / gated on TUI (`hud: false`, `canJump: false`):** `./bot screenshot`, `./bot hud ...`, and `./bot loadout import-bars` require `h3d.hud` and are unavailable on TUI (use `./bot loadout add-equipped` / `add <guid>` instead). The harness also sets `canJump: false` so `travel` uses direct noclip instead of jump-chain planning.

@@ -134,7 +134,9 @@ async function runWorker(): Promise<void> {
   const taskName = task.name || fallbackTaskName;
   const writeTrace = createTraceWriter(taskName, taskId);
   const info = await client.getInfo(lifecycle.signal).catch(() => null);
-  const profile = resolveClientProfile(info);
+  const resolvedProfile = resolveClientProfile(info);
+  // Keep `ctx.profile.hud` consistent with HUD no-op gating when `getInfo` fails transiently.
+  const profile = info ? resolvedProfile : { ...resolvedProfile, hud: false };
   const state = createStateStore({ identity: stateIdentityFromInfo(info) });
 
   const ctx: TaskContext = {
